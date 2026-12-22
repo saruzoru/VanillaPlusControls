@@ -1,0 +1,28 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Saruzoru
+
+#pragma once
+#include "pch.h"
+
+namespace VPC::Movement
+{
+	void Install();
+	void OnDataLoaded();
+
+	void SyncSoftEndForPlayer();
+	void Update(float dt);
+	void ResetState();
+	void OnGamePaused();
+	bool IsUphillSlowdownActive(const RE::Actor* actor);
+	bool IsSprintHeld();
+
+	void BlockSprintUntilRelease(RE::PlayerCharacter* pc);
+
+	void EndEngineSprintForHold(RE::PlayerCharacter* pc);
+
+	bool GetSprintJumpCarry(const RE::hkpCharacterContext& a_ctx, float& a_targetSpeed);
+
+	bool GetSprintJumpAge(float& a_age);
+
+	bool GetGroundSpeedScale(const RE::hkpCharacterContext& a_ctx, float& a_scale);
+}

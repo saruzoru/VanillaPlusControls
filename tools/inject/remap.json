@@ -1,0 +1,659 @@
+{
+ "BSBoneSwitchGeneratorBoneData": {
+  "size": "0x40",
+  "fields": [
+   {
+    "member": "variableBindingSet",
+    "offset": "0x10",
+    "element": null,
+    "kind": "pointer"
+   },
+   {
+    "member": "pGenerator",
+    "offset": "0x30",
+    "element": null,
+    "kind": "pointer"
+   },
+   {
+    "member": "spBoneWeight",
+    "offset": "0x38",
+    "element": null,
+    "kind": "pointer"
+   }
+  ]
+ },
+ "BSCyclicBlendTransitionGenerator": {
+  "size": "0xb0",
+  "fields": [
+   {
+    "member": "variableBindingSet",
+    "offset": "0x10",
+    "element": null,
+    "kind": "pointer"
+   },
+   {
+    "member": "pBlenderGenerator",
+    "offset": "0x50",
+    "element": null,
+    "kind": "pointer"
+   },
+   {
+    "member": "EventToFreezeBlendValue.id",
+    "offset": "0x58",
+    "element": null,
+    "kind": "event-id"
+   },
+   {
+    "member": "EventToFreezeBlendValue.payload",
+    "offset": "0x60",
+    "element": null,
+    "kind": "pointer"
+   },
+   {
+    "member": "EventToCrossBlend.id",
+    "offset": "0x68",
+    "element": null,
+    "kind": "event-id"
+   },
+   {
+    "member": "EventToCrossBlend.payload",
+    "offset": "0x70",
+    "element": null,
+    "kind": "pointer"
+   }
+  ]
+ },
+ "BSEventOnFalseToTrueModifier": {
+  "size": "0xa0",
+  "fields": [
+   {
+    "member": "variableBindingSet",
+    "offset": "0x10",
+    "element": null,
+    "kind": "pointer"
+   },
+   {
+    "member": "EventToSend1.id",
+    "offset": "0x58",
+    "element": null,
+    "kind": "event-id"
+   },
+   {
+    "member": "EventToSend1.payload",
+    "offset": "0x60",
+    "element": null,
+    "kind": "pointer"
+   },
+   {
+    "member": "EventToSend2.id",
+    "offset": "0x70",
+    "element": null,
+    "kind": "event-id"
+   },
+   {
+    "member": "EventToSend2.payload",
+    "offset": "0x78",
+    "element": null,
+    "kind": "pointer"
+   },
+   {
+    "member": "EventToSend3.id",
+    "offset": "0x88",
+    "element": null,
+    "kind": "event-id"
+   },
+   {
+    "member": "EventToSend3.payload",
+    "offset": "0x90",
+    "element": null,
+    "kind": "pointer"
+   }
+  ]
+ },
+ "BSIsActiveModifier": {
+  "size": "0x60",
+  "fields": [
+   {
+    "member": "variableBindingSet",
+    "offset": "0x10",
+    "element": null,
+    "kind": "pointer"
+   }
+  ]
+ },
+ "BSModifyOnceModifier": {
+  "size": "0x68",
+  "fields": [
+   {
+    "member": "variableBindingSet",
+    "offset": "0x10",
+    "element": null,
+    "kind": "pointer"
+   },
+   {
+    "member": "pOnActivateModifier",
+    "offset": "0x50",
+    "element": null,
+    "kind": "pointer"
+   },
+   {
+    "member": "pOnDeactivateModifier",
+    "offset": "0x60",
+    "element": null,
+    "kind": "pointer"
+   }
+  ]
+ },
+ "BSiStateTaggingGenerator": {
+  "size": "0x60",
+  "fields": [
+   {
+    "member": "variableBindingSet",
+    "offset": "0x10",
+    "element": null,
+    "kind": "pointer"
+   },
+   {
+    "member": "pDefaultGenerator",
+    "offset": "0x50",
+    "element": null,
+    "kind": "pointer"
+   }
+  ]
+ },
+ "hkbBlenderGenerator": {
+  "size": "0xa0",
+  "fields": [
+   {
+    "member": "variableBindingSet",
+    "offset": "0x10",
+    "element": null,
+    "kind": "pointer"
+   },
+   {
+    "member": "children[]",
+    "offset": "0x60",
+    "element": "stride 0x8",
+    "kind": "pointer array"
+   }
+  ]
+ },
+ "hkbBlenderGeneratorChild": {
+  "size": "0x50",
+  "fields": [
+   {
+    "member": "variableBindingSet",
+    "offset": "0x10",
+    "element": null,
+    "kind": "pointer"
+   },
+   {
+    "member": "generator",
+    "offset": "0x30",
+    "element": null,
+    "kind": "pointer"
+   },
+   {
+    "member": "boneWeights",
+    "offset": "0x38",
+    "element": null,
+    "kind": "pointer"
+   }
+  ]
+ },
+ "hkbBlendingTransitionEffect": {
+  "size": "0x90",
+  "fields": [
+   {
+    "member": "variableBindingSet",
+    "offset": "0x10",
+    "element": null,
+    "kind": "pointer"
+   }
+  ]
+ },
+ "hkbBoneWeightArray": {
+  "size": "0x40",
+  "fields": [
+   {
+    "member": "variableBindingSet",
+    "offset": "0x10",
+    "element": null,
+    "kind": "pointer"
+   },
+   {
+    "member": "boneWeights",
+    "offset": "0x30",
+    "element": null,
+    "kind": "per-bone weights (skeleton bone order)"
+   }
+  ]
+ },
+ "hkbClipGenerator": {
+  "size": "0x110",
+  "fields": [
+   {
+    "member": "variableBindingSet",
+    "offset": "0x10",
+    "element": null,
+    "kind": "pointer"
+   },
+   {
+    "member": "animationName",
+    "offset": "0x48",
+    "element": null,
+    "kind": "animation-name (string)"
+   },
+   {
+    "member": "triggers",
+    "offset": "0x50",
+    "element": null,
+    "kind": "pointer"
+   },
+   {
+    "member": "animationBindingIndex",
+    "offset": "0x70",
+    "element": null,
+    "kind": "animation binding index (-1 in every file here)"
+   }
+  ]
+ },
+ "hkbClipTriggerArray": {
+  "size": "0x20",
+  "fields": [
+   {
+    "member": "triggers[].event.id",
+    "offset": "0x8",
+    "element": "array @0x10, stride 0x20",
+    "kind": "event-id"
+   },
+   {
+    "member": "triggers[].event.payload",
+    "offset": "0x10",
+    "element": "array @0x10, stride 0x20",
+    "kind": "pointer"
+   }
+  ]
+ },
+ "hkbEvaluateExpressionModifier": {
+  "size": "0x70",
+  "fields": [
+   {
+    "member": "variableBindingSet",
+    "offset": "0x10",
+    "element": null,
+    "kind": "pointer"
+   },
+   {
+    "member": "expressions",
+    "offset": "0x50",
+    "element": null,
+    "kind": "pointer"
+   }
+  ]
+ },
+ "hkbEventDrivenModifier": {
+  "size": "0x68",
+  "fields": [
+   {
+    "member": "variableBindingSet",
+    "offset": "0x10",
+    "element": null,
+    "kind": "pointer"
+   },
+   {
+    "member": "modifier",
+    "offset": "0x50",
+    "element": null,
+    "kind": "pointer"
+   },
+   {
+    "member": "activateEventId",
+    "offset": "0x58",
+    "element": null,
+    "kind": "event-id"
+   },
+   {
+    "member": "deactivateEventId",
+    "offset": "0x5c",
+    "element": null,
+    "kind": "event-id"
+   }
+  ]
+ },
+ "hkbExpressionCondition": {
+  "size": "0x20",
+  "fields": [
+   {
+    "member": "expression",
+    "offset": "0x10",
+    "element": null,
+    "kind": "expression text: variable / event NAMES (compiled at activation)"
+   }
+  ]
+ },
+ "hkbExpressionDataArray": {
+  "size": "0x20",
+  "fields": [
+   {
+    "member": "expressionsData[].assignmentVariableIndex",
+    "offset": "0x8",
+    "element": "array @0x10, stride 0x18",
+    "kind": "variable-index"
+   },
+   {
+    "member": "expressionsData[].assignmentEventIndex",
+    "offset": "0xc",
+    "element": "array @0x10, stride 0x18",
+    "kind": "event-id"
+   },
+   {
+    "member": "expressionsData[].expression",
+    "offset": "0x0",
+    "element": "array @0x10, stride 0x18",
+    "kind": "expression text: variable / event NAMES"
+   }
+  ]
+ },
+ "hkbManualSelectorGenerator": {
+  "size": "0x60",
+  "fields": [
+   {
+    "member": "variableBindingSet",
+    "offset": "0x10",
+    "element": null,
+    "kind": "pointer"
+   },
+   {
+    "member": "generators[]",
+    "offset": "0x48",
+    "element": "stride 0x8",
+    "kind": "pointer array"
+   }
+  ]
+ },
+ "hkbModifierGenerator": {
+  "size": "0x58",
+  "fields": [
+   {
+    "member": "variableBindingSet",
+    "offset": "0x10",
+    "element": null,
+    "kind": "pointer"
+   },
+   {
+    "member": "modifier",
+    "offset": "0x48",
+    "element": null,
+    "kind": "pointer"
+   },
+   {
+    "member": "generator",
+    "offset": "0x50",
+    "element": null,
+    "kind": "pointer"
+   }
+  ]
+ },
+ "hkbModifierList": {
+  "size": "0x60",
+  "fields": [
+   {
+    "member": "variableBindingSet",
+    "offset": "0x10",
+    "element": null,
+    "kind": "pointer"
+   },
+   {
+    "member": "modifiers[]",
+    "offset": "0x50",
+    "element": "stride 0x8",
+    "kind": "pointer array"
+   }
+  ]
+ },
+ "hkbStateMachine": {
+  "size": "0x110",
+  "fields": [
+   {
+    "member": "variableBindingSet",
+    "offset": "0x10",
+    "element": null,
+    "kind": "pointer"
+   },
+   {
+    "member": "eventToSendWhenStateOrTransitionChanges.id",
+    "offset": "0x48",
+    "element": null,
+    "kind": "event-id"
+   },
+   {
+    "member": "eventToSendWhenStateOrTransitionChanges.payload",
+    "offset": "0x50",
+    "element": null,
+    "kind": "pointer"
+   },
+   {
+    "member": "startStateChooser",
+    "offset": "0x60",
+    "element": null,
+    "kind": "pointer"
+   },
+   {
+    "member": "startStateId",
+    "offset": "0x68",
+    "element": null,
+    "kind": "state-id (local)"
+   },
+   {
+    "member": "returnToPreviousStateEventId",
+    "offset": "0x6c",
+    "element": null,
+    "kind": "event-id"
+   },
+   {
+    "member": "randomTransitionEventId",
+    "offset": "0x70",
+    "element": null,
+    "kind": "event-id"
+   },
+   {
+    "member": "transitionToNextHigherStateEventId",
+    "offset": "0x74",
+    "element": null,
+    "kind": "event-id"
+   },
+   {
+    "member": "transitionToNextLowerStateEventId",
+    "offset": "0x78",
+    "element": null,
+    "kind": "event-id"
+   },
+   {
+    "member": "syncVariableIndex",
+    "offset": "0x7c",
+    "element": null,
+    "kind": "variable-index"
+   },
+   {
+    "member": "states[]",
+    "offset": "0x90",
+    "element": "stride 0x8",
+    "kind": "pointer array"
+   },
+   {
+    "member": "wildcardTransitions",
+    "offset": "0xa0",
+    "element": null,
+    "kind": "pointer"
+   }
+  ]
+ },
+ "hkbStateMachineEventPropertyArray": {
+  "size": "0x20",
+  "fields": [
+   {
+    "member": "events[].id",
+    "offset": "0x0",
+    "element": "array @0x10, stride 0x10",
+    "kind": "event-id"
+   },
+   {
+    "member": "events[].payload",
+    "offset": "0x8",
+    "element": "array @0x10, stride 0x10",
+    "kind": "pointer"
+   }
+  ]
+ },
+ "hkbStateMachineStateInfo": {
+  "size": "0x78",
+  "fields": [
+   {
+    "member": "variableBindingSet",
+    "offset": "0x10",
+    "element": null,
+    "kind": "pointer"
+   },
+   {
+    "member": "listeners[]",
+    "offset": "0x30",
+    "element": "stride 0x8",
+    "kind": "pointer array"
+   },
+   {
+    "member": "enterNotifyEvents",
+    "offset": "0x40",
+    "element": null,
+    "kind": "pointer"
+   },
+   {
+    "member": "exitNotifyEvents",
+    "offset": "0x48",
+    "element": null,
+    "kind": "pointer"
+   },
+   {
+    "member": "transitions",
+    "offset": "0x50",
+    "element": null,
+    "kind": "pointer"
+   },
+   {
+    "member": "generator",
+    "offset": "0x58",
+    "element": null,
+    "kind": "pointer"
+   },
+   {
+    "member": "stateId",
+    "offset": "0x68",
+    "element": null,
+    "kind": "state-id (unique within the parent state machine)"
+   }
+  ]
+ },
+ "hkbStateMachineTransitionInfoArray": {
+  "size": "0x20",
+  "fields": [
+   {
+    "member": "transitions[].triggerInterval.enterEventId",
+    "offset": "0x0",
+    "element": "array @0x10, stride 0x48",
+    "kind": "event-id"
+   },
+   {
+    "member": "transitions[].triggerInterval.exitEventId",
+    "offset": "0x4",
+    "element": "array @0x10, stride 0x48",
+    "kind": "event-id"
+   },
+   {
+    "member": "transitions[].initiateInterval.enterEventId",
+    "offset": "0x10",
+    "element": "array @0x10, stride 0x48",
+    "kind": "event-id"
+   },
+   {
+    "member": "transitions[].initiateInterval.exitEventId",
+    "offset": "0x14",
+    "element": "array @0x10, stride 0x48",
+    "kind": "event-id"
+   },
+   {
+    "member": "transitions[].transition",
+    "offset": "0x20",
+    "element": "array @0x10, stride 0x48",
+    "kind": "pointer"
+   },
+   {
+    "member": "transitions[].condition",
+    "offset": "0x28",
+    "element": "array @0x10, stride 0x48",
+    "kind": "pointer"
+   },
+   {
+    "member": "transitions[].eventId",
+    "offset": "0x30",
+    "element": "array @0x10, stride 0x48",
+    "kind": "event-id"
+   },
+   {
+    "member": "transitions[].toStateId",
+    "offset": "0x34",
+    "element": "array @0x10, stride 0x48",
+    "kind": "state-id (local to the state machine)"
+   },
+   {
+    "member": "transitions[].fromNestedStateId",
+    "offset": "0x38",
+    "element": "array @0x10, stride 0x48",
+    "kind": "state-id (local to the state machine)"
+   },
+   {
+    "member": "transitions[].toNestedStateId",
+    "offset": "0x3c",
+    "element": "array @0x10, stride 0x48",
+    "kind": "state-id (local to the state machine)"
+   }
+  ]
+ },
+ "hkbStringEventPayload": {
+  "size": "0x18",
+  "fields": []
+ },
+ "hkbTwistModifier": {
+  "size": "0x90",
+  "fields": [
+   {
+    "member": "variableBindingSet",
+    "offset": "0x10",
+    "element": null,
+    "kind": "pointer"
+   },
+   {
+    "member": "startBoneIndex",
+    "offset": "0x64",
+    "element": null,
+    "kind": "bone index (skeleton)"
+   },
+   {
+    "member": "endBoneIndex",
+    "offset": "0x66",
+    "element": null,
+    "kind": "bone index (skeleton)"
+   }
+  ]
+ },
+ "hkbVariableBindingSet": {
+  "size": "0x28",
+  "fields": [
+   {
+    "member": "bindings[].variableIndex",
+    "offset": "0x1c",
+    "element": "array @0x10, stride 0x28",
+    "kind": "variable-index (bindingType 0) / character-property-index (bindingType 1 @+0x21)"
+   }
+  ]
+ }
+}

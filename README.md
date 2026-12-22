@@ -1,0 +1,42 @@
+# Vanilla Plus Controls
+
+SKSE plugin for Skyrim Special Edition and Anniversary Edition: movement, target lock, dodging, sliding, held power attacks, dual wield blocking, mounted combat and swimming. No scripts and no Pandora or Nemesis run.
+
+This repository holds the plugin source. Animations, sounds and the runtime archive are not in it.
+
+## Requirements
+
+- [SKSE64](https://skse.silverlock.org/)
+- [Address Library for SKSE Plugins](https://www.nexusmods.com/skyrimspecialedition/mods/32444)
+- Optional: [SKSE Menu Framework](https://www.nexusmods.com/skyrimspecialedition/mods/120352) for the F1 menu and the lock-on marker
+
+## Compatibility
+
+- AE 1.6.1170: tested.
+- SE 1.5.97, other 1.6.x versions and 1.7.x: not tested.
+- Skyrim VR: built in, never run. Needs [VR Address Library for SKSEVR](https://www.nexusmods.com/skyrimspecialedition/mods/58101).
+
+`VanillaPlusControls.log` lists every hook as installed or not installed at startup. Reports: set `bLogDiagnostics=1` and include the log and the game version.
+
+## Build
+
+Use Visual Studio with C++ desktop support, CMake 3.25 or newer and Ninja. Install spdlog, fmt, directxtk, directxmath and rapidcsv with vcpkg for x64-windows-static-md.
+
+1. Clone [CommonLibSSE-NG](https://github.com/alandtse/CommonLibSSE-NG) 16.7.0 with its OpenVR submodule into `extern/CommonLibSSE-NG`, or set `VPC_COMMONLIB_DIR`.
+2. Set `VCPKG_ROOT` to the vcpkg checkout. Run in an x64 developer prompt:
+
+```cmd
+cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release "-DCMAKE_TOOLCHAIN_FILE=%VCPKG_ROOT%/scripts/buildsystems/vcpkg.cmake" -DVCPKG_TARGET_TRIPLET=x64-windows-static-md "-DRAPIDCSV_INCLUDE_DIRS=%VCPKG_ROOT%/installed/x64-windows-static-md/include"
+cmake --build build --target VanillaPlusControls
+```
+
+## Credits
+
+- [CommonLibSSE-NG](https://github.com/alandtse/CommonLibSSE-NG) by alandtse and contributors
+- [Classic Sprinting Redone](https://github.com/Vermunds/ClassicSprintingRedone-SE) by Vermunds: hold to sprint, see [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)
+- [Combat Gameplay Overhaul](https://www.nexusmods.com/skyrimspecialedition/mods/33767) by DServant: model for the jump layer and lean
+- Hook addresses: Open Animation Replacer and True Directional Movement by Ersh, Valhalla Combat and Shield of Stamina by dTry, PGPatcher by hakasapl, Sink Or Swim, Immersive Weapon Switch
+
+## License
+
+Copyright (C) 2026 Saruzoru. [GPL-3.0-or-later](LICENSE). Covers the source in this repository, not the game's files or separately installed assets.

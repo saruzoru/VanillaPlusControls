@@ -1,0 +1,1276 @@
+{
+ "1hm_behavior": [
+  {
+   "vanilla_offset": "0x582a0",
+   "vpc_offset": "0x68390",
+   "object": "hkbStateMachineStateInfo('DualWield_PowerAttackForward', id 9)",
+   "source": "jlha",
+   "nemesis_ids": [
+    "jlha:#2985"
+   ],
+   "feature": "hold-attack",
+   "needed_by_vpc": true,
+   "features": [
+    "hold-attack"
+   ],
+   "anchor": {
+    "cls": "hkbStateMachineStateInfo",
+    "name": "DualWield_PowerAttackForward",
+    "stateId": 9,
+    "referencedBy": [
+     {
+      "cls": "hkbStateMachine",
+      "member": "states",
+      "name": "1HM_AttackBehavior"
+     }
+    ],
+    "stateMachine": "1HM_AttackBehavior",
+    "nameUniqueInVanilla": true
+   },
+   "edits": [
+    {
+     "path": [
+      "generator"
+     ],
+     "kind": "pointer",
+     "old": "hkbStateMachine('DualWield_PowerAttackForwardBehavior')",
+     "new": "hkbManualSelectorGenerator('JLHA_DW_PlayerOrNPC_MSG') [NEW]",
+     "new_ref": 427056
+    }
+   ],
+   "clean_graft": true,
+   "notes": [
+    "pointer swap; new subtree wraps the old target"
+   ],
+   "id": "3P-1HM-E01"
+  },
+  {
+   "vanilla_offset": "0x59340",
+   "vpc_offset": "0x6ad50",
+   "object": "hkbStateMachineStateInfo('H2H_AttackRightPowerCombo', id 11)",
+   "source": "jlha",
+   "nemesis_ids": [
+    "jlha:#2966"
+   ],
+   "feature": "hold-attack",
+   "needed_by_vpc": true,
+   "features": [
+    "hold-attack"
+   ],
+   "anchor": {
+    "cls": "hkbStateMachineStateInfo",
+    "name": "H2H_AttackRightPowerCombo",
+    "stateId": 11,
+    "referencedBy": [
+     {
+      "cls": "hkbStateMachine",
+      "member": "states",
+      "name": "1HM_AttackBehavior"
+     }
+    ],
+    "stateMachine": "1HM_AttackBehavior",
+    "nameUniqueInVanilla": true
+   },
+   "edits": [
+    {
+     "path": [
+      "generator"
+     ],
+     "kind": "pointer",
+     "old": "BSiStateTaggingGenerator('H2H_AttackRightPowerCombo_iStateGen')",
+     "new": "hkbManualSelectorGenerator('JLHA_H2HCombo_PlayerOrNPC_MSG') [NEW]",
+     "new_ref": 437744
+    }
+   ],
+   "clean_graft": true,
+   "notes": [
+    "pointer swap; new subtree wraps the old target"
+   ],
+   "id": "3P-1HM-E02"
+  },
+  {
+   "vanilla_offset": "0x59f20",
+   "vpc_offset": "0x6c470",
+   "object": "hkbStateMachineStateInfo('LeftHand_AttackPowerForward', id 13)",
+   "source": "jlha",
+   "nemesis_ids": [
+    "jlha:#2954"
+   ],
+   "feature": "hold-attack",
+   "needed_by_vpc": true,
+   "features": [
+    "hold-attack"
+   ],
+   "anchor": {
+    "cls": "hkbStateMachineStateInfo",
+    "name": "LeftHand_AttackPowerForward",
+    "stateId": 13,
+    "referencedBy": [
+     {
+      "cls": "hkbStateMachine",
+      "member": "states",
+      "name": "1HM_AttackBehavior"
+     }
+    ],
+    "stateMachine": "1HM_AttackBehavior",
+    "nameUniqueInVanilla": true
+   },
+   "edits": [
+    {
+     "path": [
+      "generator"
+     ],
+     "kind": "pointer",
+     "old": "hkbStateMachine('LeftHand_AttackPowerForwardBehavior')",
+     "new": "hkbManualSelectorGenerator('JLHA_LHFwd_PlayerOrNPC_MSG') [NEW]",
+     "new_ref": 443712
+    }
+   ],
+   "clean_graft": true,
+   "notes": [
+    "pointer swap; new subtree wraps the old target"
+   ],
+   "id": "3P-1HM-E03"
+  },
+  {
+   "vanilla_offset": "0x5a710",
+   "vpc_offset": "0x6d7f0",
+   "object": "hkbStateMachineStateInfo('LeftHand_AttackPowerInPlace', id 14)",
+   "source": "jlha",
+   "nemesis_ids": [
+    "jlha:#2942"
+   ],
+   "feature": "hold-attack",
+   "needed_by_vpc": true,
+   "features": [
+    "hold-attack"
+   ],
+   "anchor": {
+    "cls": "hkbStateMachineStateInfo",
+    "name": "LeftHand_AttackPowerInPlace",
+    "stateId": 14,
+    "referencedBy": [
+     {
+      "cls": "hkbStateMachine",
+      "member": "states",
+      "name": "1HM_AttackBehavior"
+     }
+    ],
+    "stateMachine": "1HM_AttackBehavior",
+    "nameUniqueInVanilla": true
+   },
+   "edits": [
+    {
+     "path": [
+      "generator"
+     ],
+     "kind": "pointer",
+     "old": "hkbStateMachine('LeftHand_AttackPowerInPlace_Behavior')",
+     "new": "hkbManualSelectorGenerator('JLHA_LHInPlace_PlayerOrNPC_MSG') [NEW]",
+     "new_ref": 448704
+    }
+   ],
+   "clean_graft": true,
+   "notes": [
+    "pointer swap; new subtree wraps the old target"
+   ],
+   "id": "3P-1HM-E04"
+  },
+  {
+   "vanilla_offset": "0x5b7c0",
+   "vpc_offset": "0x6f560",
+   "object": "hkbStateMachineStateInfo('LeftHand_AttackPowerRight', id 15)",
+   "source": "jlha",
+   "nemesis_ids": [
+    "jlha:#2917"
+   ],
+   "feature": "hold-attack",
+   "needed_by_vpc": true,
+   "features": [
+    "hold-attack"
+   ],
+   "anchor": {
+    "cls": "hkbStateMachineStateInfo",
+    "name": "LeftHand_AttackPowerRight",
+    "stateId": 15,
+    "referencedBy": [
+     {
+      "cls": "hkbStateMachine",
+      "member": "states",
+      "name": "1HM_AttackBehavior"
+     }
+    ],
+    "stateMachine": "1HM_AttackBehavior",
+    "nameUniqueInVanilla": true
+   },
+   "edits": [
+    {
+     "path": [
+      "generator"
+     ],
+     "kind": "pointer",
+     "old": "hkbStateMachine('LeftHand_AttackPowerRightBehavior')",
+     "new": "hkbManualSelectorGenerator('JLHA_LHRight_PlayerOrNPC_MSG') [NEW]",
+     "new_ref": 456240
+    }
+   ],
+   "clean_graft": true,
+   "notes": [
+    "pointer swap; new subtree wraps the old target"
+   ],
+   "id": "3P-1HM-E05"
+  },
+  {
+   "vanilla_offset": "0x5bf40",
+   "vpc_offset": "0x70840",
+   "object": "hkbStateMachineStateInfo('LeftHand_AttackPowerLeft', id 16)",
+   "source": "jlha",
+   "nemesis_ids": [
+    "jlha:#2906"
+   ],
+   "feature": "hold-attack",
+   "needed_by_vpc": true,
+   "features": [
+    "hold-attack"
+   ],
+   "anchor": {
+    "cls": "hkbStateMachineStateInfo",
+    "name": "LeftHand_AttackPowerLeft",
+    "stateId": 16,
+    "referencedBy": [
+     {
+      "cls": "hkbStateMachine",
+      "member": "states",
+      "name": "1HM_AttackBehavior"
+     }
+    ],
+    "stateMachine": "1HM_AttackBehavior",
+    "nameUniqueInVanilla": true
+   },
+   "edits": [
+    {
+     "path": [
+      "generator"
+     ],
+     "kind": "pointer",
+     "old": "hkbStateMachine('LeftHand_AttackPowerLeftBehavior')",
+     "new": "hkbManualSelectorGenerator('JLHA_LHLeft_PlayerOrNPC_MSG') [NEW]",
+     "new_ref": 461072
+    }
+   ],
+   "clean_graft": true,
+   "notes": [
+    "pointer swap; new subtree wraps the old target"
+   ],
+   "id": "3P-1HM-E06"
+  },
+  {
+   "vanilla_offset": "0x5c6b0",
+   "vpc_offset": "0x71af0",
+   "object": "hkbStateMachineStateInfo('LeftHand_AttackPowerBack', id 17)",
+   "source": "jlha",
+   "nemesis_ids": [
+    "jlha:#2895"
+   ],
+   "feature": "hold-attack",
+   "needed_by_vpc": true,
+   "features": [
+    "hold-attack"
+   ],
+   "anchor": {
+    "cls": "hkbStateMachineStateInfo",
+    "name": "LeftHand_AttackPowerBack",
+    "stateId": 17,
+    "referencedBy": [
+     {
+      "cls": "hkbStateMachine",
+      "member": "states",
+      "name": "1HM_AttackBehavior"
+     }
+    ],
+    "stateMachine": "1HM_AttackBehavior",
+    "nameUniqueInVanilla": true
+   },
+   "edits": [
+    {
+     "path": [
+      "generator"
+     ],
+     "kind": "pointer",
+     "old": "hkbStateMachine('LeftHand_AttackPowerBackBehavior')",
+     "new": "hkbManualSelectorGenerator('JLHA_LHBack_PlayerOrNPC_MSG') [NEW]",
+     "new_ref": 465856
+    }
+   ],
+   "clean_graft": true,
+   "notes": [
+    "pointer swap; new subtree wraps the old target"
+   ],
+   "id": "3P-1HM-E07"
+  },
+  {
+   "vanilla_offset": "0x5ce20",
+   "vpc_offset": "0x72de0",
+   "object": "hkbStateMachineStateInfo('H2H_AttackRightPowerForwardRightHand', id 18)",
+   "source": "jlha",
+   "nemesis_ids": [
+    "jlha:#2884"
+   ],
+   "feature": "hold-attack",
+   "needed_by_vpc": true,
+   "features": [
+    "hold-attack"
+   ],
+   "anchor": {
+    "cls": "hkbStateMachineStateInfo",
+    "name": "H2H_AttackRightPowerForwardRightHand",
+    "stateId": 18,
+    "referencedBy": [
+     {
+      "cls": "hkbStateMachine",
+      "member": "states",
+      "name": "1HM_AttackBehavior"
+     }
+    ],
+    "stateMachine": "1HM_AttackBehavior",
+    "nameUniqueInVanilla": true
+   },
+   "edits": [
+    {
+     "path": [
+      "generator"
+     ],
+     "kind": "pointer",
+     "old": "hkbStateMachine('H2H_AttackRightPowerForwardRightHandBehavior')",
+     "new": "hkbManualSelectorGenerator('JLHA_H2HFwdR_PlayerOrNPC_MSG') [NEW]",
+     "new_ref": 470672
+    }
+   ],
+   "clean_graft": true,
+   "notes": [
+    "pointer swap; new subtree wraps the old target"
+   ],
+   "id": "3P-1HM-E08"
+  },
+  {
+   "vanilla_offset": "0x5dc00",
+   "vpc_offset": "0x74640",
+   "object": "hkbStateMachineStateInfo('H2H_AttackRightPowerForwardLeftHand', id 19)",
+   "source": "jlha",
+   "nemesis_ids": [
+    "jlha:#2867"
+   ],
+   "feature": "hold-attack",
+   "needed_by_vpc": true,
+   "features": [
+    "hold-attack"
+   ],
+   "anchor": {
+    "cls": "hkbStateMachineStateInfo",
+    "name": "H2H_AttackRightPowerForwardLeftHand",
+    "stateId": 19,
+    "referencedBy": [
+     {
+      "cls": "hkbStateMachine",
+      "member": "states",
+      "name": "1HM_AttackBehavior"
+     }
+    ],
+    "stateMachine": "1HM_AttackBehavior",
+    "nameUniqueInVanilla": true
+   },
+   "edits": [
+    {
+     "path": [
+      "generator"
+     ],
+     "kind": "pointer",
+     "old": "hkbStateMachine('H2H_AttackRightPowerForwardLeftHandBehavior')",
+     "new": "hkbManualSelectorGenerator('JLHA_H2HFwdL_PlayerOrNPC_MSG') [NEW]",
+     "new_ref": 476912
+    }
+   ],
+   "clean_graft": true,
+   "notes": [
+    "pointer swap; new subtree wraps the old target"
+   ],
+   "id": "3P-1HM-E09"
+  },
+  {
+   "vanilla_offset": "0x517b0",
+   "vpc_offset": "0x5f330",
+   "object": "hkbStateMachineStateInfo('Weap_DefaultAttackPower_MSG', id 0)",
+   "source": "jlha",
+   "nemesis_ids": [
+    "jlha:#3093"
+   ],
+   "feature": "hold-attack",
+   "needed_by_vpc": true,
+   "features": [
+    "hold-attack"
+   ],
+   "anchor": {
+    "cls": "hkbStateMachineStateInfo",
+    "name": "Weap_DefaultAttackPower_MSG",
+    "stateId": 0,
+    "referencedBy": [
+     {
+      "cls": "hkbStateMachine",
+      "member": "states",
+      "name": "Weap_AttackPower_Behavior"
+     }
+    ],
+    "stateMachine": "Weap_AttackPower_Behavior",
+    "nameUniqueInVanilla": true
+   },
+   "edits": [
+    {
+     "path": [
+      "generator"
+     ],
+     "kind": "pointer",
+     "old": "hkbManualSelectorGenerator('Weap_AttackPower_MSG')",
+     "new": "hkbManualSelectorGenerator('JLHA_InPlace_PlayerOrNPC_MSG') [NEW]",
+     "new_ref": 390096
+    }
+   ],
+   "clean_graft": true,
+   "notes": [
+    "pointer swap; new subtree wraps the old target"
+   ],
+   "id": "3P-1HM-E10"
+  },
+  {
+   "vanilla_offset": "0x501f0",
+   "vpc_offset": "0x5b840",
+   "object": "hkbStateMachineStateInfo('Weap_DefaultAttackPowerRight', id 0)",
+   "source": "jlha",
+   "nemesis_ids": [
+    "jlha:#3149"
+   ],
+   "feature": "hold-attack",
+   "needed_by_vpc": true,
+   "features": [
+    "hold-attack"
+   ],
+   "anchor": {
+    "cls": "hkbStateMachineStateInfo",
+    "name": "Weap_DefaultAttackPowerRight",
+    "stateId": 0,
+    "referencedBy": [
+     {
+      "cls": "hkbStateMachine",
+      "member": "states",
+      "name": "Weap_AttackPowerRight_Behavior"
+     }
+    ],
+    "stateMachine": "Weap_AttackPowerRight_Behavior",
+    "nameUniqueInVanilla": true
+   },
+   "edits": [
+    {
+     "path": [
+      "generator"
+     ],
+     "kind": "pointer",
+     "old": "hkbManualSelectorGenerator('Weap_AttackPowerRight_MSG')",
+     "new": "hkbManualSelectorGenerator('JLHA_Rt_PlayerOrNPC_MSG') [NEW]",
+     "new_ref": 375008
+    }
+   ],
+   "clean_graft": true,
+   "notes": [
+    "pointer swap; new subtree wraps the old target"
+   ],
+   "id": "3P-1HM-E11"
+  },
+  {
+   "vanilla_offset": "0x4ec40",
+   "vpc_offset": "0x57d20",
+   "object": "hkbStateMachineStateInfo('Weap_DefaultAttackPowerLft_MSG', id 0)",
+   "source": "jlha",
+   "nemesis_ids": [
+    "jlha:#3179"
+   ],
+   "feature": "hold-attack",
+   "needed_by_vpc": true,
+   "features": [
+    "hold-attack"
+   ],
+   "anchor": {
+    "cls": "hkbStateMachineStateInfo",
+    "name": "Weap_DefaultAttackPowerLft_MSG",
+    "stateId": 0,
+    "referencedBy": [
+     {
+      "cls": "hkbStateMachine",
+      "member": "states",
+      "name": "Weap_AttackPowerLft_Behavior"
+     }
+    ],
+    "stateMachine": "Weap_AttackPowerLft_Behavior",
+    "nameUniqueInVanilla": true
+   },
+   "edits": [
+    {
+     "path": [
+      "generator"
+     ],
+     "kind": "pointer",
+     "old": "hkbManualSelectorGenerator('Weap_AttackPowerLft_MSG')",
+     "new": "hkbManualSelectorGenerator('JLHA_Lft_PlayerOrNPC_MSG') [NEW]",
+     "new_ref": 359872
+    }
+   ],
+   "clean_graft": true,
+   "notes": [
+    "pointer swap; new subtree wraps the old target"
+   ],
+   "id": "3P-1HM-E12"
+  },
+  {
+   "vanilla_offset": "0x4d670",
+   "vpc_offset": "0x541a0",
+   "object": "hkbStateMachineStateInfo('Weap_DefaultAttackPowerBwd', id 0)",
+   "source": "jlha",
+   "nemesis_ids": [
+    "jlha:#3209"
+   ],
+   "feature": "hold-attack",
+   "needed_by_vpc": true,
+   "features": [
+    "hold-attack"
+   ],
+   "anchor": {
+    "cls": "hkbStateMachineStateInfo",
+    "name": "Weap_DefaultAttackPowerBwd",
+    "stateId": 0,
+    "referencedBy": [
+     {
+      "cls": "hkbStateMachine",
+      "member": "states",
+      "name": "Weap_AttackPowerBwd_Behavior"
+     }
+    ],
+    "stateMachine": "Weap_AttackPowerBwd_Behavior",
+    "nameUniqueInVanilla": true
+   },
+   "edits": [
+    {
+     "path": [
+      "generator"
+     ],
+     "kind": "pointer",
+     "old": "hkbManualSelectorGenerator('Weap_AttackPowerBwd_MSG')",
+     "new": "hkbManualSelectorGenerator('JLHA_Bwd_PlayerOrNPC_MSG') [NEW]",
+     "new_ref": 344640
+    }
+   ],
+   "clean_graft": true,
+   "notes": [
+    "pointer swap; new subtree wraps the old target"
+   ],
+   "id": "3P-1HM-E13"
+  },
+  {
+   "vanilla_offset": "0x4bb10",
+   "vpc_offset": "0x4c140",
+   "object": "hkbStateMachineStateInfo('Weap_DefaultAttackPowerFwd', id 0)",
+   "source": "jlha",
+   "nemesis_ids": [
+    "jlha:#3239"
+   ],
+   "feature": "hold-attack",
+   "needed_by_vpc": true,
+   "features": [
+    "hold-attack"
+   ],
+   "anchor": {
+    "cls": "hkbStateMachineStateInfo",
+    "name": "Weap_DefaultAttackPowerFwd",
+    "stateId": 0,
+    "referencedBy": [
+     {
+      "cls": "hkbStateMachine",
+      "member": "states",
+      "name": "Weap_AttackPowerFwd_Behavior"
+     }
+    ],
+    "stateMachine": "Weap_AttackPowerFwd_Behavior",
+    "nameUniqueInVanilla": true
+   },
+   "edits": [
+    {
+     "path": [
+      "generator"
+     ],
+     "kind": "pointer",
+     "old": "hkbManualSelectorGenerator('Weap_AttackPowerFwd_MSG')",
+     "new": "hkbManualSelectorGenerator('JLHA_Fwd_PlayerOrNPC_MSG') [NEW]",
+     "new_ref": 311776
+    }
+   ],
+   "clean_graft": true,
+   "notes": [
+    "pointer swap; new subtree wraps the old target"
+   ],
+   "id": "3P-1HM-E14"
+  },
+  {
+   "vanilla_offset": "0x58c80",
+   "vpc_offset": "0x68e00",
+   "object": "hkbClipGenerator('DWDagDag_SpecialAttackPower')",
+   "source": "pandora-template",
+   "nemesis_ids": [],
+   "feature": "pandora",
+   "needed_by_vpc": false,
+   "features": [],
+   "anchor": {
+    "cls": "hkbClipGenerator",
+    "name": "DWDagDag_SpecialAttackPower",
+    "referencedBy": [
+     {
+      "cls": "hkbManualSelectorGenerator",
+      "member": "generators",
+      "name": "DualWield_Dagger_PowerAttackForward_MSG"
+     }
+    ],
+    "nameUniqueInVanilla": true
+   },
+   "edits": [
+    {
+     "path": [
+      "variableBindingSet"
+     ],
+     "kind": "pointer",
+     "old": "null",
+     "new": "hkbVariableBindingSet@0x68ad0 [vanilla]",
+     "new_ref": 428752
+    }
+   ],
+   "clean_graft": false,
+   "notes": [
+    "re-points to a different existing object"
+   ],
+   "id": "3P-1HM-E15"
+  }
+ ],
+ "_1stperson/1hm_behavior": [
+  {
+   "vanilla_offset": "0x4bd00",
+   "vpc_offset": "0x56e30",
+   "object": "hkbStateMachineStateInfo('DualWield_PowerAttackForward', id 9)",
+   "source": "jlha",
+   "nemesis_ids": [
+    "jlha:#2822"
+   ],
+   "feature": "hold-attack",
+   "needed_by_vpc": true,
+   "features": [
+    "hold-attack"
+   ],
+   "anchor": {
+    "cls": "hkbStateMachineStateInfo",
+    "name": "DualWield_PowerAttackForward",
+    "stateId": 9,
+    "referencedBy": [
+     {
+      "cls": "hkbStateMachine",
+      "member": "states",
+      "name": "1HM_AttackBehavior"
+     }
+    ],
+    "stateMachine": "1HM_AttackBehavior",
+    "nameUniqueInVanilla": true
+   },
+   "edits": [
+    {
+     "path": [
+      "generator"
+     ],
+     "kind": "pointer",
+     "old": "hkbStateMachine('DualWield_PowerAttackForwardBehavior')",
+     "new": "hkbManualSelectorGenerator('JLHA_DW_ByType_MSG') [NEW]",
+     "new_ref": 356048
+    }
+   ],
+   "clean_graft": true,
+   "notes": [
+    "pointer swap; new subtree wraps the old target"
+   ],
+   "id": "1P-1HM-E01"
+  },
+  {
+   "vanilla_offset": "0x4cda0",
+   "vpc_offset": "0x59760",
+   "object": "hkbStateMachineStateInfo('H2H_AttackRightPowerCombo', id 11)",
+   "source": "jlha",
+   "nemesis_ids": [
+    "jlha:#2803"
+   ],
+   "feature": "hold-attack",
+   "needed_by_vpc": true,
+   "features": [
+    "hold-attack"
+   ],
+   "anchor": {
+    "cls": "hkbStateMachineStateInfo",
+    "name": "H2H_AttackRightPowerCombo",
+    "stateId": 11,
+    "referencedBy": [
+     {
+      "cls": "hkbStateMachine",
+      "member": "states",
+      "name": "1HM_AttackBehavior"
+     }
+    ],
+    "stateMachine": "1HM_AttackBehavior",
+    "nameUniqueInVanilla": true
+   },
+   "edits": [
+    {
+     "path": [
+      "generator"
+     ],
+     "kind": "pointer",
+     "old": "BSiStateTaggingGenerator('H2H_AttackRightPowerCombo_iStateGen')",
+     "new": "BSiStateTaggingGenerator('JLHA_H2HCombo0_iStateGen') [NEW]",
+     "new_ref": 366592
+    }
+   ],
+   "clean_graft": true,
+   "notes": [
+    "pointer swap; old target no longer referenced from here (not wrapped)"
+   ],
+   "id": "1P-1HM-E02"
+  },
+  {
+   "vanilla_offset": "0x4d980",
+   "vpc_offset": "0x5a2b0",
+   "object": "hkbStateMachineStateInfo('LeftHand_AttackPowerForward', id 13)",
+   "source": "jlha",
+   "nemesis_ids": [
+    "jlha:#2791"
+   ],
+   "feature": "hold-attack",
+   "needed_by_vpc": true,
+   "features": [
+    "hold-attack"
+   ],
+   "anchor": {
+    "cls": "hkbStateMachineStateInfo",
+    "name": "LeftHand_AttackPowerForward",
+    "stateId": 13,
+    "referencedBy": [
+     {
+      "cls": "hkbStateMachine",
+      "member": "states",
+      "name": "1HM_AttackBehavior"
+     }
+    ],
+    "stateMachine": "1HM_AttackBehavior",
+    "nameUniqueInVanilla": true
+   },
+   "edits": [
+    {
+     "path": [
+      "generator"
+     ],
+     "kind": "pointer",
+     "old": "hkbStateMachine('LeftHand_AttackPowerForwardBehavior')",
+     "new": "hkbManualSelectorGenerator('JLHA_LHFwd_ByType_MSG') [NEW]",
+     "new_ref": 369536
+    }
+   ],
+   "clean_graft": true,
+   "notes": [
+    "pointer swap; new subtree wraps the old target"
+   ],
+   "id": "1P-1HM-E03"
+  },
+  {
+   "vanilla_offset": "0x4e170",
+   "vpc_offset": "0x5b5a0",
+   "object": "hkbStateMachineStateInfo('LeftHand_AttackPowerInPlace', id 14)",
+   "source": "jlha",
+   "nemesis_ids": [
+    "jlha:#2779"
+   ],
+   "feature": "hold-attack",
+   "needed_by_vpc": true,
+   "features": [
+    "hold-attack"
+   ],
+   "anchor": {
+    "cls": "hkbStateMachineStateInfo",
+    "name": "LeftHand_AttackPowerInPlace",
+    "stateId": 14,
+    "referencedBy": [
+     {
+      "cls": "hkbStateMachine",
+      "member": "states",
+      "name": "1HM_AttackBehavior"
+     }
+    ],
+    "stateMachine": "1HM_AttackBehavior",
+    "nameUniqueInVanilla": true
+   },
+   "edits": [
+    {
+     "path": [
+      "generator"
+     ],
+     "kind": "pointer",
+     "old": "hkbStateMachine('LeftHand_AttackPowerInPlace_Behavior')",
+     "new": "hkbManualSelectorGenerator('JLHA_LHInPlace_NotSneaking_MSG') [NEW]",
+     "new_ref": 374384
+    }
+   ],
+   "clean_graft": true,
+   "notes": [
+    "pointer swap; new subtree wraps the old target"
+   ],
+   "id": "1P-1HM-E04"
+  },
+  {
+   "vanilla_offset": "0x4f220",
+   "vpc_offset": "0x5d280",
+   "object": "hkbStateMachineStateInfo('LeftHand_AttackPowerRight', id 15)",
+   "source": "jlha",
+   "nemesis_ids": [
+    "jlha:#2756"
+   ],
+   "feature": "hold-attack",
+   "needed_by_vpc": true,
+   "features": [
+    "hold-attack"
+   ],
+   "anchor": {
+    "cls": "hkbStateMachineStateInfo",
+    "name": "LeftHand_AttackPowerRight",
+    "stateId": 15,
+    "referencedBy": [
+     {
+      "cls": "hkbStateMachine",
+      "member": "states",
+      "name": "1HM_AttackBehavior"
+     }
+    ],
+    "stateMachine": "1HM_AttackBehavior",
+    "nameUniqueInVanilla": true
+   },
+   "edits": [
+    {
+     "path": [
+      "generator"
+     ],
+     "kind": "pointer",
+     "old": "hkbStateMachine('LeftHand_AttackPowerRightBehavior')",
+     "new": "hkbManualSelectorGenerator('JLHA_LHRight_ByType_MSG') [NEW]",
+     "new_ref": 381776
+    }
+   ],
+   "clean_graft": true,
+   "notes": [
+    "pointer swap; new subtree wraps the old target"
+   ],
+   "id": "1P-1HM-E05"
+  },
+  {
+   "vanilla_offset": "0x4f9a0",
+   "vpc_offset": "0x5e4b0",
+   "object": "hkbStateMachineStateInfo('LeftHand_AttackPowerLeft', id 16)",
+   "source": "jlha",
+   "nemesis_ids": [
+    "jlha:#2745"
+   ],
+   "feature": "hold-attack",
+   "needed_by_vpc": true,
+   "features": [
+    "hold-attack"
+   ],
+   "anchor": {
+    "cls": "hkbStateMachineStateInfo",
+    "name": "LeftHand_AttackPowerLeft",
+    "stateId": 16,
+    "referencedBy": [
+     {
+      "cls": "hkbStateMachine",
+      "member": "states",
+      "name": "1HM_AttackBehavior"
+     }
+    ],
+    "stateMachine": "1HM_AttackBehavior",
+    "nameUniqueInVanilla": true
+   },
+   "edits": [
+    {
+     "path": [
+      "generator"
+     ],
+     "kind": "pointer",
+     "old": "hkbStateMachine('LeftHand_AttackPowerLeftBehavior')",
+     "new": "hkbManualSelectorGenerator('JLHA_LHLeft_ByType_MSG') [NEW]",
+     "new_ref": 386432
+    }
+   ],
+   "clean_graft": true,
+   "notes": [
+    "pointer swap; new subtree wraps the old target"
+   ],
+   "id": "1P-1HM-E06"
+  },
+  {
+   "vanilla_offset": "0x50110",
+   "vpc_offset": "0x5f6d0",
+   "object": "hkbStateMachineStateInfo('LeftHand_AttackPowerBack', id 17)",
+   "source": "jlha",
+   "nemesis_ids": [
+    "jlha:#2734"
+   ],
+   "feature": "hold-attack",
+   "needed_by_vpc": true,
+   "features": [
+    "hold-attack"
+   ],
+   "anchor": {
+    "cls": "hkbStateMachineStateInfo",
+    "name": "LeftHand_AttackPowerBack",
+    "stateId": 17,
+    "referencedBy": [
+     {
+      "cls": "hkbStateMachine",
+      "member": "states",
+      "name": "1HM_AttackBehavior"
+     }
+    ],
+    "stateMachine": "1HM_AttackBehavior",
+    "nameUniqueInVanilla": true
+   },
+   "edits": [
+    {
+     "path": [
+      "generator"
+     ],
+     "kind": "pointer",
+     "old": "hkbStateMachine('LeftHand_AttackPowerBackBehavior')",
+     "new": "hkbManualSelectorGenerator('JLHA_LHBack_ByType_MSG') [NEW]",
+     "new_ref": 391072
+    }
+   ],
+   "clean_graft": true,
+   "notes": [
+    "pointer swap; new subtree wraps the old target"
+   ],
+   "id": "1P-1HM-E07"
+  },
+  {
+   "vanilla_offset": "0x50880",
+   "vpc_offset": "0x60910",
+   "object": "hkbStateMachineStateInfo('H2H_AttackRightPowerForwardRightHand', id 18)",
+   "source": "jlha",
+   "nemesis_ids": [
+    "jlha:#2723"
+   ],
+   "feature": "hold-attack",
+   "needed_by_vpc": true,
+   "features": [
+    "hold-attack"
+   ],
+   "anchor": {
+    "cls": "hkbStateMachineStateInfo",
+    "name": "H2H_AttackRightPowerForwardRightHand",
+    "stateId": 18,
+    "referencedBy": [
+     {
+      "cls": "hkbStateMachine",
+      "member": "states",
+      "name": "1HM_AttackBehavior"
+     }
+    ],
+    "stateMachine": "1HM_AttackBehavior",
+    "nameUniqueInVanilla": true
+   },
+   "edits": [
+    {
+     "path": [
+      "generator"
+     ],
+     "kind": "pointer",
+     "old": "hkbStateMachine('H2H_AttackRightPowerForwardRightHandBehavior')",
+     "new": "BSiStateTaggingGenerator('JLHA_H2HFwdR0_iStateGen') [NEW]",
+     "new_ref": 395712
+    }
+   ],
+   "clean_graft": true,
+   "notes": [
+    "pointer swap; old target no longer referenced from here (not wrapped)"
+   ],
+   "id": "1P-1HM-E08"
+  },
+  {
+   "vanilla_offset": "0x51660",
+   "vpc_offset": "0x613b0",
+   "object": "hkbStateMachineStateInfo('H2H_AttackRightPowerForwardLeftHand', id 19)",
+   "source": "jlha",
+   "nemesis_ids": [
+    "jlha:#2706"
+   ],
+   "feature": "hold-attack",
+   "needed_by_vpc": true,
+   "features": [
+    "hold-attack"
+   ],
+   "anchor": {
+    "cls": "hkbStateMachineStateInfo",
+    "name": "H2H_AttackRightPowerForwardLeftHand",
+    "stateId": 19,
+    "referencedBy": [
+     {
+      "cls": "hkbStateMachine",
+      "member": "states",
+      "name": "1HM_AttackBehavior"
+     }
+    ],
+    "stateMachine": "1HM_AttackBehavior",
+    "nameUniqueInVanilla": true
+   },
+   "edits": [
+    {
+     "path": [
+      "generator"
+     ],
+     "kind": "pointer",
+     "old": "hkbStateMachine('H2H_AttackRightPowerForwardLeftHandBehavior')",
+     "new": "BSiStateTaggingGenerator('JLHA_H2HFwdL0_iStateGen') [NEW]",
+     "new_ref": 398432
+    }
+   ],
+   "clean_graft": true,
+   "notes": [
+    "pointer swap; old target no longer referenced from here (not wrapped)"
+   ],
+   "id": "1P-1HM-E09"
+  },
+  {
+   "vanilla_offset": "0x45210",
+   "vpc_offset": "0x4f980",
+   "object": "hkbStateMachineStateInfo('Weap_DefaultAttackPower_MSG', id 0)",
+   "source": "jlha",
+   "nemesis_ids": [
+    "jlha:#2930"
+   ],
+   "feature": "hold-attack",
+   "needed_by_vpc": true,
+   "features": [
+    "hold-attack"
+   ],
+   "anchor": {
+    "cls": "hkbStateMachineStateInfo",
+    "name": "Weap_DefaultAttackPower_MSG",
+    "stateId": 0,
+    "referencedBy": [
+     {
+      "cls": "hkbStateMachine",
+      "member": "states",
+      "name": "Weap_AttackPower_Behavior"
+     }
+    ],
+    "stateMachine": "Weap_AttackPower_Behavior",
+    "nameUniqueInVanilla": true
+   },
+   "edits": [
+    {
+     "path": [
+      "generator"
+     ],
+     "kind": "pointer",
+     "old": "hkbManualSelectorGenerator('Weap_AttackPower_MSG')",
+     "new": "hkbManualSelectorGenerator('JLHA_InPlace_HoldByWeapon_MSG') [NEW]",
+     "new_ref": 326176
+    }
+   ],
+   "clean_graft": true,
+   "notes": [
+    "pointer swap; old target no longer referenced from here (not wrapped)"
+   ],
+   "id": "1P-1HM-E10"
+  },
+  {
+   "vanilla_offset": "0x43c50",
+   "vpc_offset": "0x4c570",
+   "object": "hkbStateMachineStateInfo('Weap_DefaultAttackPowerRight', id 0)",
+   "source": "jlha",
+   "nemesis_ids": [
+    "jlha:#2977"
+   ],
+   "feature": "hold-attack",
+   "needed_by_vpc": true,
+   "features": [
+    "hold-attack"
+   ],
+   "anchor": {
+    "cls": "hkbStateMachineStateInfo",
+    "name": "Weap_DefaultAttackPowerRight",
+    "stateId": 0,
+    "referencedBy": [
+     {
+      "cls": "hkbStateMachine",
+      "member": "states",
+      "name": "Weap_AttackPowerRight_Behavior"
+     }
+    ],
+    "stateMachine": "Weap_AttackPowerRight_Behavior",
+    "nameUniqueInVanilla": true
+   },
+   "edits": [
+    {
+     "path": [
+      "generator"
+     ],
+     "kind": "pointer",
+     "old": "hkbManualSelectorGenerator('Weap_AttackPowerRight_MSG')",
+     "new": "hkbManualSelectorGenerator('JLHA_Rt_HoldByWeapon_MSG') [NEW]",
+     "new_ref": 312848
+    }
+   ],
+   "clean_graft": true,
+   "notes": [
+    "pointer swap; old target no longer referenced from here (not wrapped)"
+   ],
+   "id": "1P-1HM-E11"
+  },
+  {
+   "vanilla_offset": "0x426a0",
+   "vpc_offset": "0x49170",
+   "object": "hkbStateMachineStateInfo('Weap_DefaultAttackPowerLft_MSG', id 0)",
+   "source": "jlha",
+   "nemesis_ids": [
+    "jlha:#2995"
+   ],
+   "feature": "hold-attack",
+   "needed_by_vpc": true,
+   "features": [
+    "hold-attack"
+   ],
+   "anchor": {
+    "cls": "hkbStateMachineStateInfo",
+    "name": "Weap_DefaultAttackPowerLft_MSG",
+    "stateId": 0,
+    "referencedBy": [
+     {
+      "cls": "hkbStateMachine",
+      "member": "states",
+      "name": "Weap_AttackPowerLft_Behavior"
+     }
+    ],
+    "stateMachine": "Weap_AttackPowerLft_Behavior",
+    "nameUniqueInVanilla": true
+   },
+   "edits": [
+    {
+     "path": [
+      "generator"
+     ],
+     "kind": "pointer",
+     "old": "hkbManualSelectorGenerator('Weap_AttackPowerLft_MSG')",
+     "new": "hkbManualSelectorGenerator('JLHA_Lft_HoldByWeapon_MSG') [NEW]",
+     "new_ref": 299536
+    }
+   ],
+   "clean_graft": true,
+   "notes": [
+    "pointer swap; old target no longer referenced from here (not wrapped)"
+   ],
+   "id": "1P-1HM-E12"
+  },
+  {
+   "vanilla_offset": "0x410d0",
+   "vpc_offset": "0x45d30",
+   "object": "hkbStateMachineStateInfo('Weap_DefaultAttackPowerBwd', id 0)",
+   "source": "jlha",
+   "nemesis_ids": [
+    "jlha:#3022"
+   ],
+   "feature": "hold-attack",
+   "needed_by_vpc": true,
+   "features": [
+    "hold-attack"
+   ],
+   "anchor": {
+    "cls": "hkbStateMachineStateInfo",
+    "name": "Weap_DefaultAttackPowerBwd",
+    "stateId": 0,
+    "referencedBy": [
+     {
+      "cls": "hkbStateMachine",
+      "member": "states",
+      "name": "Weap_AttackPowerBwd_Behavior"
+     }
+    ],
+    "stateMachine": "Weap_AttackPowerBwd_Behavior",
+    "nameUniqueInVanilla": true
+   },
+   "edits": [
+    {
+     "path": [
+      "generator"
+     ],
+     "kind": "pointer",
+     "old": "hkbManualSelectorGenerator('Weap_AttackPowerBwd_MSG')",
+     "new": "hkbManualSelectorGenerator('JLHA_Bwd_HoldByWeapon_MSG') [NEW]",
+     "new_ref": 286160
+    }
+   ],
+   "clean_graft": true,
+   "notes": [
+    "pointer swap; old target no longer referenced from here (not wrapped)"
+   ],
+   "id": "1P-1HM-E13"
+  },
+  {
+   "vanilla_offset": "0x3f570",
+   "vpc_offset": "0x3f9b0",
+   "object": "hkbStateMachineStateInfo('Weap_DefaultAttackPowerFwd', id 0)",
+   "source": "jlha",
+   "nemesis_ids": [
+    "jlha:#3052"
+   ],
+   "feature": "hold-attack",
+   "needed_by_vpc": true,
+   "features": [
+    "hold-attack"
+   ],
+   "anchor": {
+    "cls": "hkbStateMachineStateInfo",
+    "name": "Weap_DefaultAttackPowerFwd",
+    "stateId": 0,
+    "referencedBy": [
+     {
+      "cls": "hkbStateMachine",
+      "member": "states",
+      "name": "Weap_AttackPowerFwd_Behavior"
+     }
+    ],
+    "stateMachine": "Weap_AttackPowerFwd_Behavior",
+    "nameUniqueInVanilla": true
+   },
+   "edits": [
+    {
+     "path": [
+      "generator"
+     ],
+     "kind": "pointer",
+     "old": "hkbManualSelectorGenerator('Weap_AttackPowerFwd_MSG')",
+     "new": "hkbManualSelectorGenerator('JLHA_Fwd_HoldByWeapon_MSG') [NEW]",
+     "new_ref": 260688
+    }
+   ],
+   "clean_graft": true,
+   "notes": [
+    "pointer swap; old target no longer referenced from here (not wrapped)"
+   ],
+   "id": "1P-1HM-E14"
+  }
+ ]
+}
