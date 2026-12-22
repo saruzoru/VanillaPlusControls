@@ -32,6 +32,14 @@ namespace VPC::DualMounted
 	bool BlockSprintable(RE::PlayerCharacter* a_pc);
 	bool IsBlockSprinting();
 	bool IsBlockSprintBash();
+	bool IsReleaseSwing();
+	std::int64_t GroundReleaseHit();
+	bool IsGuardHeld();
+
+	bool RunAfterSwing(int& gait, int& way);
+	bool IsRunAfterSwing();
+	bool IsReleaseRun();
+	bool IsSprintCover();
 	void StopDrawForMove();
 	int BlockSprintGuard();
 	float LastGroundVelocity(float& x, float& y);

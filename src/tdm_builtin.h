@@ -18,6 +18,8 @@ namespace VPC::TDMBuiltin
 	bool IsDirectionalActive();
 	void GetAnalogMoveVector(float& outX, float& outY);
 	void ResetInputState();
+	bool TurnsFreely();
+	bool TurnsToInput();
 
 	bool CorrectAttackMotion(const RE::bhkCharacterController& controller, float& x, float& y);
 

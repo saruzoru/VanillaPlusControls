@@ -9,6 +9,7 @@
 #include <SKSE/Logger.h>
 #include <SKSE/Trampoline.h>
 #include <array>
+#include <atomic>
 #include <cstdint>
 #include <cstring>
 #include <string_view>
@@ -95,7 +96,8 @@ namespace VPC::Offsets
 	inline std::uintptr_t FindNullsubCall(std::uintptr_t base, std::uintptr_t draw) noexcept
 	{
 		if (!base || !draw) return 0;
-		const auto hint = base + REL::Relocate(0x748, 0xC26, 0x748);
+
+		const auto hint = base + (REL::Module::get().version() >= REL::Version(1, 7, 99, 0) ? 0xC38 : REL::Relocate(0x748, 0xC26, 0x748));
 		if (IsNullsubOrHooked(hint, true)) return hint;
 		std::uintptr_t afterDraw = 0;
 		for (auto site = base; site + 5 <= hint; ++site) {
@@ -194,6 +196,30 @@ namespace VPC::Offsets
 	inline constexpr REL::VariantID LoadClipsCaller{ 63028, 63846, 0xB414B0 };
 	inline constexpr REL::VariantID LoadClipsCallee{ 63032, 63950, 0xB41E00 };
 	inline std::ptrdiff_t LoadClipsCallOffset() { return static_cast<std::ptrdiff_t>(REL::Relocate(0x8D, 0x101, 0x8D)); }
+
+	inline std::atomic<std::uint32_t> g_airInputSeq{ 0 };
+	inline std::atomic<std::uint32_t> g_airInputThread{ 0 };
+
+	struct AirFrame
+	{
+		bool nested{ (g_airInputSeq.load() & 1u) != 0 && g_airInputThread.load() == ::GetCurrentThreadId() };
+		AirFrame()
+		{
+			if (nested) g_airInputThread.store(0);
+		}
+		~AirFrame()
+		{
+			if (nested) g_airInputThread.store(::GetCurrentThreadId());
+		}
+	};
+
+	inline bool InMidair(const RE::Actor* a_actor)
+	{
+		const auto before = g_airInputSeq.load();
+		if (a_actor->IsInMidair()) return true;
+		const auto after = g_airInputSeq.load();
+		return (((before | after) & 1u) != 0 || before != after) && a_actor->IsPlayerRef() && g_airInputThread.load() != ::GetCurrentThreadId();
+	}
 
 	inline constexpr auto FlashHUDMeterID = RELOCATION_ID(51907, 52845);
 	inline void FlashHUDMeter(RE::ActorValue av)

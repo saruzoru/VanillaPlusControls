@@ -502,7 +502,7 @@ namespace VPC::ClipReplacer
 				auto* npc = actor->GetActorBase();
 				res = npc && npc->IsFemale();
 			} else if (type == "IsInAir") {
-				res = actor->IsInMidair();
+				res = Offsets::InMidair(actor);
 			} else if (type == "IsSwimming") {
 				const bool engine = actor->AsActorState() && actor->AsActorState()->IsSwimming();
 				res = actor->IsPlayerRef() ? PoseEngine::PlayerSwimLook(engine) : engine;

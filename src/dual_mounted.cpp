@@ -53,6 +53,7 @@ namespace VPC::DualMounted
 			bool hasInput{ false };
 			bool blendFloor{ false };
 			float x{}, y{};
+			float along{ 0.0f };
 		};
 		std::shared_mutex g_moveMutex;
 		HeldMovement g_heldMove;
@@ -108,6 +109,8 @@ namespace VPC::DualMounted
 			std::atomic<float> fromX{ 0.0f }, fromY{ 0.0f }, w{ 1.0f };
 			std::atomic<float> appliedX{ 0.0f }, appliedY{ 0.0f };
 			std::atomic<std::int64_t> appliedAt{ 0 };
+			std::atomic<float> turn{ 0.0f };
+			std::atomic_bool turned{ false };
 			float t{ 0.0f }, dur{ 0.3f };
 		};
 		MoveBlend g_moveBlend;
@@ -121,8 +124,39 @@ namespace VPC::DualMounted
 		};
 		MoveTrace g_moveTrace;
 
+		struct SpeedBridge
+		{
+			std::atomic<float> x{ 0.0f }, y{ 0.0f };
+			std::atomic<std::int64_t> until{ 0 };
+		};
+		SpeedBridge g_bridge;
+		std::atomic<float> g_airVelX{ 0.0f }, g_airVelY{ 0.0f };
+		std::atomic<std::int64_t> g_airVelAt{ 0 };
+
+		bool Within(std::int64_t at, int ms)
+		{
+			return std::chrono::steady_clock::now() - std::chrono::steady_clock::time_point(std::chrono::steady_clock::duration(at)) < std::chrono::milliseconds(ms);
+		}
+
+		void StartBridge(float x, float y, int ms)
+		{
+			g_bridge.x.store(x);
+			g_bridge.y.store(y);
+			g_bridge.until.store((std::chrono::steady_clock::now() + std::chrono::milliseconds(ms)).time_since_epoch().count());
+		}
+
+		bool BridgeOn()
+		{
+			return std::chrono::steady_clock::now().time_since_epoch().count() < g_bridge.until.load();
+		}
+
 		float AppliedSpeed(float& x, float& y)
 		{
+			if (Within(g_airVelAt.load(), 100)) {
+				x = g_airVelX.load();
+				y = g_airVelY.load();
+				return std::hypot(x, y);
+			}
 			const auto at = std::chrono::steady_clock::time_point(std::chrono::steady_clock::duration(g_moveBlend.appliedAt.load()));
 			if (std::chrono::steady_clock::now() - at < std::chrono::milliseconds(120)) {
 				x = g_moveBlend.appliedX.load();
@@ -162,6 +196,7 @@ namespace VPC::DualMounted
 			g_moveBlend.fromY.store(y);
 			g_moveBlend.t = 0.0f;
 			g_moveBlend.dur = dur;
+			g_moveBlend.turned.store(false);
 			g_moveBlend.w.store(0.0f);
 			StartMoveTrace(why, s);
 		}
@@ -171,7 +206,7 @@ namespace VPC::DualMounted
 			if (g_moveBlend.w.load() < 1.0f) {
 				g_moveBlend.t += dt;
 				const float u = std::clamp(g_moveBlend.t / std::max(0.05f, g_moveBlend.dur), 0.0f, 1.0f);
-				const bool end = !pc || pc->IsInMidair() || Dodge::IsDodging(pc) || pc->IsOnMount() || pc->IsInKillMove();
+				const bool end = !pc || Offsets::InMidair(pc) || Dodge::IsDodging(pc) || pc->IsOnMount() || pc->IsInKillMove();
 				g_moveBlend.w.store(end ? 1.0f : u * u * (3.0f - 2.0f * u));
 			}
 			auto& tr = g_moveTrace;
@@ -189,16 +224,62 @@ namespace VPC::DualMounted
 			}
 		}
 
+		std::atomic<std::int64_t> g_releaseHitAt{ 0 };
+		std::atomic_bool g_releaseArmed{ false };
+		std::atomic_bool g_releaseSwing{ false };
+		std::atomic_bool g_releaseRun{ false };
+		std::atomic_bool g_releaseMove{ false };
+		std::atomic<std::int64_t> g_releaseLastHitAt{ 0 };
+		std::atomic_bool g_releaseGround{ false };
+
+		struct RunOut
+		{
+			enum class Part { kNone, kSwing, kCover, kCarry, kTail };
+			Part part{ Part::kNone };
+			std::atomic_bool watch{ false };
+			std::atomic<std::int64_t> hitAt{ 0 };
+			std::atomic_bool pose{ false }, move{ false };
+			std::atomic_int gait{ 1 }, way{ 0 };
+			std::atomic<float> speed{ 0.0f };
+			void Reset()
+			{
+				part = Part::kNone;
+				watch = pose = move = false;
+				hitAt = 0;
+			}
+		};
+		RunOut g_runOut;
+
+		std::atomic_bool g_sprintCover{ false };
+		std::atomic<std::int64_t> g_sprintCoverAt{ 0 };
+
 		bool OwnVelocity(const RE::bhkCharacterController& controller, float& x, float& y);
 		bool GetHeldOrDodgeVelocity(const RE::bhkCharacterController& controller, float& x, float& y)
 		{
 			bool changed = OwnVelocity(controller, x, y);
 			if (g_cancelGlide.player.load() != &controller || controller.context.currentState != RE::hkpCharacterStateType::kOnGround) return changed;
 			const float ws = std::max(1e-6f, RE::bhkWorld::GetWorldScale());
+			if (BridgeOn()) {
+				std::shared_lock lock(g_moveMutex);
+				if (!g_heldMove.active || g_heldMove.controller != &controller) {
+					x = g_bridge.x.load() * ws;
+					y = g_bridge.y.load() * ws;
+					changed = true;
+				}
+			}
 
 			if (const float w = g_moveBlend.w.load(); w < 1.0f && g_cancelGlide.controller.load() != &controller) {
-				x = std::lerp(g_moveBlend.fromX.load() * ws, x, w);
-				y = std::lerp(g_moveBlend.fromY.load() * ws, y, w);
+				const float fx = g_moveBlend.fromX.load() * ws, fy = g_moveBlend.fromY.load() * ws, from = std::hypot(fx, fy), to = std::hypot(x, y);
+				const bool both = g_releaseMove.load() && from > 100.0f * ws && to > 100.0f * ws;
+				if (both && !g_moveBlend.turned.exchange(true)) g_moveBlend.turn.store(std::remainder(std::atan2(fy, fx) - std::atan2(y, x), 6.2831853f));
+				if (both && std::abs(g_moveBlend.turn.load()) < 1.75f) {
+					const float dir = std::atan2(y, x) + g_moveBlend.turn.load() * (1.0f - w), speed = std::lerp(from, to, w);
+					x = std::cos(dir) * speed;
+					y = std::sin(dir) * speed;
+				} else {
+					x = std::lerp(fx, x, w);
+					y = std::lerp(fy, y, w);
+				}
 				changed = true;
 			}
 			g_moveBlend.appliedX.store(x / ws);
@@ -250,8 +331,12 @@ namespace VPC::DualMounted
 				}
 				return true;
 			}
-			const bool leftFistMatched = state == RE::hkpCharacterStateType::kOnGround && LeftFistMotionMatch(controller, x, y);
-			if (state == RE::hkpCharacterStateType::kOnGround && TDMBuiltin::CorrectAttackMotion(controller, x, y)) return true;
+			bool leftFistMatched = state == RE::hkpCharacterStateType::kOnGround && LeftFistMotionMatch(controller, x, y);
+
+			if (state == RE::hkpCharacterStateType::kOnGround && TDMBuiltin::CorrectAttackMotion(controller, x, y)) {
+				if (!g_releaseRun.load() && !g_runOut.move.load()) return true;
+				leftFistMatched = true;
+			}
 			if (state == RE::hkpCharacterStateType::kOnGround) {
 				float px = 0.0f, py = 0.0f;
 				if (Blocking::GetPlayerPushback(controller, px, py)) {
@@ -271,6 +356,14 @@ namespace VPC::DualMounted
 				if (g_heldMove.blendFloor) {
 					const float gs = std::hypot(x, y);
 					const float ts = std::hypot(g_heldMove.x, g_heldMove.y);
+					if (g_heldMove.along > 0.0f && ts > 1e-4f) {
+						const float held = std::atan2(g_heldMove.y, g_heldMove.x);
+						const float off = gs > 0.5f * ts ? std::remainder(std::atan2(y, x) - held, 6.2831853f) * (1.0f - g_heldMove.along) : 0.0f;
+						const float speed = std::max(gs, ts);
+						x = std::cos(held + off) * speed;
+						y = std::sin(held + off) * speed;
+						return true;
+					}
 					if (ts <= 1e-4f || gs >= ts * 0.92f) return leftFistMatched;
 					if (gs > 0.15f * ts) {
 						x = x / gs * ts;
@@ -286,6 +379,47 @@ namespace VPC::DualMounted
 				return true;
 			}
 			if (!g_heldMove.hasInput) return leftFistMatched;
+
+			float floorSpeed = 0.0f;
+			if (Movement::GetSprintJumpCarry(controller.context, floorSpeed) && floorSpeed > std::hypot(g_heldMove.x, g_heldMove.y)) {
+				static float s_x = 0.0f, s_y = 0.0f, s_stuck = 0.0f;
+				static std::chrono::steady_clock::time_point s_at{};
+				const auto now = std::chrono::steady_clock::now();
+				const float held = std::max(1e-4f, std::hypot(g_heldMove.x, g_heldMove.y)), dx = g_heldMove.x / held, dy = g_heldMove.y / held;
+				const float since = std::chrono::duration<float>(now - s_at).count(), dt = std::min(since, 0.05f);
+				s_at = now;
+				if (const float speed = std::hypot(x, y); speed >= 0.95f * floorSpeed) {
+					s_x = x;
+					s_y = y;
+					s_stuck = 0.0f;
+					return leftFistMatched;
+				}
+				if (since > 0.1f) {
+					const float vx = g_airVelX.load(), vy = g_airVelY.load(), v = std::hypot(vx, vy);
+					s_x = (v > 50.0f ? vx / v : dx) * floorSpeed;
+					s_y = (v > 50.0f ? vy / v : dy) * floorSpeed;
+					s_stuck = 0.0f;
+				}
+
+				RE::hkVector4 real{};
+				controller.GetLinearVelocityImpl(real);
+				s_stuck = std::hypot(real.quad.m128_f32[0], real.quad.m128_f32[1]) < 0.35f * floorSpeed ? s_stuck + dt : 0.0f;
+				if (s_stuck < 0.12f) {
+					const float k = std::min(1.0f, dt * 14.0f);
+					s_x += (dx * floorSpeed - s_x) * k;
+					s_y += (dy * floorSpeed - s_y) * k;
+					const float len = std::hypot(s_x, s_y), up = len > 1e-4f ? floorSpeed / len : 0.0f;
+					if (len > 0.3f * floorSpeed) {
+						s_x *= up;
+						s_y *= up;
+					}
+					x = s_x;
+					y = s_y;
+					return true;
+				}
+			}
+
+			if (std::hypot(x, y) >= std::hypot(g_heldMove.x, g_heldMove.y)) return leftFistMatched;
 			x = g_heldMove.x;
 			y = g_heldMove.y;
 			return true;
@@ -493,7 +627,7 @@ namespace VPC::DualMounted
 			if (cfg.bowSprintNeedsRanger && !HasRangerPerk(a_pc)) return "no perk from sBowSprintPerks (Needs a perk is on)";
 			if (a_holding) return "an attack is held";
 			if (!Movement::IsSprintHeld()) return "Sprint not held";
-			if (a_pc->IsInMidair()) return "in the air";
+			if (Offsets::InMidair(a_pc)) return "in the air";
 			return nullptr;
 		}
 
@@ -550,13 +684,26 @@ namespace VPC::DualMounted
 			++s_ringN;
 		}
 
+		std::string_view CurrentAttackName(RE::PlayerCharacter* pc)
+		{
+			auto* process = pc ? pc->GetActorRuntimeData().currentProcess : nullptr;
+			const auto* attack = process && process->high ? process->high->attackData.get() : nullptr;
+			const char* name = attack ? attack->event.c_str() : nullptr;
+			return name ? std::string_view(name) : std::string_view{};
+		}
+
+		bool MultiHitAttack(RE::PlayerCharacter* pc)
+		{
+			return CurrentAttackName(pc).find("Dual") != std::string_view::npos;
+		}
+
 		void PublishHeldMovement(RE::PlayerCharacter* pc, bool airborneAttack, float dt)
 		{
 			float actualVx = 0.0f, actualVy = 0.0f, actualSpeed = 0.0f;
 			static RE::NiPoint3 s_prevPlayerPos{};
 			static std::chrono::steady_clock::time_point s_prevPosT{};
 			static bool s_hasPrevPos = false;
-			if (pc && !pc->IsInMidair()) {
+			if (pc && !Offsets::InMidair(pc)) {
 				if (auto* c = pc->GetCharController()) {
 					RE::hkVector4 v{};
 					c->GetLinearVelocityImpl(v);
@@ -598,13 +745,23 @@ namespace VPC::DualMounted
 				s_hasPrevPos = true;
 			} else {
 				s_hasPrevPos = false;
+				if (auto* c = pc ? pc->GetCharController() : nullptr) {
+					RE::hkVector4 v{};
+					c->GetLinearVelocityImpl(v);
+					const float invWs = 1.0f / std::max(1e-5f, RE::bhkWorld::GetWorldScale());
+					const float vx = v.quad.m128_f32[0] * invWs, vy = v.quad.m128_f32[1] * invWs, k = std::min(1.0f, 700.0f / std::max(1.0f, std::hypot(vx, vy)));
+					g_airVelX.store(vx * k);
+					g_airVelY.store(vy * k);
+					g_airVelAt.store(std::chrono::steady_clock::now().time_since_epoch().count());
+				}
 			}
+			if (!pc || Dodge::IsDodging(pc) || pc->IsOnMount() || pc->IsInKillMove()) g_bridge.until.store(0);
 			HeldMovement move{};
 			auto* map = RE::ControlMap::GetSingleton();
 			const auto& mcfg = GetConfig();
 			auto* stMove = pc ? pc->AsActorState() : nullptr;
 			const bool holding = IsHoldingAttack();
-			const bool airWithAttackHeld = pc && pc->IsInMidair() && (g_attackButtons != 0);
+			const bool airWithAttackHeld = pc && Offsets::InMidair(pc) && (g_attackButtons != 0);
 			const auto atkState = stMove ? stMove->GetAttackState() : RE::ATTACK_STATE_ENUM::kNone;
 			const bool meleeAtkNow = atkState == RE::ATTACK_STATE_ENUM::kDraw ||
 				atkState == RE::ATTACK_STATE_ENUM::kSwing ||
@@ -622,7 +779,7 @@ namespace VPC::DualMounted
 				}
 			}
 			const bool sneakingOnGround = mcfg.enabled && mcfg.sneakAttackMove && !airborneAttack &&
-				pc && stMove && stMove->IsSneaking() && !pc->IsInMidair() && !stMove->IsSwimming() &&
+				pc && stMove && stMove->IsSneaking() && !Offsets::InMidair(pc) && !stMove->IsSwimming() &&
 				!pc->IsBlocking() && !Dodge::IsDodging(pc) && !isRangedWeapon;
 			static std::chrono::steady_clock::time_point s_lastSneakAtkT{};
 			static std::chrono::steady_clock::time_point s_lastSneakHoldT{};
@@ -653,7 +810,7 @@ namespace VPC::DualMounted
 			std::uint8_t sneakLegsMode = 0;
 			bool bowSprint = false;
 			const char* bowWhy = nullptr;
-			if (pc && stMove && !holding && BowAimSprintable(pc) && Movement::IsSprintHeld() && !pc->IsInMidair()) {
+			if (pc && stMove && !holding && BowAimSprintable(pc) && Movement::IsSprintHeld() && !Offsets::InMidair(pc)) {
 				float bx = 0.0f, by = 0.0f;
 				bool bowInput = false;
 				GetUnifiedMoveInput(bx, by, bowInput);
@@ -694,7 +851,7 @@ namespace VPC::DualMounted
 					GetUnifiedMoveInput(bx, by, bowInput);
 					auto* avo = pc->AsActorValueOwner();
 					const bool stamina = avo && avo->GetActorValue(RE::ActorValue::kStamina) > 1.0f;
-					const bool keep = !clipStarted && el < 0.6f && leftAim && Movement::IsSprintHeld() && !pc->IsInMidair() &&
+					const bool keep = !clipStarted && el < 0.6f && leftAim && Movement::IsSprintHeld() && !Offsets::InMidair(pc) &&
 						stamina && bowInput && BowSprintAhead(bx, by) && !stMove->IsSneaking() &&
 						!stMove->IsSwimming() && !pc->IsOnMount() && !Dodge::IsDodging(pc);
 					if (keep) {
@@ -713,7 +870,7 @@ namespace VPC::DualMounted
 
 			static std::chrono::steady_clock::time_point s_floorUntil{};
 			if (s_prevBowSprint && !bowSprint) s_floorUntil = now + std::chrono::milliseconds(450);
-			const bool bowFloor = !bowSprint && pc && stMove && now < s_floorUntil && Movement::IsSprintHeld() && !pc->IsInMidair() &&
+			const bool bowFloor = !bowSprint && pc && stMove && now < s_floorUntil && Movement::IsSprintHeld() && !Offsets::InMidair(pc) &&
 				!holding && !stMove->IsSneaking() && !stMove->IsSwimming();
 			s_prevBowSprint = bowSprint;
 			g_bowCarry.store(s_carry && bowSprint);
@@ -732,14 +889,22 @@ namespace VPC::DualMounted
 			static bool s_prevBlockSprint = false;
 			static std::chrono::steady_clock::time_point s_blockFloorUntil{};
 			if (s_prevBlockSprint && !blockSprint) {
-				const bool on = pc && Movement::IsSprintHeld() && !pc->IsBlocking() && !pc->IsInMidair();
+				const bool on = pc && Movement::IsSprintHeld() && !pc->IsBlocking() && !Offsets::InMidair(pc);
 				s_blockFloorUntil = now + std::chrono::milliseconds(on ? 450 : 0);
 			}
 			s_prevBlockSprint = blockSprint;
 			const bool blockFloor = !blockSprint && !holding && !bowSprint && pc && stMove && now < s_blockFloorUntil && Movement::IsSprintHeld() &&
-				!pc->IsBlocking() && !pc->IsInMidair() && !stMove->IsSneaking() && !stMove->IsSwimming() &&
+				!pc->IsBlocking() && !Offsets::InMidair(pc) && !stMove->IsSneaking() && !stMove->IsSwimming() &&
 				atkState == RE::ATTACK_STATE_ENUM::kNone;
-			const bool canMove = pc && (holding || airborneAttack || airWithAttackHeld || sneakAttack || sneakCarry || bowSprint || bowFloor || blockSprint || blockFloor) &&
+
+			const bool runOut = g_runOut.move.load() && pc && !holding && !bowSprint && !blockSprint;
+			static bool s_prevRunOut = false;
+			static std::chrono::steady_clock::time_point s_runFloorUntil{};
+			if (s_prevRunOut && !runOut) s_runFloorUntil = now + std::chrono::milliseconds(g_runOut.part == RunOut::Part::kTail ? 450 : 0);
+			s_prevRunOut = runOut;
+			const bool runFloor = !runOut && !blockSprint && !blockFloor && !bowFloor && !holding && !bowSprint && pc && stMove && now < s_runFloorUntil &&
+				!pc->IsBlocking() && !Offsets::InMidair(pc) && !stMove->IsSneaking() && !stMove->IsSwimming() && atkState == RE::ATTACK_STATE_ENUM::kNone;
+			const bool canMove = pc && (holding || airborneAttack || airWithAttackHeld || sneakAttack || sneakCarry || bowSprint || bowFloor || blockSprint || blockFloor || runOut || runFloor) &&
 				map && map->IsMovementControlsEnabled() && !pc->IsDead() && !pc->IsOnMount() && !pc->IsInKillMove() &&
 				!TDMBuiltin::IsPlayerAIControlled(pc) &&
 				(!stMove || (!stMove->IsSwimming() && stMove->GetKnockState() == RE::KNOCK_STATE_ENUM::kNormal &&
@@ -794,7 +959,7 @@ namespace VPC::DualMounted
 					}
 					s_legBow = bowSprint;
 				}
-				float baseSpeed = pc->IsInMidair() ? 275.0f : 165.0f;
+				float baseSpeed = Offsets::InMidair(pc) ? 275.0f : 165.0f;
 				if (sneakHolding || sneakAttack || sneakCarry) {
 					auto* ctl = RE::PlayerControls::GetSingleton();
 					auto* avo = pc->AsActorValueOwner();
@@ -830,7 +995,7 @@ namespace VPC::DualMounted
 					}
 				}
 
-				if (pc->IsInMidair()) {
+				if (Offsets::InMidair(pc)) {
 					auto* obj = pc->GetEquippedObject(false);
 					auto* weap = obj ? obj->As<RE::TESObjectWEAP>() : nullptr;
 					if (weap && (weap->IsBow() || weap->IsCrossbow())) {
@@ -840,7 +1005,7 @@ namespace VPC::DualMounted
 
 				int gait = 0;
 				const auto& hcfg = GetConfig();
-				if (holding && hcfg.holdRunSprint && hasInput && !pc->IsInMidair() && !pc->IsSneaking()) {
+				if (holding && hcfg.holdRunSprint && hasInput && !Offsets::InMidair(pc) && !pc->IsSneaking()) {
 					auto* ctl = RE::PlayerControls::GetSingleton();
 					auto* avo = pc->AsActorValueOwner();
 					const float stamina = avo ? avo->GetActorValue(RE::ActorValue::kStamina) : 0.0f;
@@ -910,11 +1075,24 @@ namespace VPC::DualMounted
 					const float sm = avo ? std::clamp(avo->GetActorValue(RE::ActorValue::kSpeedMult) / 100.0f, 0.3f, 3.0f) : 1.0f;
 					gait = 2;
 					baseSpeed = 500.0f * sm * hcfg.holdSprintSpeedMult;
+					if (g_sprintCover.load()) {
+						const float t = std::clamp(std::chrono::duration<float>(now - std::chrono::steady_clock::time_point(std::chrono::steady_clock::duration(g_sprintCoverAt.load()))).count() / 0.5f, 0.0f, 1.0f);
+						baseSpeed = std::lerp(baseSpeed, std::max(baseSpeed, s_gameSprintSpeed > 440.0f * sm ? s_gameSprintSpeed : 500.0f * sm), t * t * (3.0f - 2.0f * t));
+					}
 				}
 				if (bowFloor || blockFloor) {
 					auto* avo = pc->AsActorValueOwner();
 					const float sm = avo ? std::clamp(avo->GetActorValue(RE::ActorValue::kSpeedMult) / 100.0f, 0.3f, 3.0f) : 1.0f;
-					baseSpeed = g_gameSprintSpeed.load() > 0.0f ? g_gameSprintSpeed.load() : 500.0f * sm;
+					baseSpeed = g_gameSprintSpeed.load() > 440.0f * sm ? g_gameSprintSpeed.load() : 500.0f * sm;
+				}
+
+				if (runOut || runFloor) baseSpeed = g_runOut.speed.load();
+				const bool releaseMove = (g_releaseRun.load() && blockSprint) || (g_releaseMove.load() && blockFloor) || runOut || runFloor;
+				g_releaseMove.store(releaseMove);
+				if (releaseMove && hasInput && !Offsets::InMidair(pc) && TDMBuiltin::TurnsToInput()) {
+					const float len = std::hypot(wx, wy), face = pc->GetAngleZ();
+					wx = std::sin(face) * len;
+					wy = std::cos(face) * len;
 				}
 				g_holdGait = gait;
 				g_holdMoveSpeed = baseSpeed;
@@ -923,9 +1101,12 @@ namespace VPC::DualMounted
 				move.controller = pc->GetCharController();
 				move.active = (move.controller != nullptr) && (!(sneakAttack || sneakCarry) || hasInput);
 				move.hasInput = hasInput;
-				move.blendFloor = (sneakCarry && !holding && !airborneAttack && !airWithAttackHeld) || bowFloor || blockFloor;
+				move.blendFloor = (sneakCarry && !holding && !airborneAttack && !airWithAttackHeld) || bowFloor || blockFloor || runFloor;
+				move.along = releaseMove && (blockFloor || runFloor) ? std::clamp(std::chrono::duration<float>((runFloor ? s_runFloorUntil : s_blockFloorUntil) - now).count() / 0.15f, 0.0f, 1.0f) : 0.0f;
 				move.x = hasInput ? wx * scale : 0.0f;
 				move.y = hasInput ? wy * scale : 0.0f;
+			} else {
+				g_releaseMove.store(false);
 			}
 			g_sneakAtkLegsMode.store(sneakLegsMode, std::memory_order_relaxed);
 
@@ -934,8 +1115,8 @@ namespace VPC::DualMounted
 			{
 				static int s_owner = 0;
 				static float s_speed = 0.0f;
-				const bool free = pc && !pc->IsInMidair() && !Dodge::IsDodging(pc) && !pc->IsOnMount();
-				const int owner = !canMove || !free ? 0 : (holding && !sneakHolding) ? 1 : blockSprint ? 2 : 0;
+				const bool free = pc && !Offsets::InMidair(pc) && !Dodge::IsDodging(pc) && !pc->IsOnMount();
+				const int owner = !canMove || !free ? 0 : (holding && !sneakHolding) ? 1 : blockSprint ? 2 : runOut ? 3 : 0;
 				const float speed = owner != 0 && move.hasInput ? g_holdMoveSpeed.load() : 0.0f;
 				if (free) {
 					if (owner == 2 && s_owner != 2) StartMoveBlend(0.35f, "block sprint starts");
@@ -943,6 +1124,8 @@ namespace VPC::DualMounted
 					else if (owner == 1 && std::abs(speed - s_speed) > 60.0f) StartMoveBlend(0.25f, "held attack changes speed");
 					else if (owner == 0 && s_owner == 1 && !sneakAttack && !sneakHolding) StartMoveBlend(0.40f, "held attack released");
 					else if (owner == 0 && s_owner == 2) StartMoveBlend(0.35f, "block sprint ends");
+					else if (owner == 3 && s_owner != 3) StartMoveBlend(0.35f, "run after a power attack");
+					else if (owner == 0 && s_owner == 3) StartMoveBlend(0.25f, "the game's run after a power attack");
 				}
 				s_owner = owner;
 				s_speed = speed;
@@ -1026,6 +1209,7 @@ namespace VPC::DualMounted
 					}
 					return static_cast<RE::BGSFootstep*>(nullptr);
 				};
+				if (gait == 0) step = find(0, footTag);
 				if (gait == 2) step = find(2, sprintTag);
 				if (!step && gait == 2) step = find(2, footTag);
 				if (!step) step = find(1, footTag);
@@ -1063,8 +1247,26 @@ namespace VPC::DualMounted
 		void UpdateHoldFootsteps(RE::PlayerCharacter* pc, bool holding, float dt)
 		{
 			static float s_clock = 0.0f, s_lastPhase = -1.0f;
+			{
+				static float s_runPhase = -1.0f;
+				float phase = 0.0f, down[2]{};
+				if (pc && !holding && g_runOut.move.load() && PoseEngine::GetRunCoverStride(phase, down[0], down[1])) {
+					g_holdStepsOwned.store(g_origFootstepSink != nullptr, std::memory_order_relaxed);
+					const float went = std::fmod(phase - s_runPhase + 1.0f, 1.0f);
+					for (int foot = 0; foot < 2 && s_runPhase >= 0.0f && went < 0.5f; ++foot) {
+						const float to = std::fmod(down[foot] - s_runPhase + 1.0f, 1.0f);
+						if (to <= 0.0f || to > went) continue;
+						std::uint32_t matId = 0, soundId = 0;
+						if (!PlayHoldFootstep(pc, foot == 0, g_runOut.gait.load(), matId, soundId)) SendFootstep(pc, foot == 0 ? "FootLeft" : "FootRight");
+					}
+					s_runPhase = phase;
+					s_lastPhase = -1.0f;
+					return;
+				}
+				s_runPhase = -1.0f;
+			}
 			const int gait = g_holdGait.load();
-			if (!pc || !holding || gait < 1 || pc->IsInMidair() || (pc->AsActorState() && pc->AsActorState()->IsSwimming())) {
+			if (!pc || !holding || gait < 1 || Offsets::InMidair(pc) || (pc->AsActorState() && pc->AsActorState()->IsSwimming())) {
 				s_lastPhase = -1.0f;
 				g_holdStepsOwned.store(false, std::memory_order_relaxed);
 				return;
@@ -1260,7 +1462,7 @@ namespace VPC::DualMounted
 			auto* st = pc ? pc->AsActorState() : nullptr;
 
 			if (!cfg.holdAttack || !st || !st->IsWeaponDrawn() || st->IsSwimming() || pc->IsOnMount() ||
-				pc->IsInMidair() || (pc->IsBlocking() && !FistBlockLingers(pc)) || g_dualBlockingActive) return false;
+				Offsets::InMidair(pc) || (pc->IsBlocking() && !FistBlockLingers(pc)) || g_dualBlockingActive) return false;
 
 			if (auto* obj = pc->GetEquippedObject(false)) {
 				if (auto* weap = obj->As<RE::TESObjectWEAP>(); weap && (weap->IsTwoHandedSword() || weap->IsTwoHandedAxe())) return !leftButton;
@@ -1285,7 +1487,7 @@ namespace VPC::DualMounted
 		bool ChordPowerAllowed(RE::PlayerCharacter* pc)
 		{
 			auto* st = pc ? pc->AsActorState() : nullptr;
-			if (!st || st->GetWeaponState() != RE::WEAPON_STATE::kDrawn || st->IsSwimming() || pc->IsOnMount() || pc->IsInMidair()) {
+			if (!st || st->GetWeaponState() != RE::WEAPON_STATE::kDrawn || st->IsSwimming() || pc->IsOnMount() || Offsets::InMidair(pc)) {
 				return false;
 			}
 			auto melee = [](RE::TESForm* f) {
@@ -1636,7 +1838,7 @@ namespace VPC::DualMounted
 				const bool viaEvent = pc->NotifyAnimationGraph("blockStart");
 
 				const bool idleHands = CanDualWieldWeaponsNow(pc) || (!pc->GetEquippedObject(false) && !pc->GetEquippedObject(true));
-				const bool idleSafe = idleHands && st && st->GetAttackState() == RE::ATTACK_STATE_ENUM::kNone && !pc->IsInMidair();
+				const bool idleSafe = idleHands && st && st->GetAttackState() == RE::ATTACK_STATE_ENUM::kNone && !Offsets::InMidair(pc);
 				const bool viaIdle = (viaEvent || !idleSafe) ? false : RE::SourceActionMap::DoAction(pc, RE::DEFAULT_OBJECT::kActionLeftAttack);
 				if (st) st->actorState2.wantBlocking = 1;
 				g_blockCheckIn = 0.25f;
@@ -1686,7 +1888,17 @@ namespace VPC::DualMounted
 							pcT->IsSneaking(), cam && cam->IsInFirstPerson() ? "first person" : "third person");
 					}
 				}
+				if (ev->tag == "HitFrame" && ev->holder && ev->holder->IsPlayerRef() && g_releaseArmed.load()) {
+					std::int64_t none = 0;
+					const auto hitNow = std::chrono::steady_clock::now().time_since_epoch().count();
+					g_releaseHitAt.compare_exchange_strong(none, hitNow);
+					g_releaseLastHitAt.store(hitNow);
+				}
+				if (ev->tag == "HitFrame" && ev->holder && ev->holder->IsPlayerRef() && g_runOut.watch.load()) {
+					g_runOut.hitAt.store(std::chrono::steady_clock::now().time_since_epoch().count());
+				}
 				if (ev->tag == "JLHA_HoldStart") {
+					g_releaseArmed.store(false);
 					g_holdStarted.store(true);
 					g_holdAtPause.store(0);
 					g_holdStartTime = std::chrono::steady_clock::now();
@@ -1730,7 +1942,7 @@ namespace VPC::DualMounted
 					auto* pc = RE::PlayerCharacter::GetSingleton();
 					auto* obj = pc ? pc->GetEquippedObject(false) : nullptr;
 					auto* weap = obj ? obj->As<RE::TESObjectWEAP>() : nullptr;
-					if (weap && (weap->IsBow() || weap->IsCrossbow()) && pc->IsInMidair()) {
+					if (weap && (weap->IsBow() || weap->IsCrossbow()) && Offsets::InMidair(pc)) {
 						static int s_bowLogged = 0;
 						if (s_bowLogged < 200) {
 							++s_bowLogged;
@@ -1810,8 +2022,12 @@ namespace VPC::DualMounted
 			explicit ScopedMeleeInput(RE::bhkCharacterController& controller) :
 				controller_(controller), state_(controller.context.currentState),
 				supported_(controller.flags.any(RE::CHARACTER_FLAGS::kSupport)),
-				jumping_(controller.flags.any(RE::CHARACTER_FLAGS::kJumping))
+				jumping_(controller.flags.any(RE::CHARACTER_FLAGS::kJumping)), marked_(state_ == RE::hkpCharacterStateType::kInAir)
 			{
+				if (marked_) {
+					Offsets::g_airInputThread.store(::GetCurrentThreadId());
+					Offsets::g_airInputSeq.fetch_add(1);
+				}
 				controller_.context.currentState = RE::hkpCharacterStateType::kOnGround;
 				controller_.flags.set(RE::CHARACTER_FLAGS::kSupport);
 				controller_.flags.reset(RE::CHARACTER_FLAGS::kJumping);
@@ -1822,6 +2038,7 @@ namespace VPC::DualMounted
 				controller_.context.currentState = state_;
 				if (!supported_) controller_.flags.reset(RE::CHARACTER_FLAGS::kSupport);
 				if (jumping_) controller_.flags.set(RE::CHARACTER_FLAGS::kJumping);
+				if (marked_) Offsets::g_airInputSeq.fetch_add(1);
 			}
 			ScopedMeleeInput(const ScopedMeleeInput&) = delete;
 			ScopedMeleeInput& operator=(const ScopedMeleeInput&) = delete;
@@ -1831,6 +2048,7 @@ namespace VPC::DualMounted
 			RE::hkpCharacterStateType state_;
 			bool supported_;
 			bool jumping_;
+			bool marked_;
 		};
 
 		struct AirTap
@@ -2692,7 +2910,7 @@ namespace VPC::DualMounted
 					logger::info("Attack button down: R={} L={} decide={} dual={} attackState={} sprint={} air={} blocking={}",
 						HandItemName(pc->GetEquippedObject(false)), HandItemName(pc->GetEquippedObject(true)),
 						g_rDecide ? "VPC" : "native", dwVanillaSides, st ? static_cast<int>(st->GetAttackState()) : -1,
-						st && st->IsSprinting(), pc->IsInMidair(), pc->IsBlocking() || g_dualBlockingActive);
+						st && st->IsSprinting(), Offsets::InMidair(pc), pc->IsBlocking() || g_dualBlockingActive);
 				}
 			}
 			if (isRightAtk && !g_dualBlockingActive && (g_rDecide || g_atkPending || g_atkPower)) {
@@ -3191,6 +3409,13 @@ namespace VPC::DualMounted
 	{
 		if (g_holdStarted.load()) g_holdAtPause.store(static_cast<std::uint8_t>(g_releasing ? 2 : 1));
 		g_holdStarted.store(false);
+		g_releaseArmed.store(false);
+		g_releaseSwing.store(false);
+		g_releaseRun.store(false);
+		g_releaseMove.store(false);
+		g_releaseGround.store(false);
+		g_sprintCover.store(false);
+		g_runOut.Reset();
 		PublishHeldMovement(nullptr, false, 0.0f);
 		g_attackButtons = 0;
 		g_moveButtons = 0;
@@ -3278,6 +3503,43 @@ namespace VPC::DualMounted
 		return g_blockSprintGuard.load();
 	}
 
+	bool IsReleaseSwing()
+	{
+		return g_releaseSwing.load();
+	}
+
+	std::int64_t GroundReleaseHit()
+	{
+		return g_releaseGround.load() ? g_releaseLastHitAt.load() : g_runOut.watch.load() ? g_runOut.hitAt.load() : 0;
+	}
+
+	bool IsGuardHeld()
+	{
+		return g_dualBlockingActive || BlockButtonHeld();
+	}
+
+	bool RunAfterSwing(int& gait, int& way)
+	{
+		gait = g_runOut.gait.load();
+		way = g_runOut.way.load();
+		return g_runOut.pose.load();
+	}
+
+	bool IsRunAfterSwing()
+	{
+		return g_runOut.move.load();
+	}
+
+	bool IsReleaseRun()
+	{
+		return g_releaseRun.load();
+	}
+
+	bool IsSprintCover()
+	{
+		return g_sprintCover.load();
+	}
+
 	bool IsBlockSprintBash()
 	{
 		return g_blockSprintBash.load();
@@ -3332,6 +3594,158 @@ namespace VPC::DualMounted
 	float HoldMoveSpeed()
 	{
 		return g_holdMoveSpeed.load();
+	}
+
+	namespace
+	{
+		struct RunOutInput
+		{
+			float ix, iy, dt;
+			bool hasInput, body, attack, sprint, taken;
+		};
+
+		bool UpdateRunOut(RE::PlayerCharacter* pc, const RE::ActorState* st, const RunOutInput& in)
+		{
+			using Clock = std::chrono::steady_clock;
+			using Part = RunOut::Part;
+			using std::chrono::milliseconds;
+			static Clock::time_point s_armedAt{}, s_seen{}, s_coverAt{}, s_endAt{}, s_tailAt{}, s_wayAt{};
+			static bool s_up = false, s_press = false, s_low = false, s_air = false;
+			static int s_way = 0;
+			static float s_speeds[2][3]{};
+			static float s_steady = 0.0f, s_lastSpeed = 0.0f;
+			auto& run = g_runOut;
+			const bool log = GetConfig().logDiagnostics;
+			const auto now = Clock::now();
+			const auto ms = [](Clock::duration d) { return std::chrono::duration_cast<milliseconds>(d).count(); };
+			const auto atk = st->GetAttackState();
+			const bool melee = atk >= RE::ATTACK_STATE_ENUM::kDraw && atk <= RE::ATTACK_STATE_ENUM::kFollowThrough;
+			const auto* process = pc->GetActorRuntimeData().currentProcess;
+			const auto* attack = process && process->high ? process->high->attackData.get() : nullptr;
+			const bool power = melee && attack && attack->data.flags.any(RE::AttackData::AttackFlag::kPowerAttack);
+			if (atk != RE::ATTACK_STATE_ENUM::kNone) s_seen = now;
+			else s_air = false;
+			if (melee && Offsets::InMidair(pc)) s_air = true;
+
+			float yaw = 0.0f;
+			if (auto* cam = RE::PlayerCamera::GetSingleton(); cam && cam->currentState && cam->IsCurrentState(RE::CameraState::kThirdPerson, RE::CameraState::kVRThirdPerson)) {
+				yaw = static_cast<RE::ThirdPersonState*>(cam->currentState.get())->freeRotation.x;
+			}
+			const int way = !in.hasInput || TDMBuiltin::TurnsToInput() ? 0 : (static_cast<int>(std::lround((yaw + std::atan2(in.ix, in.iy)) / 0.7853982f)) % 8 + 8) % 8;
+			const auto side = [](int w) { return w == 0 || w == 1 || w == 7 ? 0 : w == 2 || w == 6 ? 1 : 2; };
+			const auto* ctl = RE::PlayerControls::GetSingleton();
+			const float push = std::min(1.0f, std::hypot(in.ix, in.iy)), game = g_cancelGlide.gameSpeed.load();
+			const int gait = (!ctl || ctl->data.running) && push > 0.6f && !pc->IsOverEncumbered() ? 1 : 0;
+			auto* avo = pc->AsActorValueOwner();
+			const float sm = avo ? std::clamp(avo->GetActorValue(RE::ActorValue::kSpeedMult) / 100.0f, 0.3f, 3.0f) : 1.0f;
+			if (run.part == Part::kNone && in.body && !in.taken && in.hasInput && push > 0.95f && !st->IsSprinting() && HoldGait() == 0 && now - s_seen > milliseconds(400) && game > 30.0f) {
+				s_steady = std::abs(game - s_lastSpeed) < 4.0f ? s_steady + in.dt : 0.0f;
+				if (s_steady > 0.35f && game < 600.0f) {
+					auto& known = s_speeds[gait][side(way)];
+					known = known > 0.0f ? known + (game - known) * 0.1f : game;
+				}
+			} else {
+				s_steady = 0.0f;
+			}
+			s_lastSpeed = game;
+			const auto speed = [&](int g, int w) {
+				static constexpr float kDefault[2][3]{ { 85.0f, 80.0f, 70.0f }, { 325.0f, 320.0f, 205.0f } };
+				const float known = s_speeds[g][side(w)];
+				return known > 0.0f ? known : kDefault[g][side(w)] * sm;
+			};
+			const auto stop = [&](const char* why) {
+				if (log && run.part != Part::kNone && run.part != Part::kSwing) {
+					static int s_logs = 0;
+					if (s_logs++ < 60) logger::info("Run after a power attack: {} {} ms after the pose came in", why, ms(now - s_coverAt));
+				}
+				run.part = Part::kNone;
+			};
+			const auto endSwing = [&] {
+				const bool ok = pc->NotifyAnimationGraph("attackStop");
+				pc->SetGraphVariableBool("bAnimationDriven", false);
+				return ok;
+			};
+			bool toSprint = false;
+			if (!in.body || in.taken) stop("something else has him,");
+			if (in.body && !in.taken && !s_air && power && atk <= RE::ATTACK_STATE_ENUM::kSwing && (run.part == Part::kNone || (run.part == Part::kSwing && atk == RE::ATTACK_STATE_ENUM::kDraw && run.hitAt.load() != 0))) {
+				run.part = Part::kSwing;
+				run.hitAt.store(0);
+				s_armedAt = now;
+				s_up = s_press = false;
+			}
+			const bool over = now - s_seen > milliseconds(100);
+			if (run.part == Part::kSwing) {
+				if (!in.attack) s_up = true;
+				else if (s_up) s_press = true;
+				const auto hit = run.hitAt.load();
+				const auto sinceHit = now - Clock::time_point(Clock::duration(hit));
+				const bool legsBack = hit != 0 && (!MultiHitAttack(pc) || sinceHit > milliseconds(600)) && (PoseEngine::SwingBackAt() > hit || sinceHit > milliseconds(900));
+				if (!over && !power) {
+					run.part = Part::kNone;
+				} else if (hit != 0 && (legsBack || over) && in.hasInput && !in.attack && !s_press) {
+					if (in.sprint) {
+						run.part = Part::kNone;
+						toSprint = true;
+					} else {
+						run.part = over ? Part::kCarry : Part::kCover;
+						run.gait.store(gait);
+						run.way.store(way);
+						s_way = way;
+						s_wayAt = s_coverAt = s_endAt = now;
+						s_low = false;
+					}
+					static int s_logs = 0;
+					if (log && s_logs++ < 60) {
+						logger::info("Run after a power attack: {} comes in {} ms after the hit ({}; '{}', way {}, {:.0f} u/s, he moves at {:.0f})", toSprint ? "the sprint" : gait == 1 ? "the run" : "the walk", ms(sinceHit),
+							legsBack ? "his legs are back" : "the swing ended by itself", CurrentAttackName(pc), way, speed(gait, way) * push, game);
+					}
+				} else if (over) {
+					run.part = Part::kNone;
+				}
+			} else if (run.part != Part::kNone) {
+				if (way != s_way) {
+					s_way = way;
+					s_wayAt = now;
+				} else if (way != run.way.load() && now - s_wayAt > milliseconds(60)) {
+					run.way.store(way);
+				}
+				if (in.attack) {
+					stop("the next attack,");
+				} else if (!in.hasInput) {
+					if (run.part == Part::kCover && !over && now - s_coverAt > milliseconds(120)) endSwing();
+					stop("no more input,");
+				} else if (run.part == Part::kCover) {
+					if (over || now - s_coverAt > milliseconds(430)) {
+						const bool ok = !over && endSwing();
+						run.part = Part::kCarry;
+						s_endAt = over ? s_seen : now;
+						s_low = false;
+						static int s_logs = 0;
+						if (log && s_logs++ < 60) logger::info("Run after a power attack: the swing ended {} ms after the pose came in ({}, attackStop accepted={})", ms(now - s_coverAt), over ? "by itself" : "under it", ok);
+					}
+				} else if (run.part == Part::kCarry) {
+					const auto since = now - s_endAt;
+					const float target = speed(run.gait.load(), run.way.load()) * push;
+					if (game < 0.5f * target) s_low = true;
+					const bool caught = since > milliseconds(120) && game >= 0.75f * target && (s_low || since > milliseconds(350));
+					if (atk != RE::ATTACK_STATE_ENUM::kNone && since > milliseconds(120)) {
+						stop("another attack,");
+					} else if (caught || since > milliseconds(900)) {
+						run.part = Part::kTail;
+						s_tailAt = now;
+						static int s_logs = 0;
+						if (log && s_logs++ < 60) logger::info("Run after a power attack: the game's own has him {} ms after the swing ({:.0f} of {:.0f} u/s{})", ms(since), game, target, caught ? "" : ", time limit");
+					}
+				} else if (atk != RE::ATTACK_STATE_ENUM::kNone || now - s_tailAt > milliseconds(250)) {
+					run.part = Part::kNone;
+				}
+			}
+			run.speed.store(speed(run.gait.load(), run.way.load()));
+			run.watch.store(run.part == Part::kSwing);
+			run.move.store(run.part == Part::kCover || run.part == Part::kCarry);
+			run.pose.store(run.part == Part::kCover || run.part == Part::kCarry || run.part == Part::kTail);
+			return toSprint;
+		}
 	}
 
 	bool IsReleasingHold()
@@ -3435,7 +3849,7 @@ namespace VPC::DualMounted
 				const bool bash = st && st->GetAttackState() == RE::ATTACK_STATE_ENUM::kBash;
 				const bool body = cfg.enabled && cfg.blockSprint && hasInput && Movement::IsSprintHeld() && st && !st->IsStaggered() &&
 					(bash || st->GetAttackState() == RE::ATTACK_STATE_ENUM::kNone) && st->GetKnockState() == RE::KNOCK_STATE_ENUM::kNormal &&
-					!st->IsSneaking() && !st->IsSwimming() && !pc->IsInMidair() && !pc->IsOnMount() && !pc->IsDead() && !pc->IsInKillMove() &&
+					!st->IsSneaking() && !st->IsSwimming() && !Offsets::InMidair(pc) && !pc->IsOnMount() && !pc->IsDead() && !pc->IsInKillMove() &&
 					!Dodge::IsDodging(pc) && !IsHoldingAttack() && !g_bowSprint.load() && controls && controls->IsMovementControlsEnabled() &&
 					!TDMBuiltin::IsPlayerAIControlled(pc);
 				bool along = true;
@@ -3457,7 +3871,172 @@ namespace VPC::DualMounted
 					s_spent = false;
 				}
 				bool on = wanted && !s_spent;
+
+				static bool s_releaseCarry = false, s_swing = false;
+				static bool s_ground = false;
+				static bool s_wasHolding = false;
+				static bool s_buttonsUp = false, s_pressed = false;
+				static int s_heldGait = 0;
+				static std::string s_swingName;
+				static Clock::time_point s_releasedAt{}, s_releaseCarryAt{}, s_attackSeen{};
+				const bool holdNow = IsHoldingAttack();
+				if (st && st->GetAttackState() != RE::ATTACK_STATE_ENUM::kNone) s_attackSeen = now;
+				const bool noAttackInput = !g_attackButtons && !g_atkPending && !g_atkPower && !g_latkPending && !g_latkPower && g_tapRetry <= 0.0f;
+				const bool bodyOn = cfg.enabled && hasInput && along && !s_spent && !held && !graphBlocking && !g_dualBlockingActive &&
+					Movement::IsSprintHeld() && st && !st->IsStaggered() && st->GetKnockState() == RE::KNOCK_STATE_ENUM::kNormal && !st->IsSneaking() &&
+					!st->IsSwimming() && !Offsets::InMidair(pc) && !pc->IsOnMount() && !pc->IsDead() && !pc->IsInKillMove() && !Dodge::IsDodging(pc) &&
+					!holdNow && !g_bowSprint.load() && controls && controls->IsMovementControlsEnabled() && !TDMBuiltin::IsPlayerAIControlled(pc);
+				const bool runOn = bodyOn && noAttackInput;
+
+				static bool s_cover = false;
+				static Clock::time_point s_coverAt{};
+				const auto startCover = [&](const char* why) {
+					s_cover = true;
+					s_coverAt = now;
+					g_sprintCoverAt.store(now.time_since_epoch().count());
+					if (cfg.logDiagnostics) {
+						static int s_covLogs = 0;
+						if (s_covLogs++ < 60) logger::info("Sprint through a power attack: sprint pose comes in {} ms after the release ({})", ms(now - s_releasedAt), why);
+					}
+				};
+				if (holdNow) s_heldGait = g_holdGait.load();
+				if (s_wasHolding && !holdNow && s_heldGait == 2 && cfg.enabled && cfg.holdRunSprint && !Offsets::InMidair(pc) &&
+					!(cam && cam->IsInFirstPerson())) {
+					g_releaseHitAt.store(0);
+					g_releaseLastHitAt.store(0);
+					g_releaseArmed.store(true);
+					s_releasedAt = s_attackSeen = now;
+					s_swing = s_ground = true;
+					s_cover = s_releaseCarry = s_buttonsUp = s_pressed = false;
+					s_swingName.clear();
+				}
+				s_wasHolding = holdNow;
+				if (noAttackInput) s_buttonsUp = true;
+				else if (s_buttonsUp) s_pressed = true;
+
+				static float s_airFor = 0.0f;
+				static bool s_airSwing = false;
+				static Clock::time_point s_airSeen{};
+				if (Offsets::InMidair(pc)) {
+					const auto atk = st ? st->GetAttackState() : RE::ATTACK_STATE_ENUM::kNone;
+					s_airFor = now - s_airSeen < std::chrono::milliseconds(150) ? s_airFor + dt : 0.0f;
+					s_airSeen = now;
+					s_airSwing = !holdNow && atk >= RE::ATTACK_STATE_ENUM::kDraw && atk <= RE::ATTACK_STATE_ENUM::kFollowThrough;
+				} else if (s_airSwing) {
+					s_airSwing = false;
+					if (s_airFor > 0.15f && now - s_airSeen < std::chrono::milliseconds(150) && bodyOn && cfg.holdRunSprint) {
+						g_releaseHitAt.store(st->GetAttackState() >= RE::ATTACK_STATE_ENUM::kHit ? now.time_since_epoch().count() : 0);
+						g_releaseLastHitAt.store(g_releaseHitAt.load());
+						g_releaseArmed.store(true);
+						s_releasedAt = s_attackSeen = now;
+						s_swing = true;
+						s_ground = false;
+						s_releaseCarry = false;
+						s_swingName.clear();
+						StartBridge(g_airVelX.load(), g_airVelY.load(), 60);
+						static int s_landLogs = 0;
+						if (cfg.logDiagnostics && s_landLogs++ < 40) logger::info("Sprint through a power attack: an air attack landed, the run goes on at {:.0f} u/s (attack state {})",
+							std::hypot(g_airVelX.load(), g_airVelY.load()), static_cast<int>(st->GetAttackState()));
+					}
+				}
+				if (st) {
+					const bool free = cfg.enabled && cfg.smoothTransitions && st->IsWeaponDrawn() && !st->IsStaggered() && st->GetKnockState() == RE::KNOCK_STATE_ENUM::kNormal &&
+						!st->IsSneaking() && !st->IsSwimming() && !Offsets::InMidair(pc) && !pc->IsOnMount() && !pc->IsDead() && !pc->IsInKillMove() && !Dodge::IsDodging(pc) &&
+						!holdNow && !held && !graphBlocking && !g_dualBlockingActive && !g_bowSprint.load() && controls && controls->IsMovementControlsEnabled() &&
+						!TDMBuiltin::IsPlayerAIControlled(pc) && cam && cam->IsCurrentState(RE::CameraState::kThirdPerson, RE::CameraState::kVRThirdPerson);
+					if (UpdateRunOut(pc, st, { ix, iy, dt, hasInput, free, !noAttackInput, runOn && cfg.holdRunSprint, s_swing || s_releaseCarry || s_cover || was })) {
+						g_releaseHitAt.store(g_runOut.hitAt.load());
+						g_releaseLastHitAt.store(g_runOut.hitAt.load());
+						g_releaseArmed.store(true);
+						s_releasedAt = s_attackSeen = now;
+						s_swing = s_ground = true;
+						s_cover = s_releaseCarry = s_buttonsUp = s_pressed = false;
+						s_swingName.clear();
+					}
+				}
+				if (s_swing) {
+					const std::string attackName{ CurrentAttackName(pc) };
+					if (s_swingName.empty()) s_swingName = attackName;
+					const bool attackOver = now - s_attackSeen > std::chrono::milliseconds(100);
+					const bool otherAttack = !attackName.empty() && attackName != s_swingName;
+					const auto hitAt = g_releaseHitAt.load();
+					const auto sinceHit = now - Clock::time_point(Clock::duration(hitAt));
+					const auto sinceLastHit = now - Clock::time_point(Clock::duration(g_releaseLastHitAt.load()));
+
+					const bool legsBack = (!MultiHitAttack(pc) || sinceLastHit > std::chrono::milliseconds(600)) &&
+						(PoseEngine::SwingBackAt() > g_releaseLastHitAt.load() || sinceLastHit > std::chrono::milliseconds(900));
+					const bool hitDone = hitAt != 0 && (s_ground ? legsBack : MultiHitAttack(pc) ? sinceLastHit > std::chrono::milliseconds(300) : sinceHit > std::chrono::milliseconds(100));
+					if (!s_cover && runOn && hitDone && !(s_ground && s_pressed)) startCover(s_ground ? "his legs are back" : "after the hit");
+
+					const bool letGo = s_ground && s_cover && !runOn && noAttackInput && !held && !graphBlocking && !holdNow && !attackOver && !otherAttack &&
+						now - s_coverAt > std::chrono::milliseconds(120) && st && !st->IsStaggered() && !Offsets::InMidair(pc) && !Dodge::IsDodging(pc);
+					if (letGo) {
+						const bool ok = pc->NotifyAnimationGraph("attackStop");
+						pc->SetGraphVariableBool("bAnimationDriven", false);
+						s_swing = false;
+						if (cfg.logDiagnostics) {
+							static int s_goLogs = 0;
+							if (s_goLogs++ < 40) logger::info("Sprint after a power attack: sprint let go, the swing ends {} ms after the release (attackStop accepted={})", ms(now - s_releasedAt), ok);
+						}
+					}
+					if (s_cover && !runOn) s_cover = false;
+					const bool covered = s_cover && now - s_coverAt > std::chrono::milliseconds(s_ground ? 430 : 470);
+
+					const bool gone = s_ground ? holdNow || held || graphBlocking || Offsets::InMidair(pc) || Dodge::IsDodging(pc) : !bodyOn;
+					if (!s_swing) {
+					} else if ((covered && !attackOver) || (runOn && attackOver)) {
+						const bool ok = !attackOver && pc->NotifyAnimationGraph("attackStop");
+						if (!attackOver) pc->SetGraphVariableBool("bAnimationDriven", false);
+						if (!s_cover) startCover("the swing ended by itself");
+						s_swing = false;
+						s_releaseCarry = true;
+						s_releaseCarryAt = now;
+						if (cfg.logDiagnostics) {
+							static int s_relLogs = 0;
+							if (s_relLogs++ < 60) logger::info("Sprint through a power attack: swing '{}' ended {} ms after the release ({}, attackStop accepted={})", s_swingName,
+								ms(now - s_releasedAt), attackOver ? "by itself" : "under the sprint pose", ok);
+						}
+					} else if (gone || otherAttack || attackOver || now - s_releasedAt > std::chrono::milliseconds(3000)) {
+						s_swing = false;
+						s_cover = false;
+						if (cfg.logDiagnostics) {
+							static int s_dropLogs = 0;
+							if (s_dropLogs++ < 60) logger::info("Sprint through a power attack: let go {} ms after the release ({})", ms(now - s_releasedAt),
+								holdNow ? "the next hold" : gone ? "input or conditions ended" : otherAttack ? "another attack" : "attack over");
+						}
+					}
+				}
+				if (!s_swing) {
+					g_releaseArmed.store(false);
+					s_ground = false;
+				}
+				g_releaseSwing.store(s_swing && !s_ground);
+				g_releaseGround.store(s_swing && s_ground);
+				bool releaseEnded = false;
+				if (s_releaseCarry) {
+					const auto since = now - s_releaseCarryAt;
+					const bool clip = g_sprintClipAt.load() >= s_releaseCarryAt.time_since_epoch().count();
+					s_releaseCarry = runOn && !clip && since < std::chrono::milliseconds(900) &&
+						(st->GetAttackState() == RE::ATTACK_STATE_ENUM::kNone || since < std::chrono::milliseconds(120));
+					releaseEnded = !s_releaseCarry;
+					if (releaseEnded && cfg.logDiagnostics) {
+						static int s_endLogs = 0;
+						if (s_endLogs++ < 60) logger::info("Sprint through a power attack: carried {} ms ({})", ms(since), clip ? "the game's sprint clip started" : !runOn ? "input or conditions ended" : "limit or a new attack");
+					}
+				}
+				if (s_cover && !s_swing && !s_releaseCarry) {
+					const auto clipAt = Clock::time_point(Clock::duration(g_sprintClipAt.load()));
+					if (!runOn || clipAt < s_releaseCarryAt || now - clipAt > std::chrono::milliseconds(320) || st->GetAttackState() != RE::ATTACK_STATE_ENUM::kNone) s_cover = false;
+				}
+				g_sprintCover.store(s_cover);
+				const bool releaseRun = (s_swing && (!s_ground || s_cover)) || s_releaseCarry;
+				g_releaseRun.store(releaseRun);
 				if (on) {
+					s_carry = false;
+				} else if (releaseRun) {
+					s_carry = false;
+					on = true;
+				} else if (releaseEnded) {
 					s_carry = false;
 				} else if (was && body && along && !s_spent && !held && !g_dualBlockingActive) {
 					if (!s_carry) {
@@ -3487,7 +4066,7 @@ namespace VPC::DualMounted
 			auto* cmap = RE::ControlMap::GetSingleton();
 			const bool chordTook = ((g_chordButtons | g_chordHeldOnly) & 2) != 0;
 			const bool allowed = held && !chordTook && cfg.enabled && cfg.attackCancelWithBlock && st && !st->IsStaggered() &&
-				!st->IsSprinting() && !st->IsSwimming() && !pc->IsInMidair() && st->GetAttackState() != RE::ATTACK_STATE_ENUM::kBash &&
+				!st->IsSprinting() && !st->IsSwimming() && !Offsets::InMidair(pc) && st->GetAttackState() != RE::ATTACK_STATE_ENUM::kBash &&
 				cmap && cmap->IsFightingControlsEnabled() && (g_dualBlockingActive || CanNativeBlockNow(pc));
 			if (allowed && !s_engaged && !graphBlocking && g_rawAtkDownT <= s_press && s_next <= 0.0f &&
 				now - s_press < std::chrono::milliseconds(1500) &&
@@ -3549,7 +4128,7 @@ namespace VPC::DualMounted
 				g_cancelGlide.player.store(pc->GetCharController());
 				auto* controls = RE::ControlMap::GetSingleton();
 				const bool ground = st && !st->IsStaggered() && !st->IsSprinting() && !st->IsSwimming() &&
-					st->GetAttackState() == RE::ATTACK_STATE_ENUM::kNone && !pc->IsInMidair() && !Dodge::IsDodging(pc) &&
+					st->GetAttackState() == RE::ATTACK_STATE_ENUM::kNone && !Offsets::InMidair(pc) && !Dodge::IsDodging(pc) &&
 					!pc->IsInKillMove() && !pc->IsOnMount() && controls && controls->IsMovementControlsEnabled();
 				const bool on = ground && held && graphBlocking && !g_blockSprint.load();
 				if (g_blockSprint.load()) {
@@ -3690,7 +4269,9 @@ namespace VPC::DualMounted
 		{
 			static bool s_wasBash = false;
 			const bool bash = st && st->GetAttackState() == RE::ATTACK_STATE_ENUM::kBash;
-			if (s_wasBash && !bash && g_dualBlockingActive) {
+
+			const bool strike = !bash && st && st->GetAttackState() != RE::ATTACK_STATE_ENUM::kNone && Offsets::InMidair(pc);
+			if (s_wasBash && !bash && !strike && g_dualBlockingActive && !PoseEngine::WeaponBashIsOne()) {
 				PoseEngine::RequestGraphCrossFade(pc->GetFormID(), 0.12f);
 				if (cfg.logDiagnostics) logger::info("Parry: bash ended, blending back into the block (0.12 s)");
 			}
@@ -3709,7 +4290,7 @@ namespace VPC::DualMounted
 			}
 		}
 
-		if (g_chordRetry > 0.0f && (!st || st->GetWeaponState() != RE::WEAPON_STATE::kDrawn || pc->IsInMidair() ||
+		if (g_chordRetry > 0.0f && (!st || st->GetWeaponState() != RE::WEAPON_STATE::kDrawn || Offsets::InMidair(pc) ||
 									 pc->IsOnMount() || Dodge::IsDodging(pc))) {
 			g_chordRetry = 0.0f;
 		}
@@ -3725,7 +4306,7 @@ namespace VPC::DualMounted
 		}
 
 		if (g_tapRetry > 0.0f && ((pc->IsBlocking() && !FistBlockLingers(pc)) || g_dualBlockingActive || !st || st->GetWeaponState() != RE::WEAPON_STATE::kDrawn ||
-								  pc->IsInMidair() || pc->IsOnMount() || Dodge::IsDodging(pc))) {
+								  Offsets::InMidair(pc) || pc->IsOnMount() || Dodge::IsDodging(pc))) {
 			g_tapRetry = 0.0f; g_tapRetryFlips = false;
 		}
 		if (g_tapRetry > 0.0f) {
@@ -3796,7 +4377,7 @@ namespace VPC::DualMounted
 		}
 
 		const bool holding = IsHoldingAttack();
-		const bool airborneAttack = cfg.enabled && cfg.jumpAttacks && pc->IsInMidair() && st &&
+		const bool airborneAttack = cfg.enabled && cfg.jumpAttacks && Offsets::InMidair(pc) && st &&
 			st->GetAttackState() != RE::ATTACK_STATE_ENUM::kNone;
 
 		if (cfg.enabled && cfg.noBowUnderwater && st && RightRangedWeapon(pc) && Water::PlayerSwimming() &&

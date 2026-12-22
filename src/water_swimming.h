@@ -34,4 +34,6 @@ namespace VPC::Water
 	bool GetSurfaceHop(float& a_phase, float& a_elapsed, float& a_duration);
 
 	float PlayerGroundDistance(float maxDist);
+
+	bool PlayerGroundHit(const RE::NiPoint3& at, float up, float down, float& height, RE::NiPoint3& normal);
 }

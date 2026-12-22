@@ -852,8 +852,9 @@ namespace VPC::Inject
 
 	namespace
 	{
-		int EditJumpExpressions(Packfile& a_pf)
+		int EditJumpExpressions(Packfile& a_pf, bool a_guardVars)
 		{
+			constexpr std::string_view kGuard = "IsBlocking||IsBashing||";
 			constexpr std::string_view kPrefix = "fJumpUpperBodyBlend =";
 			constexpr std::string_view kOld = "IsAttackReady||";
 
@@ -872,14 +873,19 @@ namespace VPC::Inject
 				for (std::int32_t i = 0; i < arr.size; ++i) {
 					const std::uint32_t el = arr.dataOffset + static_cast<std::uint32_t>(i) * kStride;
 					std::string text{ a_pf.StringAt(el) };
-					if (!text.starts_with(kPrefix) || text.find(kNew) != std::string::npos) continue;
-					if (const auto pe = text.find(kOldEdit); pe != std::string::npos) {
-						text.replace(pe, kOldEdit.size(), kNew);
-					} else {
-						const auto pos = text.find(kOld);
-						if (pos == std::string::npos) continue;
-						text.replace(pos, kOld.size(), kNew);
+					if (!text.starts_with(kPrefix)) continue;
+					const std::string before = text;
+					if (text.find(kNew) == std::string::npos) {
+						if (const auto pe = text.find(kOldEdit); pe != std::string::npos) {
+							text.replace(pe, kOldEdit.size(), kNew);
+						} else if (const auto pos = text.find(kOld); pos != std::string::npos) {
+							text.replace(pos, kOld.size(), kNew);
+						}
 					}
+					if (a_guardVars && text.find("IsBashing") == std::string::npos) {
+						if (const auto pos = text.find(kNew); pos != std::string::npos) text.insert(pos, kGuard);
+					}
+					if (text == before) continue;
 					a_pf.SetPointer(el, a_pf.AppendString(text), false);
 					++edited;
 				}
@@ -954,9 +960,11 @@ namespace VPC::Inject
 			}
 		}
 		if (_stricmp(a_path.c_str(), "meshes\\actors\\character\\behaviors\\0_master.hkx") == 0) {
-			if (const int n = EditJumpExpressions(pf); n > 0) {
+			Graft vars(pf);
+			const bool guardVars = vars.FindTables() && vars.VariableIndex("IsBlocking") >= 0 && vars.VariableIndex("IsBashing") >= 0;
+			if (const int n = EditJumpExpressions(pf, guardVars); n > 0) {
 				changed = true;
-				parts.push_back(std::format("bow jump twist: {} jump blend expression(s) edited", n));
+				parts.push_back(std::format("bow jump twist, guard and bash in the air ({}): {} jump blend expression(s) edited", guardVars ? "both" : "no guard variables", n));
 			} else {
 				parts.push_back("bow jump twist: already edited or no jump blend expression");
 			}

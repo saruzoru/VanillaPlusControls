@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Saruzoru
 
+#include "player_step.h"
 #include "tdm_builtin.h"
 
 #include "config.h"
@@ -1100,7 +1101,7 @@ namespace VPC::TDMBuiltin
 				power = high && high->attackData && high->attackData->data.flags.any(RE::AttackData::AttackFlag::kPowerAttack);
 			}
 			const bool active = st && power && atk != RE::ATTACK_STATE_ENUM::kNone && atk < RE::ATTACK_STATE_ENUM::kBowDraw &&
-				!DualMounted::IsHoldingAttack() && !Dodge::IsDodging(pc) && !pc->IsInKillMove() && !pc->IsInMidair();
+				!DualMounted::IsHoldingAttack() && !Dodge::IsDodging(pc) && !pc->IsInKillMove() && !Offsets::InMidair(pc);
 			const float yaw = pc ? pc->GetAngleZ() : 0.0f;
 			const auto pos = pc ? pc->GetPosition() : RE::NiPoint3{};
 			if (active && !g_atkActive.load()) {
@@ -1289,9 +1290,13 @@ namespace VPC::TDMBuiltin
 		bool attackRate = false;
 
 		float rotMult = cfg.runningRotationSpeedMult;
-		if (DualMounted::HoldGait() >= 2) rotMult = cfg.holdSprintTurnMult;
+
+		const bool runOut = DualMounted::IsRunAfterSwing();
+		const bool releaseRun = DualMounted::IsReleaseRun() || runOut;
+		if (DualMounted::HoldGait() >= 2) rotMult = releaseRun ? cfg.sprintingRotationSpeedMult : cfg.holdSprintTurnMult;
+		else if (runOut) rotMult = cfg.runningRotationSpeedMult;
 		else if (st && st->IsSprinting()) rotMult = cfg.sprintingRotationSpeedMult;
-		else if (pc->IsInMidair()) rotMult = cfg.airRotationSpeedMult;
+		else if (Offsets::InMidair(pc)) rotMult = cfg.airRotationSpeedMult;
 		else if (st && st->IsSwimming()) rotMult = cfg.swimmingRotationSpeedMult;
 		else if (Dodge::IsDodging(pc)) rotMult = cfg.dodgeUnlockedRotationSpeedMult;
 		else if (DualMounted::IsHoldingAttack()) rotMult = cfg.runningRotationSpeedMult;
@@ -1303,7 +1308,7 @@ namespace VPC::TDMBuiltin
 
 		const bool holdNow = DualMounted::IsHoldingAttack();
 		const bool followCam = cfg.attackFollowCamera && (meleeAttack || holdNow) &&
-			DualMounted::HoldGait() < 2 && !Dodge::IsDodging(pc);
+			DualMounted::HoldGait() < 2 && !runOut && !Dodge::IsDodging(pc);
 		if (followCam && holdNow) {
 			rotMult = cfg.runningRotationSpeedMult;
 		} else if (followCam && !attackRate) {
@@ -1311,7 +1316,7 @@ namespace VPC::TDMBuiltin
 				: attackPhase == 3 ? cfg.attackEndRotationSpeedMult : cfg.attackStartRotationSpeedMult;
 			attackRate = true;
 		}
-		if (meleeAttack && !cfg.attackSteering && !DualMounted::IsHoldingAttack()) rotMult = 0.0f;
+		if (meleeAttack && !cfg.attackSteering && !runOut && !DualMounted::IsHoldingAttack()) rotMult = 0.0f;
 
 		static bool lastHold = false;
 		static bool lastAim = false;
@@ -1331,6 +1336,15 @@ namespace VPC::TDMBuiltin
 			s_attackYawVel = 0.0f;
 			return;
 		}
+		if (!strafeMode) {
+			float next = 0.0f;
+			const bool step = PlayerStep::Turn(pc->GetAngleZ(), g_hasDesiredYaw, g_targetYawRad, attacking, dt, next);
+			if (step || (Dodge::StepPending() && !attacking && !holdNow)) {
+				s_attackYawVel = 0.0f;
+				if (step) SetPlayerYawPreservingCamera(pc, tps, next);
+				return;
+			}
+		}
 		if (strafeMode) {
 			float aimYaw = camYaw;
 			if (g_lockedTarget) {
@@ -1345,7 +1359,7 @@ namespace VPC::TDMBuiltin
 			const float steerYaw = g_hasDesiredYaw ? g_targetYawRad : camYaw;
 			float targetYaw = steerYaw;
 
-			if (cfg.aimAssist && meleeAttack && !DualMounted::IsHoldingAttack() && (!attackRate || attackPhase < 2) && cfg.meleeMagnetismAngle > 1.0f) {
+			if (cfg.aimAssist && meleeAttack && !releaseRun && !DualMounted::IsHoldingAttack() && (!attackRate || attackPhase < 2) && cfg.meleeMagnetismAngle > 1.0f) {
 				if (auto best = FindBestLockTarget(false, false); best.get()) {
 					const auto taPtr = best.get();
 					auto* ta = taPtr.get();
@@ -1381,7 +1395,7 @@ namespace VPC::TDMBuiltin
 			}
 
 			float nextYaw = 0.0f;
-			if (attacking && cfg.attackTurnSmoothTime > 0.005f) {
+			if (attacking && !releaseRun && cfg.attackTurnSmoothTime > 0.005f) {
 				const float cur = pc->GetAngleZ();
 				const float smooth = cfg.attackTurnSmoothTime;
 				const float omega = 2.0f / smooth;
@@ -1435,6 +1449,18 @@ namespace VPC::TDMBuiltin
 		}
 		outX = x;
 		outY = y;
+	}
+
+	bool TurnsFreely()
+	{
+		bool strafe = false;
+		return IsBuiltinDirectionalActiveNow(RE::PlayerCharacter::GetSingleton(), RE::PlayerCamera::GetSingleton(), strafe) && !strafe;
+	}
+
+	bool TurnsToInput()
+	{
+		bool strafe = false;
+		return IsBuiltinDirectionalActiveNow(RE::PlayerCharacter::GetSingleton(), RE::PlayerCamera::GetSingleton(), strafe) && !strafe && g_hasDesiredYaw;
 	}
 
 	void ResetInputState()

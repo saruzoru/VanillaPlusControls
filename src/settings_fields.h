@@ -184,6 +184,10 @@ namespace VPC::Settings
         VPC_FIELD("Dodge", "fStepIFrames", kFloat, stepIFrames, 0.0f, 1.5f, CostAndProtection, "Sidestep invulnerability", "Time during a sidestep when hits cannot hurt you.", Seconds),
         VPC_FIELD("Dodge", "fRollStaminaCost", kFloat, rollStaminaCost, 0.0f, 100.0f, CostAndProtection, "Roll stamina cost", "Stamina spent on one roll.", Whole),
         VPC_FIELD("Dodge", "fStepStaminaCost", kFloat, stepStaminaCost, 0.0f, 100.0f, CostAndProtection, "Sidestep stamina cost", "Stamina spent on one sidestep.", Whole),
+		VPC_FIELD("Dodge", "bStepFaceEnemy", kBool, stepFaceEnemy, 0, 1, SneakButton, "Face the enemy while stepping", "In combat, turn to the enemy in front of you during a step.", Number),
+        VPC_FIELD("Dodge", "bDodgeAfterimage", kBool, dodgeAfterimage, 0, 1, SneakButton, "Sidestep afterimage", "Leave fading copies of yourself behind a sidestep.", Number),
+        VPC_FIELD("Dodge", "fDodgeAfterimageStrength", kFloat, dodgeAfterimageStrength, 0.05f, 0.8f, SneakButton, "Afterimage strength", "How visible the copies are.", Fraction),
+        VPC_FIELD("Dodge", "fDodgeAfterimageBlur", kFloat, dodgeAfterimageBlur, 0, 1, SneakButton, "Afterimage motion blur", "Blurs the copies along the movement. 0 shows separate copies.", Fraction),
         VPC_FIELD("Dodge", "fDodgeRollFlowCarrySpeed", kFloat, dodgeRollFlowCarrySpeed, 0.0f, 250.0f, CostAndProtection, "Roll exit speed", "Carry this much speed into movement after a roll.", Speed),
         VPC_FIELD("Dodge", "fRollWindupSpeed", kFloat, rollWindupSpeed, 0.0f, 3.0f, RollAnimation, "Roll windup speed", "Adjust the push-off at the start of an installed roll. Zero leaves it unchanged.", Multiplier),
         VPC_FIELD("Dodge", "bNPCDodgeEnabled", kBool, npcDodgeEnabled, 0, 1, NpcDodging, "NPCs can dodge", "Allow other characters to dodge attacks in combat.", Number),
@@ -292,6 +296,8 @@ namespace VPC::Settings
         VPC_FIELD("MountedCombat", "fMountedAttackSpeedMult", kFloat, mountedAttackSpeedMult, 1.0f, 2.0f, Horseback, "Mounted attack speed", "Speed of mounted melee swings and windups.", Multiplier),
 
         VPC_FIELD("UnderwaterAndSwimming", "bUnderwaterCombat", kBool, underwaterCombat, 0, 1, WaterControls, "Underwater combat", "Draw weapons, cast spells and attack while swimming.", Number),
+        VPC_FIELD("UnderwaterAndSwimming", "bWaterAttackSlow", kBool, waterAttackSlow, 0, 1, WaterControls, "Slower attacks in water", "Your melee attacks are slower while wading or swimming.", Number),
+        VPC_FIELD("UnderwaterAndSwimming", "fWaterAttackSpeedReduction", kFloat, waterAttackSpeedReduction, 5.0f, 80.0f, WaterControls, "Attack speed reduction", "Full from hip-deep water on, less when shallower.", Percent),
         VPC_FIELD("UnderwaterAndSwimming", "bNoBowUnderwater", kBool, noBowUnderwater, 0, 1, WaterControls, "No bows while swimming", "Bows and crossbows cannot be drawn or fired while swimming.", Number),
 
         VPC_FIELD("UnderwaterAndSwimming", "bSinkOrSwim", kBool, sinkOrSwim, 0, 1, IniOnly, "", "", Number),

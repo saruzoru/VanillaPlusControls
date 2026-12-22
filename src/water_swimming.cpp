@@ -1513,7 +1513,7 @@ namespace VPC::Water
 				reinterpret_cast<std::uintptr_t>(g_originalSwimUpdate), reinterpret_cast<std::uintptr_t>(g_origPlayerUpdate));
 		}
 		{
-			REL::Relocation<std::uintptr_t> site{ RELOCATION_ID(36357, 37348), REL::VariantOffset(0x6D3, 0x674, 0x6D3) };
+			REL::Relocation<std::uintptr_t> site{ RELOCATION_ID(36357, 37348), REL::VariantOffset(0x6D3, REL::Module::get().version() >= REL::Version(1, 7, 99, 0) ? 0x683 : 0x674, 0x6D3) };
 			const auto fn = REL::Relocation<std::uintptr_t>{ Offsets::GetSubmergeLevel }.address();
 			std::array<std::uint8_t, 5> call{ 0xE8, 0, 0, 0, 0 };
 			const auto rel = static_cast<std::int32_t>(static_cast<std::int64_t>(fn) - static_cast<std::int64_t>(site.address() + 5));
@@ -1674,6 +1674,31 @@ namespace VPC::Water
 			logger::info("Surface hop: submerge {:.2f}, height {:.0f}, time {:.2f}s, mode {}, ctrlState {}, support {}", sub, h, g_hop.duration,
 				SwitchModeName(g_switch.mode), static_cast<int>(ctrl->context.currentState), ctrl->flags.any(RE::CHARACTER_FLAGS::kSupport));
 		}
+		return true;
+	}
+
+	bool PlayerGroundHit(const RE::NiPoint3& at, float up, float down, float& height, RE::NiPoint3& normal)
+	{
+		auto* player = RE::PlayerCharacter::GetSingleton();
+		auto* cell = player ? player->GetParentCell() : nullptr;
+		auto* world = cell ? cell->GetbhkWorld() : nullptr;
+		if (!world) return false;
+		const float scale = RE::bhkWorld::GetWorldScale();
+		RE::bhkPickData pick;
+		pick.rayInput.from = RE::hkVector4(at.x * scale, at.y * scale, (at.z + up) * scale, 0.0f);
+		pick.rayInput.to = RE::hkVector4(at.x * scale, at.y * scale, (at.z - down) * scale, 0.0f);
+		RE::CFilter filter{};
+		player->GetCollisionFilterInfo(filter);
+		pick.rayInput.filterInfo.filter = (filter.filter & 0xFFFF0000u) | static_cast<std::uint32_t>(RE::COL_LAYER::kLOS);
+		{
+			RE::BSReadLockGuard lock(world->worldLock);
+			world->PickObject(pick);
+		}
+		if (!pick.rayOutput.HasHit()) return false;
+		height = at.z + up - pick.rayOutput.hitFraction * (up + down);
+		const auto& n = pick.rayOutput.normal.quad.m128_f32;
+		const float len = std::sqrt(n[0] * n[0] + n[1] * n[1] + n[2] * n[2]);
+		if (len > 0.5f && len < 1.5f && n[2] > 0.3f * len) normal = { n[0] / len, n[1] / len, n[2] / len };
 		return true;
 	}
 

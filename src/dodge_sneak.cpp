@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Saruzoru
 
+#include "player_step.h"
 #include "dodge_sneak.h"
 
 #include "config.h"
@@ -97,6 +98,8 @@ namespace VPC::Dodge
 			int airFrames{ 0 };
 			float firstAir{ -1.0f };
 			bool toSneak{ false };
+			bool isStep{ false };
+			bool cut{ false };
 			bool isSlide{ false };
 			float blendOutStart{ -1.0f };
 			float windup{ 0.0f };
@@ -238,6 +241,7 @@ namespace VPC::Dodge
 			float ix = 0.0f, iy = 0.0f;
 			const bool hasInput = DualMounted::GetRawMoveInput(ix, iy);
 			std::uint8_t dir8 = 4;
+			RE::NiPoint2 way{ -std::sin(pc->GetAngleZ()), -std::cos(pc->GetAngleZ()) };
 			if (hasInput) {
 				const float mag = std::max(0.01f, std::hypot(ix, iy));
 				const float camYaw = GetPlayerCameraYaw(pc);
@@ -247,9 +251,10 @@ namespace VPC::Dodge
 				const float localX = wx * std::cos(aYaw) - wy * std::sin(aYaw);
 				const float localY = wx * std::sin(aYaw) + wy * std::cos(aYaw);
 				dir8 = AngleToDir8(localX, localY);
+				way = { wx, wy };
 			}
 			const bool roll = (cfg.playerDodgeStyle != 1);
-			const bool ok = TriggerActorDodge(pc, roll, dir8);
+			const bool ok = TriggerActorDodge(pc, roll, dir8, &way);
 			if (cfg.logDiagnostics) {
 				logger::info("Dodge tap: input=({:.2f},{:.2f}) hasInput={} dir8={} started={}", ix, iy, hasInput, dir8, ok);
 			}
@@ -265,7 +270,7 @@ namespace VPC::Dodge
 			auto* st = pc->AsActorState();
 
 			const bool sprinting = st && (st->IsSprinting() || DualMounted::HoldGait() >= 2);
-			if (!st || !sprinting || st->IsSneaking() || st->IsSwimming() || pc->IsInMidair() || pc->IsOnMount() ||
+			if (!st || !sprinting || st->IsSneaking() || st->IsSwimming() || Offsets::InMidair(pc) || pc->IsOnMount() ||
 				pc->IsDead() || !pc->GetCharController() || !BodyFreeForDodge(pc)) return false;
 			{
 				std::shared_lock lk(g_dodgeMutex);
@@ -317,7 +322,7 @@ namespace VPC::Dodge
 			}
 			if (!cfg.dodgeEnabled) return;
 			if (!st->IsWeaponDrawn() && !cfg.dodgeSheathed) return;
-			if (pc->IsInMidair() && !pc->IsOnMount() && !st->IsSwimming()) {
+			if (Offsets::InMidair(pc) && !pc->IsOnMount() && !st->IsSwimming()) {
 				if (cfg.dodgeLandingBuffer > 0.0f) g_customAirDodgeClock = g_simClock;
 				return;
 			}
@@ -332,7 +337,7 @@ namespace VPC::Dodge
 				g_customAirDodgeClock = -1.0f;
 				return;
 			}
-			if (pc->IsInMidair()) return;
+			if (Offsets::InMidair(pc)) return;
 			const bool inTime = g_simClock - g_customAirDodgeClock <= cfg.dodgeLandingBuffer;
 			g_customAirDodgeClock = -1.0f;
 			if (inTime) TryPlayerDodge(pc);
@@ -391,7 +396,7 @@ namespace VPC::Dodge
 
 			auto* st = pc->AsActorState();
 
-			if (st && pc->IsInMidair() && !pc->IsOnMount() && !st->IsSwimming() && !st->IsSneaking() && cfg.dodgeLandingBuffer > 0.0f &&
+			if (st && Offsets::InMidair(pc) && !pc->IsOnMount() && !st->IsSwimming() && !st->IsSneaking() && cfg.dodgeLandingBuffer > 0.0f &&
 				(st->IsWeaponDrawn() || cfg.dodgeSheathed)) {
 				g_dodgePress = button;
 				g_airDodgePress = button;
@@ -399,7 +404,7 @@ namespace VPC::Dodge
 				if (cfg.logDiagnostics) logger::info("Dodge key in the air: held for the touchdown (fDodgeLandingBuffer {:.2f} s)", cfg.dodgeLandingBuffer);
 				return;
 			}
-			if (!st || pc->IsOnMount() || pc->IsInMidair() || st->IsSwimming()) {
+			if (!st || pc->IsOnMount() || Offsets::InMidair(pc) || st->IsSwimming()) {
 				g_origSneakProcessButton(self, ev, data);
 				return;
 			}
@@ -435,6 +440,35 @@ namespace VPC::Dodge
 		return it != g_dodges.end() && it->second.elapsed < it->second.duration;
 	}
 
+	static std::atomic<std::int64_t> g_endedForJumpAt{ 0 };
+
+	bool EndForJump(RE::Actor* actor, float& outX, float& outY)
+	{
+		if (!actor) return false;
+		std::unique_lock lk(g_dodgeMutex);
+		auto it = g_dodges.find(actor->GetFormID());
+		if (it == g_dodges.end() || it->second.elapsed >= it->second.duration) return false;
+		auto& d = it->second;
+		outX = d.worldDirX;
+		outY = d.worldDirY;
+		if (d.graphDriven) return false;
+		bool open = false;
+		if (d.isSlide) open = !d.toSneak && d.blendOutStart >= 0.0f && d.elapsed >= d.blendOutStart + 0.08f;
+		else if (d.useRoll) open = d.elapsed - d.windup >= (d.duration - d.windup) * (0.56f / 0.87f);
+		else open = d.elapsed >= (d.isStep ? PlayerStep::LandsAt() : 0.30f);
+		if (open) {
+			d.cut = true;
+			d.duration = d.elapsed + 0.0001f;
+			g_endedForJumpAt.store(std::chrono::steady_clock::now().time_since_epoch().count());
+		}
+		return open;
+	}
+
+	bool EndedForJump()
+	{
+		return std::chrono::steady_clock::now().time_since_epoch() - std::chrono::steady_clock::duration(g_endedForJumpAt.load()) < std::chrono::milliseconds(250);
+	}
+
 	bool HasActiveIFrames(const RE::Actor* actor)
 	{
 		if (!actor) return false;
@@ -463,6 +497,11 @@ namespace VPC::Dodge
 		float unset = -1.0f;
 		g_blendGameSpeedFirst.compare_exchange_strong(unset, havokSpeed);
 		g_blendGameSpeedLast.store(havokSpeed);
+	}
+
+	float BlendGameSpeed()
+	{
+		return g_blendGameSpeedLast.load() / std::max(1e-4f, RE::bhkWorld::GetWorldScale());
 	}
 
 	void ExitPlayerSneakCleanly(RE::ButtonEvent* triggerEv, RE::PlayerControlsData* data)
@@ -494,10 +533,17 @@ namespace VPC::Dodge
 		PoseEngine::RequestGraphCrossFade(pc->GetFormID(), 0.25f);
 	}
 
-	bool TriggerActorDodge(RE::Actor* actor, bool forceRoll, std::uint8_t dir8)
+	bool StepPending()
+	{
+		if (!g_sneakPending || !PlayerStep::Wanted() || !GetConfig().dodgeEnabled) return false;
+		float x = 0.0f, y = 0.0f;
+		return DualMounted::LastGroundVelocity(x, y) < 60.0f;
+	}
+
+	bool TriggerActorDodge(RE::Actor* actor, bool forceRoll, std::uint8_t dir8, const RE::NiPoint2* way)
 	{
 		const auto& cfg = GetConfig();
-		if (!cfg.enabled || !cfg.dodgeEnabled || !actor || actor->IsDead() || actor->IsInMidair()) return false;
+		if (!cfg.enabled || !cfg.dodgeEnabled || !actor || actor->IsDead() || Offsets::InMidair(actor)) return false;
 		if (!actor->GetCharController() || !BodyFreeForDodge(actor)) return false;
 
 		{
@@ -512,8 +558,9 @@ namespace VPC::Dodge
 
 		auto* stG = actor->AsActorState();
 		const bool sheathedNow = !stG || !stG->IsWeaponDrawn();
-		const bool useGraph = cfg.dodgeUseGraph && !(sheathedNow && cfg.dodgeSheathedProcedural);
-		if (cfg.logDiagnostics && actor->IsPlayerRef() && cfg.dodgeUseGraph && !useGraph) {
+		const bool step = actor->IsPlayerRef() && !forceRoll;
+		const bool useGraph = !step && cfg.dodgeUseGraph && !(sheathedNow && cfg.dodgeSheathedProcedural);
+		if (cfg.logDiagnostics && actor->IsPlayerRef() && !step && cfg.dodgeUseGraph && !useGraph) {
 			logger::info("Dodge: weapons sheathed -> VPC's own roll (bDodgeSheathedProcedural)");
 		}
 
@@ -593,6 +640,17 @@ namespace VPC::Dodge
 		ad.cooldownEnd = g_simClock + (actor->IsPlayerRef() ? estimate : cfg.npcDodgeCooldown);
 		ad.graphDriven = graphDriven;
 		ad.fromLanding = landingLayer;
+		if (step) {
+			if (way && std::hypot(way->x, way->y) > 0.5f) {
+				ad.worldDirX = way->x;
+				ad.worldDirY = way->y;
+			}
+			g_blendGameSpeedFirst.store(-1.0f);
+			g_blendGameSpeedLast.store(-1.0f);
+			PlayerStep::Start(RE::PlayerCharacter::GetSingleton(), ad.worldDirX, ad.worldDirY);
+			ad.isStep = true;
+			ad.duration = PlayerStep::Duration();
+		}
 
 		{
 			std::unique_lock lk(g_dodgeMutex);
@@ -610,7 +668,7 @@ namespace VPC::Dodge
 			if (actor->IsPlayerRef()) DualMounted::StopDrawForMove();
 			else actor->NotifyAnimationGraph("attackStop");
 		}
-		PoseEngine::RequestGraphCrossFade(actor->GetFormID(), actor->IsPlayerRef() ? 0.08f : 0.15f);
+		if (!step) PoseEngine::RequestGraphCrossFade(actor->GetFormID(), actor->IsPlayerRef() ? 0.08f : 0.15f);
 		return true;
 	}
 
@@ -655,7 +713,7 @@ namespace VPC::Dodge
 					attacker ? attacker->GetName() : "?", a_reason);
 			}
 		};
-		if (target->IsDead() || target->IsInMidair() || target->IsOnMount()) return why("dead, in the air or mounted");
+		if (target->IsDead() || Offsets::InMidair(target) || target->IsOnMount()) return why("dead, in the air or mounted");
 		if (!target->GetRace() || !target->GetRace()->GetPlayable()) return why("not a playable race");
 		if (!target->IsInCombat()) return why("not in combat");
 
@@ -703,7 +761,7 @@ namespace VPC::Dodge
 			static float s_airStart = 0.0f;
 			auto* pc = RE::PlayerCharacter::GetSingleton();
 			if (!pc) return;
-			if (pc->IsInMidair()) {
+			if (Offsets::InMidair(pc)) {
 				if (!s_wasAir) s_airStart = g_simClock;
 				s_wasAir = true;
 				return;
@@ -884,7 +942,7 @@ namespace VPC::Dodge
 		if (g_afterDodge.watching) {
 			auto& a = g_afterDodge;
 			auto* pc = RE::PlayerCharacter::GetSingleton();
-			const bool air = pc && pc->IsInMidair();
+			const bool air = pc && Offsets::InMidair(pc);
 			if (air) {
 				if (a.airFrames++ == 0) a.airFrom = a.t;
 				a.airTo = a.t + dt;
@@ -909,14 +967,16 @@ namespace VPC::Dodge
 			}
 		}
 
+		PlayerStep::Tick(RE::PlayerCharacter::GetSingleton(), dt);
 		std::vector<std::pair<RE::FormID, ActiveDodge>> snapshot;
 		{
 			std::unique_lock lk(g_dodgeMutex);
 			for (auto it = g_dodges.begin(); it != g_dodges.end();) {
 				auto& d = it->second;
+				if (d.isStep && !d.cut && d.elapsed < d.duration) d.duration = PlayerStep::Duration();
 				const bool wasActive = d.elapsed < d.duration;
 				if (wasActive) {
-					if (auto* pc = RE::PlayerCharacter::GetSingleton(); pc && pc->GetFormID() == it->first && pc->IsInMidair()) {
+					if (auto* pc = RE::PlayerCharacter::GetSingleton(); pc && pc->GetFormID() == it->first && Offsets::InMidair(pc)) {
 						if (d.airFrames++ == 0) d.firstAir = d.elapsed;
 					}
 				}
@@ -956,7 +1016,8 @@ namespace VPC::Dodge
 						clearReq.dodgeActive = false;
 						PoseEngine::UpdateActorSnapshot(clearReq);
 					}
-					if (!d.useRoll) {
+					if (d.isStep) {
+					} else if (!d.useRoll) {
 						PoseEngine::RequestGraphCrossFade(it->first, 0.18f);
 					} else if (!d.graphDriven) {
 						PoseEngine::RequestGraphCrossFade(it->first, 0.28f);
@@ -979,6 +1040,7 @@ namespace VPC::Dodge
 			auto* form = RE::TESForm::LookupByID(fid);
 			auto* actor = form ? form->As<RE::Actor>() : nullptr;
 			if (!actor || !BodyFreeForDodge(actor)) {
+				if (d.isStep) PlayerStep::Abort();
 				{
 					std::unique_lock lk(g_dodgeMutex);
 					if (auto e = g_dodges.find(fid); e != g_dodges.end()) e->second.elapsed = e->second.duration;
@@ -992,7 +1054,7 @@ namespace VPC::Dodge
 			}
 
 			bool hasMoveInput = false;
-			if (actor->IsPlayerRef()) {
+			if (actor->IsPlayerRef() && !d.isStep) {
 				float ix = 0.0f, iy = 0.0f;
 				DualMounted::GetRawMoveInput(ix, iy);
 				if (std::hypot(ix, iy) > 0.22f) {
@@ -1014,7 +1076,12 @@ namespace VPC::Dodge
 				}
 			}
 
-			if (auto* ctrl = actor->GetCharController()) {
+			if (auto* ctrl = d.isStep ? actor->GetCharController() : nullptr) {
+				float vx = 0.0f, vy = 0.0f, share = -1.0f;
+				PlayerStep::Velocity(vx, vy, share);
+				const float ws = RE::bhkWorld::GetWorldScale();
+				nextPhysics.push_back({ ctrl, vx * ws, vy * ws, share, -1.0f });
+			} else if (ctrl = actor->GetCharController(); ctrl) {
 				float speed = 380.0f;
 				float gameBlend = -1.0f;
 				float exitSpeed = -1.0f;
@@ -1127,7 +1194,7 @@ namespace VPC::Dodge
 
 					const float moveExit = rollDurP * (0.56f / 0.87f);
 					const float blendDur = rollDurP * (0.30f / 0.87f);
-					if (d.blendOutStart < 0.0f && hasMoveInput && actor->IsPlayerRef() && !actor->IsInMidair() &&
+					if (d.blendOutStart < 0.0f && hasMoveInput && actor->IsPlayerRef() && !Offsets::InMidair(actor) &&
 						rollEl >= moveExit && rollEl < activeDur) {
 						d.blendOutStart = d.elapsed;
 						g_blendGameSpeedFirst.store(-1.0f);
@@ -1156,11 +1223,6 @@ namespace VPC::Dodge
 					const float in = smooth(d.elapsed / 0.15f);
 					const float out = 1.0f - smooth((d.elapsed - 0.30f) / std::max(0.05f, d.duration - 0.30f));
 					speed = 290.0f * in * out;
-				} else {
-					auto smooth = [](float u) { u = std::clamp(u, 0.0f, 1.0f); return u * u * (3.0f - 2.0f * u); };
-					const float in = smooth(d.elapsed / 0.10f);
-					const float out = 1.0f - smooth((d.elapsed - 0.30f) / std::max(0.05f, d.duration - 0.30f));
-					speed = 470.0f * in * out;
 				}
 				if (cfg.logDiagnostics && !actor->IsPlayerRef()) {
 					static std::unordered_map<RE::FormID, RE::NiPoint3> s_last;
@@ -1192,6 +1254,7 @@ namespace VPC::Dodge
 			req.dodgeElapsed = d.elapsed;
 			req.dodgeDuration = d.duration;
 			req.dodgeIsSlide = d.isSlide;
+			req.dodgeIsStep = d.isStep;
 			req.dodgeToSneak = d.isSlide && d.toSneak;
 			req.dodgeBlendOutStart = d.blendOutStart;
 			req.dodgeBlendOutDur = (d.duration - d.windup) * (0.30f / 0.87f);
@@ -1207,6 +1270,7 @@ namespace VPC::Dodge
 
 	void ResetState()
 	{
+		PlayerStep::Reset();
 		{
 			std::unique_lock lk(g_physMutex);
 			g_physVelocities.clear();

@@ -69,6 +69,36 @@ namespace VPC::Movement
 		int g_holdJumpVerify{ 0 };
 		float g_jumpBufferAge{ 0.0f };
 
+		struct DodgeJump
+		{
+			RE::PlayerInputHandler* handler{ nullptr };
+			RE::INPUT_DEVICE device{};
+			std::uint32_t code{ 0 };
+			bool queued{ false }, ending{ false };
+			float age{ 0.0f };
+			float dirX{ 0.0f }, dirY{ 0.0f };
+		};
+		DodgeJump g_dodgeJump;
+
+		bool g_airSwing{ false };
+		float g_airSwingGround{ 0.0f };
+		struct LandJump
+		{
+			RE::PlayerInputHandler* handler{ nullptr };
+			RE::INPUT_DEVICE device{};
+			std::uint32_t code{ 0 };
+			std::chrono::steady_clock::time_point airPress{};
+			float verify{ 0.0f };
+			bool retried{ false };
+		};
+		LandJump g_landJump;
+		bool AirSwingOnGround(const RE::ActorState* a_state)
+		{
+			return g_airSwing && a_state && a_state->GetAttackState() != RE::ATTACK_STATE_ENUM::kNone;
+		}
+		float g_dodgeJumpCarry{ 0.0f };
+		std::chrono::steady_clock::time_point g_dodgeJumpAt{};
+
 		float g_groundedTime{ 0.0f };
 		bool g_landNudged{ false };
 		bool g_sawAirInJump{ false };
@@ -99,7 +129,7 @@ namespace VPC::Movement
 		{
 			auto* state = pc ? pc->AsActorState() : nullptr;
 			auto* map = RE::ControlMap::GetSingleton();
-			return state && !state->IsSwimming() && !pc->IsOnMount() && !pc->IsInMidair() && !pc->IsDead() &&
+			return state && !state->IsSwimming() && !pc->IsOnMount() && !Offsets::InMidair(pc) && !pc->IsDead() &&
 				!pc->IsInKillMove() && state->GetKnockState() == RE::KNOCK_STATE_ENUM::kNormal &&
 				state->GetSitSleepState() == RE::SIT_SLEEP_STATE::kNormal &&
 				(!map || map->AreControlsEnabled(RE::UserEvents::USER_EVENT_FLAG::kJumping));
@@ -219,7 +249,7 @@ namespace VPC::Movement
 			const bool meleeSwinging = st && st->GetAttackState() != RE::ATTACK_STATE_ENUM::kNone &&
 				!DualMounted::IsHoldingAttack();
 			const bool eligible = cfg.enabled && cfg.attackMoveSlowdown && inThirdPerson &&
-				!pc->IsOnMount() && !pc->IsInMidair() && (!st || !st->IsSwimming()) && !Dodge::IsDodging(pc);
+				!pc->IsOnMount() && !Offsets::InMidair(pc) && (!st || !st->IsSwimming()) && !Dodge::IsDodging(pc);
 
 			if (eligible && meleeSwinging) {
 				g_attackSlowdownHoldTimer = 0.085f;
@@ -285,6 +315,11 @@ namespace VPC::Movement
 
 			auto* state = pc->AsActorState();
 			auto* ctrl = pc->GetCharController();
+			if (ev->IsDown() && Dodge::IsDodging(pc) && !Offsets::InMidair(pc) && !(state && state->IsSwimming())) {
+				g_dodgeJump = DodgeJump{ self, ev->GetDevice(), ev->GetIDCode(), true };
+				g_jumpBufferLeft = 0.0f;
+				return;
+			}
 
 			if (ev->IsDown() && (Water::TryStartSurfaceHop(pc) || (state && state->IsSwimming() && Water::TryJumpOut(pc)))) {
 				return;
@@ -318,10 +353,10 @@ namespace VPC::Movement
 					return;
 				}
 			}
-			if (ev->IsDown() && state && !state->IsSwimming() && !pc->IsOnMount() && !pc->IsInMidair() && !pc->IsDead() &&
+			if (ev->IsDown() && state && !state->IsSwimming() && !pc->IsOnMount() && !Offsets::InMidair(pc) && !pc->IsDead() &&
 				!pc->IsInKillMove() && state->GetKnockState() == RE::KNOCK_STATE_ENUM::kNormal &&
 				state->GetSitSleepState() == RE::SIT_SLEEP_STATE::kNormal) {
-				const bool holdJump = DualMounted::IsHoldingAttack() && !Dodge::IsDodging(pc);
+				const bool holdJump = (DualMounted::IsHoldingAttack() || AirSwingOnGround(state)) && !Dodge::IsDodging(pc);
 				if (cfg.allowSprintJump && !g_externalJump && state->IsSprinting() && !holdJump) {
 					float preVx = 0.0f, preVy = 0.0f;
 					if (ctrl) {
@@ -378,17 +413,25 @@ namespace VPC::Movement
 					} else {
 						g_origJumpProcessButton(self, ev, data);
 					}
+					if (!DualMounted::IsHoldingAttack()) g_landJump.verify = g_landJump.retried ? 0.0f : 0.10f;
+					g_landJump.handler = self;
+					g_landJump.device = ev->GetDevice();
+					g_landJump.code = ev->GetIDCode();
 					g_holdJumpVerify = 10;
 					g_holdJumpAt = std::chrono::steady_clock::now();
 					if (cfg.logDiagnostics) {
-						logger::info("Hold jump: asked (gait {}, {}; jump state {}, controller state {}, flags {:X})", DualMounted::HoldGait(), path,
+						logger::info("{}: asked (gait {}, {}; jump state {}, controller state {}, flags {:X})", DualMounted::IsHoldingAttack() ? "Hold jump" : "Jump after an air attack", DualMounted::HoldGait(), path,
 							IsInJumpState(pc), ctrl ? static_cast<int>(ctrl->context.currentState) : -1, ctrl ? ctrl->flags.underlying() : 0u);
 					}
 					return;
 				}
 			}
 
-			if (ev->IsDown() && pc->IsInMidair() && cfg.maxAirJumps > 1 && g_airJumpsUsed + 1 < cfg.maxAirJumps) {
+			if (ev->IsDown() && Offsets::InMidair(pc) && cfg.maxAirJumps <= 1 && cfg.jumpInputBuffer > 0.0f && g_airSwing) {
+				g_landJump = LandJump{ self, ev->GetDevice(), ev->GetIDCode(), std::chrono::steady_clock::now() };
+			}
+
+			if (ev->IsDown() && Offsets::InMidair(pc) && cfg.maxAirJumps > 1 && g_airJumpsUsed + 1 < cfg.maxAirJumps) {
 				if (ctrl) {
 					++g_airJumpsUsed;
 					RE::hkVector4 hkVel{};
@@ -434,7 +477,7 @@ namespace VPC::Movement
 			}
 			if (!cfg.classicSprinting) {
 				g_sprintHeld = ev->IsPressed();
-				if (pc->IsInMidair() && ev->IsPressed()) return;
+				if (Offsets::InMidair(pc) && ev->IsPressed()) return;
 				g_origSprintProcessButton(self, ev, data);
 				return;
 			}
@@ -444,7 +487,7 @@ namespace VPC::Movement
 				SetSprintFlag(pc, false);
 				return;
 			}
-			if (pc->IsInMidair()) return;
+			if (Offsets::InMidair(pc)) return;
 
 			if (IsInJumpState(pc) || std::chrono::steady_clock::now() - g_holdJumpAt < std::chrono::milliseconds(400)) return;
 			if (cfg.holdRunSprint && DualMounted::IsHoldingAttack()) {
@@ -463,7 +506,7 @@ namespace VPC::Movement
 		void UpdateActorUphill(RE::Actor* actor, float dt)
 		{
 			const auto& cfg = GetConfig();
-			if (!actor || actor->IsDead() || actor->IsInMidair() || (actor->AsActorState() && actor->AsActorState()->IsSwimming())) {
+			if (!actor || actor->IsDead() || Offsets::InMidair(actor) || (actor->AsActorState() && actor->AsActorState()->IsSwimming())) {
 				ApplyActorSpeedPenalty(actor, 0.0f);
 				return;
 			}
@@ -494,6 +537,8 @@ namespace VPC::Movement
 		}
 	}
 
+	void InstallShoutHook();
+
 	void Install()
 	{
 		REL::Relocation<std::uintptr_t> jumpVtbl{ RE::VTABLE_JumpHandler[0] };
@@ -504,12 +549,45 @@ namespace VPC::Movement
 		REL::Relocation<std::uintptr_t> sprintVtbl{ RE::VTABLE_SprintHandler[0] };
 		g_origSprintProcessButton = reinterpret_cast<FnProcessButton>(sprintVtbl.write_vfunc(InputSlot(0x04), &HookedSprintProcessButton));
 
+		InstallShoutHook();
 		logger::info("Installed JumpHandler + SprintHandler hooks (Better Jumping / Classic Sprinting / Exit Sneak On Sprint)");
 	}
 
 	namespace
 	{
 		RE::TESConditionItem* g_softEndNotPlayer{ nullptr };
+
+		RE::TESConditionItem* g_landForPlayer[2]{};
+	}
+
+	void AddPlayerLanding(RE::TESObjectREFR* a_player)
+	{
+		constexpr RE::FormID kIdles[2]{ 0x000A7912u, 0x000A8524u };
+		for (int i = 0; i < 2; ++i) {
+			if (g_landForPlayer[i]) continue;
+			auto* idle = RE::TESForm::LookupByID<RE::TESIdleForm>(kIdles[i]);
+			auto* first = idle ? idle->conditions.head : nullptr;
+			if (!first || first->data.functionData.function != RE::FUNCTION_DATA::FunctionID::kGetGraphVariableFloat) {
+				logger::warn("Landing: idle {:06X} is changed by a mod or missing; its landings stay the game's", kIdles[i]);
+				continue;
+			}
+			auto* item = new RE::TESConditionItem();
+			item->data.functionData.function = RE::FUNCTION_DATA::FunctionID::kGetIsReference;
+			item->data.functionData.params[0] = a_player;
+			item->data.flags.opCode = RE::CONDITION_ITEM_DATA::OpCode::kEqualTo;
+			item->data.flags.isOR = true;
+			item->data.comparisonValue.f = 2.0f;
+			item->next = first;
+			idle->conditions.head = item;
+			g_landForPlayer[i] = item;
+		}
+	}
+
+	void SetPlayerLanding(bool a_real)
+	{
+		for (auto* item : g_landForPlayer) {
+			if (item) item->data.comparisonValue.f = a_real ? 1.0f : 2.0f;
+		}
 	}
 
 	void SyncSoftEndForPlayer()
@@ -530,6 +608,7 @@ namespace VPC::Movement
 			item->next = idle->conditions.head;
 			idle->conditions.head = item;
 			g_softEndNotPlayer = item;
+			AddPlayerLanding(player);
 		}
 
 		g_softEndNotPlayer->data.flags.opCode = active ? RE::CONDITION_ITEM_DATA::OpCode::kEqualTo : RE::CONDITION_ITEM_DATA::OpCode::kLessThanOrEqualTo;
@@ -543,13 +622,200 @@ namespace VPC::Movement
 		SyncSoftEndForPlayer();
 	}
 
+	namespace
+	{
+		using FnShoutButton = void (*)(RE::PlayerInputHandler*, RE::ButtonEvent*, RE::PlayerControlsData*);
+		FnShoutButton g_origShoutProcessButton{};
+		struct AirShout
+		{
+			RE::PlayerInputHandler* handler{ nullptr };
+			RE::INPUT_DEVICE device{};
+			std::uint32_t code{ 0 };
+			bool pending{ false }, up{ false }, sent{ false };
+			float age{ 0.0f }, held{ 0.0f };
+		};
+		AirShout g_airShout;
+		float g_airShoutLayer{ 0.0f };
+		std::atomic<std::int64_t> g_voiceBusyAt{ 0 };
+
+		constexpr const char* kJumpUpper = "fJumpUpperBodyBlend";
+
+		void HookedShoutProcessButton(RE::PlayerInputHandler* self, RE::ButtonEvent* ev, RE::PlayerControlsData* data)
+		{
+			auto* pc = RE::PlayerCharacter::GetSingleton();
+			if (ev && pc && GetConfig().enabled) {
+				if (g_airShout.pending) {
+					if (ev->IsUp()) {
+						g_airShout.up = true;
+						g_airShout.held = ev->HeldDuration();
+					}
+					return;
+				}
+				float blend = 1.0f;
+				if (ev->IsDown() && Offsets::InMidair(pc) && !pc->IsOnMount() && IsInJumpState(pc) && pc->GetGraphVariableFloat(kJumpUpper, blend) && blend < 0.5f) {
+					g_airShout = AirShout{ self, ev->GetDevice(), ev->GetIDCode(), true };
+					return;
+				}
+			}
+			g_origShoutProcessButton(self, ev, data);
+		}
+
+		void SendShoutButton(const AirShout& a_shout, float value, float held)
+		{
+			auto* us = RE::UserEvents::GetSingleton();
+			auto* controls = RE::PlayerControls::GetSingleton();
+			if (!us || !controls || !a_shout.handler) return;
+			auto* ev = RE::ButtonEvent::Create(a_shout.device, us->shout, a_shout.code, value, held);
+			if (!ev) return;
+			g_origShoutProcessButton(a_shout.handler, ev, &controls->data);
+			ev->AsIDEvent()->userEvent = RE::BSFixedString{};
+			RE::free(ev);
+		}
+
+		void UpdateAirShout(RE::PlayerCharacter* pc, float dt)
+		{
+			const auto nowT = std::chrono::steady_clock::now();
+			if (auto* mc = pc->GetMagicCaster(RE::MagicSystem::CastingSource::kOther); mc && mc->state != RE::MagicCaster::State::kNone) {
+				g_voiceBusyAt.store(nowT.time_since_epoch().count());
+			}
+			auto& s = g_airShout;
+			float blend = 1.0f;
+			const bool layer = GetConfig().enabled && IsInJumpState(pc) && pc->GetGraphVariableFloat(kJumpUpper, blend);
+			const auto* st = pc->AsActorState();
+			const bool guard = pc->IsBlocking() || (st && st->GetAttackState() == RE::ATTACK_STATE_ENUM::kBash);
+			if (layer && (s.pending || guard || IsShouting())) {
+				g_airShoutLayer = std::min(1.0f, std::max(g_airShoutLayer, blend) + dt / 0.08f);
+				if (blend < g_airShoutLayer) pc->SetGraphVariableFloat(kJumpUpper, g_airShoutLayer);
+			} else {
+				g_airShoutLayer = 0.0f;
+			}
+			if (!s.pending) return;
+			s.age += dt;
+			if (s.sent) {
+				const AirShout tap = s;
+				s = AirShout{};
+				SendShoutButton(tap, 0.0f, std::max(0.05f, tap.held));
+				return;
+			}
+			if (layer && g_airShoutLayer < 0.6f && s.age < 0.15f) return;
+			SendShoutButton(s, 1.0f, 0.0f);
+			if (GetConfig().logDiagnostics) {
+				auto* mc = pc->GetMagicCaster(RE::MagicSystem::CastingSource::kOther);
+				logger::info("Shout in the air: sent {:.2f} s after the press, jump layer upper body {:.2f}, voice state {}", s.age, g_airShoutLayer, mc ? static_cast<int>(mc->state.get()) : -1);
+			}
+			if (s.up) s.sent = true;
+			else s = AirShout{};
+		}
+	}
+
+	void InstallShoutHook()
+	{
+		REL::Relocation<std::uintptr_t> vtbl{ RE::VTABLE_ShoutHandler[0] };
+		g_origShoutProcessButton = reinterpret_cast<FnShoutButton>(vtbl.write_vfunc(InputSlot(0x04), &HookedShoutProcessButton));
+	}
+
+	bool IsShouting()
+	{
+		const auto at = std::chrono::steady_clock::time_point(std::chrono::steady_clock::duration(g_voiceBusyAt.load()));
+		return g_voiceBusyAt.load() != 0 && std::chrono::steady_clock::now() - at < std::chrono::milliseconds(350);
+	}
+
+	void UpdateLandJump(RE::PlayerCharacter* pc, float dt, bool a_inAir, bool a_landed)
+	{
+		auto& j = g_landJump;
+		const auto press = [&](const char* a_why) {
+			auto* us = RE::UserEvents::GetSingleton();
+			auto* controls = RE::PlayerControls::GetSingleton();
+			auto* ev = us && controls && j.handler && CanStartJumpNow(pc) ? RE::ButtonEvent::Create(j.device, us->jump, j.code, 1.0f, 0.0f) : nullptr;
+			if (!ev) return;
+			if (GetConfig().logDiagnostics) logger::info("Jump after an air attack: {}", a_why);
+			HookedJumpProcessButton(j.handler, ev, &controls->data);
+			ev->AsIDEvent()->userEvent = RE::BSFixedString{};
+			RE::free(ev);
+		};
+		if (a_landed && j.airPress.time_since_epoch().count() != 0) {
+			const bool soon = std::chrono::steady_clock::now() - j.airPress < std::chrono::milliseconds(150);
+			j.airPress = {};
+			if (soon) press("pressed just before the landing");
+			return;
+		}
+		if (j.verify <= 0.0f) {
+			j.retried = false;
+			return;
+		}
+		if (a_inAir) {
+			j.verify = 0.0f;
+		} else if ((j.verify -= dt) <= 0.0f) {
+			j.retried = true;
+			const bool stopped = pc->NotifyAnimationGraph("attackStop");
+			pc->SetGraphVariableBool("bAnimationDriven", false);
+			press(stopped ? "the swing kept it on the ground: swing ended, asked again" : "the swing kept it on the ground: asked again");
+		}
+	}
+
+	void UpdateDodgeJump(RE::PlayerCharacter* pc, float dt)
+	{
+		auto& j = g_dodgeJump;
+		if (!j.queued) return;
+		j.age += dt;
+		const auto& cfg = GetConfig();
+		auto* us = RE::UserEvents::GetSingleton();
+		auto* controls = RE::PlayerControls::GetSingleton();
+		if (!cfg.enabled || !cfg.jumpOverhaulEnabled || j.age > 1.5f || !us || !controls || !j.handler ||
+			Offsets::InMidair(pc) ||
+			(!Dodge::IsDodging(pc) && !CanStartJumpNow(pc))) {
+			if (cfg.logDiagnostics) logger::info("Jump during a dodge: dropped after {:.2f} s", j.age);
+			j = DodgeJump{};
+			return;
+		}
+		if (Dodge::IsDodging(pc)) {
+			if (!j.ending && Dodge::EndForJump(pc, j.dirX, j.dirY)) {
+				j.ending = true;
+
+				if (IsInJumpState(pc)) pc->NotifyAnimationGraph("JumpLandEnd");
+			}
+			return;
+		}
+		const DodgeJump now = j;
+		j = DodgeJump{};
+		auto* ev = RE::ButtonEvent::Create(now.device, us->jump, now.code, 1.0f, 0.0f);
+		if (!ev) return;
+		float ix = 0.0f, iy = 0.0f;
+		DualMounted::GetRawMoveInput(ix, iy);
+		auto* avo = pc->AsActorValueOwner();
+		const float sm = avo ? std::clamp(avo->GetActorValue(RE::ActorValue::kSpeedMult) / 100.0f, 0.3f, 3.0f) : 1.0f;
+		const float least = std::hypot(ix, iy) > 0.22f ? (IsSprintHeld() ? 450.0f : 320.0f) * sm * RE::bhkWorld::GetWorldScale() : 0.0f;
+		g_dodgeJumpCarry = least;
+		g_dodgeJumpAt = std::chrono::steady_clock::now();
+		PoseEngine::RequestGraphCrossFade(pc->GetFormID(), 0.20f);
+		HookedJumpProcessButton(now.handler, ev, &controls->data);
+		ev->AsIDEvent()->userEvent = RE::BSFixedString{};
+		RE::free(ev);
+
+		if (auto* ctrl = pc->GetCharController(); ctrl && least > 0.0f && std::hypot(now.dirX, now.dirY) > 0.5f) {
+			RE::hkVector4 v{};
+			ctrl->GetLinearVelocityImpl(v);
+			if (std::hypot(v.quad.m128_f32[0], v.quad.m128_f32[1]) < least) {
+				v.quad.m128_f32[0] = now.dirX * least;
+				v.quad.m128_f32[1] = now.dirY * least;
+				ctrl->SetLinearVelocityImpl(v);
+			}
+		}
+		if (cfg.logDiagnostics) {
+			logger::info("Jump during a dodge: started {:.2f} s after the press (jump state {}, least speed {:.0f} u/s)", now.age, IsInJumpState(pc),
+				least / std::max(1e-5f, RE::bhkWorld::GetWorldScale()));
+		}
+	}
+
 	void Update(float dt)
 	{
 		const auto& cfg = GetConfig();
 		auto* pc = RE::PlayerCharacter::GetSingleton();
 		if (!pc) return;
+		UpdateDodgeJump(pc, dt);
+		UpdateAirShout(pc, dt);
 
-		const bool inAir = pc->IsInMidair();
+		const bool inAir = Offsets::InMidair(pc);
 		auto* state = pc->AsActorState();
 		auto* ctrl = pc->GetCharController();
 
@@ -621,8 +887,29 @@ namespace VPC::Movement
 			}
 		}
 
+		static bool s_jumped = false;
+		if (tookOff) s_jumped = false;
+		if (inAir && s_airTime < 0.15f && ctrl && (ctrl->context.currentState == RE::hkpCharacterStateType::kJumping || ctrl->flags.any(RE::CHARACTER_FLAGS::kJumping))) s_jumped = true;
+
+		static float s_realLanding = 0.0f;
+		const bool landingOn = cfg.enabled && cfg.jumpOverhaulEnabled && cfg.landingFix;
+		if (landingOn && inAir && IsInJumpState(pc) && s_airTime > (s_jumped ? 0.05f : 0.20f)) s_realLanding = 0.10f;
+		else if (inAir || !landingOn) s_realLanding = 0.0f;
+		else s_realLanding = std::max(0.0f, s_realLanding - dt);
+		SetPlayerLanding(s_realLanding > 0.0f);
+
 		static float s_landCheck = -1.0f;
 		static int s_landFrames = 0;
+
+		{
+			const auto atk = state ? state->GetAttackState() : RE::ATTACK_STATE_ENUM::kNone;
+			const bool swinging = atk != RE::ATTACK_STATE_ENUM::kNone && atk < RE::ATTACK_STATE_ENUM::kBowDraw;
+			if (!swinging) g_airSwing = false;
+			else if (inAir) g_airSwing = true;
+			g_airSwingGround = g_airSwing && !inAir ? g_airSwingGround + dt : 0.0f;
+			if (g_airSwingGround > 1.5f) g_airSwing = false;
+		}
+		UpdateLandJump(pc, dt, inAir, g_wasInAir && !inAir);
 		if (g_wasInAir && !inAir) {
 			s_landCheck = (s_airTime > 0.20f && IsInJumpState(pc) && PoseEngine::LandClipTrackingActive()) ? 0.0f : -1.0f;
 			s_landFrames = 0;
@@ -646,12 +933,20 @@ namespace VPC::Movement
 		if (tookOff) {
 			const float mult = g_lastSprintWasHold ? cfg.holdSprintJumpAirSpeedMult : cfg.sprintJumpAirSpeedMult;
 			if (cfg.enabled && mult > 1.001f && ctrl && g_sinceSprint < 0.25f && IsInJumpState(pc) && g_lastSprintSpeed > 0.0f) {
-				SetCarry(&ctrl->context, g_lastSprintSpeed * mult);
+				const float carry = g_lastSprintWasHold ? std::min(g_lastSprintSpeed * mult, std::max(g_lastSprintSpeed, 540.0f * RE::bhkWorld::GetWorldScale())) : g_lastSprintSpeed * mult;
+				SetCarry(&ctrl->context, carry);
 				if (cfg.logDiagnostics) {
 					logger::info("Sprint jump carry{}: takeoff {:.0f} u/s, air floor {:.0f} u/s", g_lastSprintWasHold ? " (held attack)" : "",
-						g_lastSprintSpeed / RE::bhkWorld::GetWorldScale(), g_lastSprintSpeed * mult / RE::bhkWorld::GetWorldScale());
+						g_lastSprintSpeed / RE::bhkWorld::GetWorldScale(), carry / RE::bhkWorld::GetWorldScale());
 				}
 			}
+		}
+		if (tookOff && ctrl && g_dodgeJumpCarry > 0.0f) {
+			float carry = 0.0f;
+			if (std::chrono::steady_clock::now() - g_dodgeJumpAt < std::chrono::milliseconds(500) && !GetSprintJumpCarry(ctrl->context, carry)) {
+				SetCarry(&ctrl->context, g_dodgeJumpCarry);
+			}
+			g_dodgeJumpCarry = 0.0f;
 		}
 		if (g_wasInAir && !inAir) {
 			g_airJumpsUsed = 0;
@@ -705,7 +1000,10 @@ namespace VPC::Movement
 			if (attacking) g_attackOnLanding = true;
 
 			const float landDue = GetExternalMods().UseBuiltinClipReplacer() ? 0.62f : 0.8f;
-			const bool due = g_groundedTime > landDue || (g_attackOnLanding && !attacking);
+
+			const float softDue = PoseEngine::PlayerLandDue();
+			const bool soft = softDue < 1.0f && g_groundedTime > softDue && (PoseEngine::SecondsSincePlayerLandClip() < 0.60f || g_groundedTime > 0.05f);
+			const bool due = soft || g_groundedTime > landDue || (g_attackOnLanding && !attacking);
 			if (!g_landNudged && due && cfg.jumpOverhaulEnabled && cfg.landingFix && state && !attacking && !state->IsSwimming() &&
 				!pc->IsOnMount() && !pc->IsInKillMove() && !Dodge::IsDodging(pc) && PlainLandingState(pc, true)) {
 				g_landNudged = true;
@@ -713,12 +1011,13 @@ namespace VPC::Movement
 				const bool ended = pc->NotifyAnimationGraph("JumpLandEnd");
 				const bool landed = !ended && pc->NotifyAnimationGraph("JumpLand");
 				if (cfg.logDiagnostics) {
-					logger::info("Stuck-fall net: grounded {:.2f}s still in jump state, sent {} (accepted={})", g_groundedTime,
+					logger::info("{}: grounded {:.2f}s still in jump state, sent {} (accepted={})", soft ? "Soft landing" : "Stuck-fall net", g_groundedTime,
 						ended ? "JumpLandEnd" : "JumpLandEnd (refused), then JumpLand", ended || landed);
 				}
 			}
 		}
 
+		if (g_jumpBufferLeft > 0.0f && Dodge::IsDodging(pc)) g_jumpBufferLeft = 0.0f;
 		if (g_jumpBufferLeft > 0.0f) {
 			g_jumpBufferAge += dt;
 			g_jumpBufferLeft -= dt;
@@ -756,6 +1055,11 @@ namespace VPC::Movement
 		g_wasInAir = false;
 		g_sprintHeld = false;
 		g_jumpBufferLeft = 0.0f;
+		g_dodgeJump = DodgeJump{};
+		g_airShout = AirShout{};
+		g_dodgeJumpCarry = 0.0f;
+		g_landJump = LandJump{};
+		g_airSwing = false;
 		g_lastSprintSpeed = 0.0f;
 		g_sinceSprint = 99.0f;
 		g_sprintJumpActive = false;
@@ -770,6 +1074,8 @@ namespace VPC::Movement
 	void OnGamePaused()
 	{
 		g_jumpBufferLeft = 0.0f;
+		g_dodgeJump = DodgeJump{};
+		g_airShout = AirShout{};
 		if (!g_sprintHeld) return;
 		g_sprintHeld = false;
 		if (GetConfig().classicSprinting) {

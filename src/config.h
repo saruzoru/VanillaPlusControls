@@ -121,6 +121,10 @@ namespace VPC
 		float stepIFrames{ 0.25f };
 		float rollStaminaCost{ 20.0f };
 		float stepStaminaCost{ 10.0f };
+		bool stepFaceEnemy{ true };
+		bool dodgeAfterimage{ true };
+		float dodgeAfterimageStrength{ 0.15f };
+		float dodgeAfterimageBlur{ 0.20f };
 		float dodgeRollFlowCarrySpeed{ 100.0f };
 
 		float rollWindupSpeed{ 1.4f };
@@ -245,6 +249,8 @@ namespace VPC
 		float swimHopTime{ 0.80f };
 		float swimTiltDegrees{ 10.0f };
 		float swimSprintAnimSpeed{ 0.80f };
+		bool waterAttackSlow{ false };
+		float waterAttackSpeedReduction{ 30.0f };
 		float swimSprintLegSpeed{ 0.50f };
 		bool firstPersonSwimArms{ true };
 		bool drawnSwimAsSheathed{ true };

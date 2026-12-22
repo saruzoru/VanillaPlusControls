@@ -147,7 +147,7 @@ namespace VPC::Blocking
 			float delay)
 		{
 			const auto& cfg = GetConfig();
-			if (cfg.blockPushback <= 0.0f || !player || player->IsInMidair()) return;
+			if (cfg.blockPushback <= 0.0f || !player || Offsets::InMidair(player)) return;
 			float dx = 0.0f, dy = 0.0f;
 			if (aggressor) {
 				dx = player->GetPositionX() - aggressor->GetPositionX();

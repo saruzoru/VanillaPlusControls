@@ -10,6 +10,7 @@
 #include "movement_sprint_jump.h"
 #include "tdm_builtin.h"
 #include "dodge_sneak.h"
+#include "afterimage.h"
 #include "blocking_combat.h"
 #include "dual_mounted.h"
 #include "water_swimming.h"
@@ -74,6 +75,8 @@ namespace
 			return;
 		}
 
+		VPC::Afterimage::Update(dt);
+		const VPC::Offsets::AirFrame airFrame;
 		VPC::DualMounted::UpdateHold(dt);
 		if (!VPC::GetConfig().enabled) {
 			VPC::Water::ResetDepthInput();
@@ -170,6 +173,7 @@ namespace
 			break;
 
 		case SKSE::MessagingInterface::kPreLoadGame:
+			VPC::Afterimage::Reset();
 			VPC::Water::OnGameLoaded();
 			break;
 
@@ -197,7 +201,7 @@ namespace
 }
 
 SKSEPluginInfo(
-    .Version = {1, 2, 5, 0},
+    .Version = {1, 2, 6, 0},
     .Name = "VanillaPlusControls",
     .Author = "Saruzoru",
     .StructCompatibility = SKSE::StructCompatibility::Independent,
@@ -210,7 +214,7 @@ SKSEPluginLoad(const SKSE::LoadInterface* skse)
 	InitLogging();
 	::_set_purecall_handler(&PurecallHandler);
 
-	logger::info("VanillaPlusControls 1.2.5 loading (CommonLibSSE-NG)");
+	logger::info("VanillaPlusControls 1.2.6 loading (CommonLibSSE-NG)");
 	VPC::LoadConfig();
 
 	SKSE::AllocTrampoline(1024 + 64);

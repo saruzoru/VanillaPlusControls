@@ -15,6 +15,7 @@ namespace VPC::Movement
 	void OnGamePaused();
 	bool IsUphillSlowdownActive(const RE::Actor* actor);
 	bool IsSprintHeld();
+	bool IsShouting();
 
 	void BlockSprintUntilRelease(RE::PlayerCharacter* pc);
 

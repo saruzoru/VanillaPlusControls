@@ -17,6 +17,7 @@ namespace VPC::PoseEngine
 		bool isSprinting{ false };
 		bool isBlocking{ false };
 		bool isAttacking{ false };
+		bool guardHeld{ false };
 		bool isMounted{ false };
 		bool isCastingMounted{ false };
 		bool isSwimming{ false };
@@ -36,6 +37,7 @@ namespace VPC::PoseEngine
 		float dodgeDuration{ 0.87f };
 		float dodgeWindup{ 0.0f };
 		bool dodgeIsSlide{ false };
+		bool dodgeIsStep{ false };
 		bool dodgeToSneak{ false };
 		float dodgeBlendOutStart{ -1.0f };
 		float dodgeBlendOutDur{ 0.30f };
@@ -59,6 +61,17 @@ namespace VPC::PoseEngine
 		bool poseBusy{ false };
 		bool jumpArmFists{ false };
 		float airAttackLegWeight{ 0.0f };
+		bool inJumpState{ false };
+		float landReach{ 0.0f };
+		float landImpact{ 1.0f };
+		float landAge{ 10.0f };
+		bool softLanding{ false };
+		bool landStride{ false };
+		bool landRunOn{ false };
+		float landIn{ 0.0f };
+		float landSink{ 0.0f };
+		std::uint32_t softLandToken{ 0 };
+		float jumpUpperBlend{ 0.0f };
 		float airAttackLegTime{ 0.0f };
 		float jumpArmWeight{ 0.0f };
 		float jumpArmTime{ 0.0f };
@@ -92,11 +105,15 @@ namespace VPC::PoseEngine
 	const char* DodgeClip(const ActorPoseRequest& request);
 	void RequestGraphCrossFade(RE::FormID formID, float duration = 0.15f);
 
+	bool WeaponBashIsOne();
+
 	void RequestHoldRaise(RE::FormID formID, float duration);
 
 	inline constexpr std::array<const char*, 8> kGuardBones{ "NPC R UpperArm [RUar]", "NPC R Forearm [RLar]", "NPC R Hand [RHnd]",
 		"NPC L UpperArm [LUar]", "NPC L Forearm [LLar]", "NPC Spine [Spn0]", "NPC Spine1 [Spn1]", "NPC Spine2 [Spn2]" };
 
+	std::int64_t SwingBackAt();
+	bool GetRunCoverStride(float& phase, float& left, float& right);
 	bool GuardClipPose(std::array<std::array<float, 4>, 8>& out);
 
 	void OnBlockedHit(RE::Actor* player, float strength, bool stagger);
@@ -127,6 +144,8 @@ namespace VPC::PoseEngine
 	bool GetLeftFistPowerClip(float& outTime, float& outSpeed, bool& outFirstPerson);
 
 	float SecondsSincePlayerLandClip();
+
+	float PlayerLandDue();
 
 	bool LandClipTrackingActive();
 }

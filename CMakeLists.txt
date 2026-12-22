@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.25)
-project(VanillaPlusControls VERSION 1.2.5 LANGUAGES CXX)
+project(VanillaPlusControls VERSION 1.2.6 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 23)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -40,6 +40,8 @@ set(SOURCES
     src/movement_sprint_jump.cpp
     src/tdm_builtin.cpp
     src/dodge_sneak.cpp
+    src/player_step.cpp
+    src/afterimage.cpp
     src/blocking_combat.cpp
     src/dual_mounted.cpp
     src/water_swimming.cpp
