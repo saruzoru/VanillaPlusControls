@@ -198,7 +198,6 @@ namespace VPC::ClipReplacer
 
 		std::unordered_set<const RE::hkbBehaviorGraph*> g_preloadedGraphs;
 
-		std::unordered_map<const RE::hkbAnimationBindingSet*, std::unordered_map<std::uint16_t, RE::hkRefPtr<RE::hkaAnimationBinding>>> g_pinnedBindings;
 		std::unordered_map<const RE::hkbAnimationBindingSet*, std::unordered_set<std::uint16_t>> g_queuedMissingBindings;
 
 		struct PersistentClipLoader
@@ -218,9 +217,12 @@ namespace VPC::ClipReplacer
 			std::uint8_t stage{ 0 };
 			std::uint64_t lastUserData{ 0 };
 			std::uint32_t loadCalls{ 0 };
+			bool loose{ false };
+			std::uint32_t unheld{ 0 };
 		};
 		std::mutex g_loaderMutex;
-		std::vector<std::unique_ptr<PersistentClipLoader>> g_persistentLoaders;
+
+		auto& g_persistentLoaders = *new std::vector<std::unique_ptr<PersistentClipLoader>>();
 		std::unordered_set<const RE::hkbBehaviorGraph*> g_loggedLoadedGraphs;
 
 		std::vector<std::unique_ptr<char[]>> g_stringArena;
@@ -731,7 +733,6 @@ namespace VPC::ClipReplacer
 			if (a_stringData) {
 				std::unique_lock lk(g_bindMutex);
 				if (a_bindingSet) {
-					g_pinnedBindings.erase(a_bindingSet);
 					g_queuedMissingBindings.erase(a_bindingSet);
 				}
 				auto& reg = g_projectRegistries[a_stringData];
@@ -842,7 +843,7 @@ namespace VPC::ClipReplacer
 
 		bool PollEntryOnMainThread(PersistentClipLoader& entry)
 		{
-			if (entry.loaded) return true;
+			if (entry.loaded && (!entry.loose || ++entry.unheld % 30 != 0)) return true;
 			if (!entry.polled) {
 				entry.polled = true;
 				entry.firstPoll = std::chrono::steady_clock::now();
@@ -857,9 +858,22 @@ namespace VPC::ClipReplacer
 			auto* set = GetBindingSet(character);
 			if (!set || entry.index >= set->bindings.size()) { entry.stage = 3; return false; }
 
-			if (auto* existing = GetLoadedBinding(*set, entry.index)) {
+			constexpr std::uint64_t kHeld = 0xC;
+			const auto stateOf = [&entry] {
+				std::uint64_t v = 0;
+				std::memcpy(&v, entry.clipBuf.data() + 0x30, sizeof(v));
+				return v;
+			};
+			if (entry.loose && !GetLoadedBinding(*set, entry.index)) {
+				entry.loaded = entry.loose = false;
+				entry.unheld = 0;
+			}
+			if (stateOf() == kHeld && GetLoadedBinding(*set, entry.index)) {
+				if (entry.loose) {
+					entry.loose = false;
+					return true;
+				}
 				std::unique_lock lk(g_bindMutex);
-				g_pinnedBindings[set][entry.index].reset(existing);
 				if (auto qIt = g_queuedMissingBindings.find(set); qIt != g_queuedMissingBindings.end()) {
 					qIt->second.erase(entry.index);
 				}
@@ -891,9 +905,17 @@ namespace VPC::ClipReplacer
 				}
 			}
 
-			if (auto* loadedBinding = GetLoadedBinding(*set, entry.index)) {
+			if (entry.loose) {
+				entry.loose = stateOf() != kHeld;
+				return true;
+			}
+			if (GetLoadedBinding(*set, entry.index) && (stateOf() == kHeld || ++entry.unheld > 120)) {
+				entry.lastUserData = stateOf();
+				entry.loose = entry.lastUserData != kHeld;
+				if (static int s_logs = 0; entry.loose && s_logs++ < 20) {
+					logger::warn("Overlay clip [{}] is there but not held (state {}, {} loads)", entry.index, entry.lastUserData, entry.loadCalls);
+				}
 				std::unique_lock lk(g_bindMutex);
-				g_pinnedBindings[set][entry.index].reset(loadedBinding);
 				if (auto qIt = g_queuedMissingBindings.find(set); qIt != g_queuedMissingBindings.end()) {
 					qIt->second.erase(entry.index);
 				}
@@ -1100,7 +1122,6 @@ namespace VPC::ClipReplacer
 		{
 			std::unique_lock lk(g_bindMutex);
 			g_preloadedGraphs.clear();
-			g_pinnedBindings.clear();
 			g_queuedMissingBindings.clear();
 		}
 		{
@@ -1155,7 +1176,9 @@ namespace VPC::ClipReplacer
 					relPath == "animations\\male\\mt_sprintforward.hkx" ||
 
 					relPath == "animations\\mt_sprintforwardsword.hkx" || relPath == "animations\\2hm_sprintforwardsword.hkx" ||
+					relPath == "animations\\dw_sprintforwardsword.hkx" ||
 					relPath == "animations\\mt_sprintforward.hkx" || relPath == "animations\\bow_sprint.hkx" ||
+					relPath == "animations\\tor_blockidle.hkx" ||
 					relPath == "animations\\torch_sprintforward.hkx" ||
 					relPath == "animations\\mt_idle.hkx" ||
 					relPath == "animations\\male\\mt_idle.hkx" ||
@@ -1193,7 +1216,7 @@ namespace VPC::ClipReplacer
 		std::unordered_map<const RE::hkbBehaviorGraph*, std::pair<std::size_t, std::size_t>> graphProgress;
 		for (auto& entry : g_persistentLoaders) {
 			if (!entry) continue;
-			if (!entry->loaded) {
+			if (!entry->loaded || entry->loose) {
 				PollEntryOnMainThread(*entry);
 			}
 			auto& prog = graphProgress[entry->root];
@@ -1289,18 +1312,15 @@ namespace VPC::ClipReplacer
 		if (idx == static_cast<std::uint16_t>(-1)) return nullptr;
 
 		if (auto* loaded = GetLoadedBinding(*set, idx)) {
-			bool pinned = false;
+			bool queued = false;
 			{
 				std::shared_lock lk(g_bindMutex);
-				auto it = g_pinnedBindings.find(set);
-				pinned = (it != g_pinnedBindings.end() && it->second.contains(idx));
+				auto it = g_queuedMissingBindings.find(set);
+				queued = it != g_queuedMissingBindings.end() && it->second.contains(idx);
 			}
-			if (!pinned) {
+			if (queued) {
 				std::unique_lock lk(g_bindMutex);
-				g_pinnedBindings[set][idx].reset(loaded);
-				if (auto qIt = g_queuedMissingBindings.find(set); qIt != g_queuedMissingBindings.end()) {
-					qIt->second.erase(idx);
-				}
+				if (auto it = g_queuedMissingBindings.find(set); it != g_queuedMissingBindings.end()) it->second.erase(idx);
 			}
 			return loaded;
 		}
@@ -1316,8 +1336,17 @@ namespace VPC::ClipReplacer
 				auto* data = ag->characterInstance.setup ? ag->characterInstance.setup->data.get() : nullptr;
 				auto* sd = data ? data->stringData.get() : nullptr;
 				if (auto* tasks = SKSE::GetTaskInterface(); tasks && root && sd) {
-					tasks->AddTask([graph = RE::BSTSmartPointer<RE::BShkbAnimationGraph>{ ag }, root, sd, idx] {
+					tasks->AddTask([graph = RE::BSTSmartPointer<RE::BShkbAnimationGraph>{ ag }, root, sd, set, idx] {
 						RegisterCustomClipLoadersOnMainThread(graph, root, sd, { idx });
+						bool there = false;
+						{
+							std::lock_guard lk(g_loaderMutex);
+							there = std::ranges::any_of(g_persistentLoaders, [&](const auto& e) { return e && e->root == root && e->sd == sd && e->index == idx; });
+						}
+						if (there) return;
+
+						std::unique_lock lk(g_bindMutex);
+						if (auto it = g_queuedMissingBindings.find(set); it != g_queuedMissingBindings.end()) it->second.erase(idx);
 					});
 				}
 			}

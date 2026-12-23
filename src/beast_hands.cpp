@@ -4,6 +4,7 @@
 #undef GetObject
 
 #include "beast_hands.h"
+#include "human_body.h"
 
 #include "config.h"
 #include "offsets.h"
@@ -32,12 +33,6 @@ namespace VPC::BeastHands
 		float g_loadDelay = 3.0f;
 
 		constexpr RE::FormID kUnarmed = 0x000001F4;
-
-		bool IsPlayableRace(RE::Actor* a_actor)
-		{
-			auto* race = a_actor->GetRace();
-			return race && race->data.flags.any(RE::RACE_DATA::Flag::kPlayable);
-		}
 
 		bool IsTwoHanded(const RE::TESObjectWEAP* a_weap)
 		{
@@ -112,7 +107,7 @@ namespace VPC::BeastHands
 			if (!weap || weap->IsBound() || a_object->GetFormID() == kUnarmed) return false;
 			const auto* st = a_actor->AsActorState();
 			if (!st || st->GetWeaponState() == RE::WEAPON_STATE::kSheathed) return false;
-			if (!IsPlayableRace(a_actor)) return false;
+			if (!HasHumanBody(a_actor)) return false;
 			return a_actor->GetEquippedObject(false) != a_object && a_actor->GetEquippedObject(true) != a_object;
 		}
 
@@ -180,7 +175,7 @@ namespace VPC::BeastHands
 			return;
 		}
 
-		const bool raceBeast = !IsPlayableRace(pc);
+		const bool raceBeast = !HasHumanBody(pc);
 		const bool flag = controls->InBeastForm();
 		if (g_raceWasBeast && !raceBeast) g_flagLinger = true;
 		g_raceWasBeast = raceBeast;

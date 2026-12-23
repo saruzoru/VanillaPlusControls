@@ -24,9 +24,12 @@ namespace VPC::PlayerStep
 			float lands;
 			float far_[21];
 		};
-		constexpr StepClip kClips[8]{
+
+		constexpr StepClip kClips[9]{
 #include "step_clips.inc"
 		};
+		constexpr int kForward = 0, kForwardMirrored = 8;
+		constexpr float kForwardRate = 0.835f;
 		constexpr float kClipLength = 20.0f / 30.0f;
 		constexpr float kStops = 17.0f / 30.0f;
 		constexpr float kIn = 0.10f;
@@ -83,7 +86,11 @@ namespace VPC::PlayerStep
 
 			const StepClip& Clip() const { return kClips[clip]; }
 			float onFrom{ 0.38f };
-			float OnFrom() const { return onFrom - skip; }
+			float Rate() const { return clip == kForward || clip == kForwardMirrored ? kForwardRate : 1.0f; }
+			float ClipAt(float when) const { return skip + when * Rate(); }
+			float When(float clipAt) const { return (clipAt - skip) / Rate(); }
+			float Speed(float clipAt) const { return ClipSpeed(Clip(), clipAt) * Rate(); }
+			float OnFrom() const { return When(onFrom); }
 		};
 		std::mutex g_mutex;
 		State g_state;
@@ -100,7 +107,7 @@ namespace VPC::PlayerStep
 		V3 OwnVelocity(const State& s, float when, float& share)
 		{
 			const float on = Smooth01(s.go) * Smooth01((when - s.OnFrom()) / kOn);
-			const V3 step = Add(Scale(s.dir, ClipSpeed(s.Clip(), s.skip + when)), Scale(s.rest0, 1.0f - Smooth01(when / kIn)));
+			const V3 step = Add(Scale(s.dir, s.Speed(s.ClipAt(when))), Scale(s.rest0, 1.0f - Smooth01(when / kIn)));
 			share = on * s.align;
 			return Lerp(step, Scale(s.way, (s.runSpeed > 1.0f ? s.runSpeed : 370.0f) / s.scale), on);
 		}
@@ -108,7 +115,7 @@ namespace VPC::PlayerStep
 		float Length(const State& s)
 		{
 			const float on = s.OnFrom() + kOn + 0.01f, go = s.align > 0.97f ? on : std::max(on, std::min(s.t + 0.05f, 0.85f));
-			return std::lerp(kStops - s.skip, go, Smooth01(s.go));
+			return std::lerp(s.When(kStops), go, Smooth01(s.go));
 		}
 
 		bool MoveInput(RE::PlayerCharacter* pc)
@@ -154,9 +161,15 @@ namespace VPC::PlayerStep
 		const bool free = TDMBuiltin::TurnsFreely(), faces = free && EnemyHeading(pc, enemy);
 		float rest = 0.0f;
 		s.clip = NearestClip(WrapPi(heading - (faces ? enemy : s.yaw)), rest);
+
+		if (s.clip == kForward) {
+			static bool s_left = false;
+			if (s_left) s.clip = kForwardMirrored;
+			s_left = !s_left;
+		}
 		s.onFrom = s.Clip().lands - kOnBefore;
 		for (float at = 0.25f; at < s.onFrom; at += 1.0f / 120.0f) {
-			if (ClipSpeed(s.Clip(), at) < kOnSpeed) s.onFrom = at;
+			if (s.Speed(at) < kOnSpeed) s.onFrom = at;
 		}
 		s.faceFrom = s.yaw;
 		s.faceTo = s.yaw + WrapPi(heading - kClips[s.clip].angle * kDeg - s.yaw);
@@ -165,7 +178,7 @@ namespace VPC::PlayerStep
 		if (const float along = Dot(v0, s.dir); along > 60.0f) {
 			while (s.skip < 0.20f && ClipSpeed(s.Clip(), s.skip + 1.0f / 120.0f) < std::min(0.8f * along, 480.0f)) s.skip += 1.0f / 120.0f;
 		}
-		s.rest0 = Sub(v0, Scale(s.dir, ClipSpeed(s.Clip(), s.skip)));
+		s.rest0 = Sub(v0, Scale(s.dir, s.Speed(s.skip)));
 		g_turnSpeed = 0.0f;
 		g_turnOurs = false;
 		{
@@ -238,7 +251,7 @@ namespace VPC::PlayerStep
 	float LandsAt()
 	{
 		const auto s = Read();
-		return std::max(0.20f, 0.36f - s.skip);
+		return std::max(0.20f, s.When(0.36f));
 	}
 
 	void Velocity(float& x, float& y, float& gameShare)
@@ -282,7 +295,7 @@ namespace VPC::PlayerStep
 	{
 		std::lock_guard lk(g_mutex);
 		auto& s = g_state;
-		if (!s.active || s.abort || (attacking && s.t > 0.36f - s.skip)) return false;
+		if (!s.active || s.abort || (attacking && s.t > s.When(0.36f))) return false;
 
 		if (s.t >= Length(s) && !(s.turning && hasWanted && s.t < 1.0f && std::abs(WrapPi(wanted - yaw)) > 1.0f * kDeg)) return false;
 		if (s.go > 0.5f && hasWanted) {
@@ -605,7 +618,7 @@ namespace VPC::PlayerStep
 			if (g_state.token == p.token) g_state.active = false;
 		};
 
-		const float t = s.t + s.dt, scale = std::max(0.2f, s.scale), at = s.skip + t;
+		const float t = s.t + s.dt, scale = std::max(0.2f, s.scale), at = s.ClipAt(t);
 		float share = 0.0f;
 		const V3 own = OwnVelocity(s, t, share), motion = Scale(Lerp(own, Scale({ s.gameX, s.gameY, 0.0f }, 1.0f / scale), share), s.blocked);
 		const auto here = pc->GetPosition();
@@ -656,7 +669,7 @@ namespace VPC::PlayerStep
 		}
 
 		const bool held = s.go > 0.5f, late = t >= s.OnFrom();
-		if (!late || (!p.go && held && t < clip.lands - s.skip + 0.06f)) p.go = held;
+		if (!late || (!p.go && held && t < s.When(clip.lands) + 0.06f)) p.go = held;
 		if (!c.attacking) p.calm = true;
 		if (p.go && late) {
 			const float to = std::atan2(s.way.x, s.way.y);
@@ -674,14 +687,14 @@ namespace VPC::PlayerStep
 				const auto& st = FindStride(c, p.path, p.length);
 				const float rate = std::clamp(Len(motion) / st.speed, 0.70f, 1.40f) / p.length;
 				if (p.phase < 0.0f) {
-					p.phase = p.down - (clip.lands - at) / p.length;
+					p.phase = p.down - (clip.lands - at) / (s.Rate() * p.length);
 				} else {
 					float game = 0.0f;
 					const bool known = RunPhase(p, game);
 					const float gap = known ? Gap(game - p.phase) : 0.0f;
 					const bool stands = st.stands[static_cast<std::size_t>((p.phase - std::floor(p.phase)) * 48.0f) % 48];
 					p.phase += dt * (stands || p.run < 1.0f ? rate : rate + std::clamp(gap / 0.12f, -0.28f / p.length, 0.28f / p.length));
-					const float after = t - (clip.lands - s.skip);
+					const float after = t - s.When(clip.lands);
 					if (!known || after > 1.20f || (p.run >= 1.0f && std::abs(gap) < 0.05f)) p.leaving = true;
 				}
 				p.phase -= std::floor(p.phase);

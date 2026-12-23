@@ -2,6 +2,7 @@
 // Copyright (C) 2026 Saruzoru
 
 #include "settings_fields.h"
+#include "human_body.h"
 #include "config.h"
 #include "blocking_combat.h"
 #include "dual_mounted.h"
@@ -274,7 +275,7 @@ namespace VPC
 			for (auto& handle : lists->highActorHandles) {
 				auto actor = handle.get();
 				if (!actor || actor->IsPlayerRef()) continue;
-				if (actor->GetRace() && actor->GetRace()->GetPlayable()) {
+				if (HasHumanBody(actor.get())) {
 					actor->SetGraphVariableFloat("fLeanMult_ThirdPerson", npcMult);
 					actor->SetGraphVariableFloat("fVPC_MaxLeanAngle", c.tdmMaxLeaningStrength);
 				}

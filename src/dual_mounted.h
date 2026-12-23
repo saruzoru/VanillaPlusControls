@@ -35,14 +35,29 @@ namespace VPC::DualMounted
 	bool IsReleaseSwing();
 	std::int64_t GroundReleaseHit();
 	bool IsGuardHeld();
+	bool IsLeftSpellGuard();
+	struct DualStep
+	{
+		int gait{ 1 };
+		float angle{ 0.0f };
+		float speed{ 0.0f }, full{ 0.0f };
+		bool back{ false };
+		bool swing{ false };
+	};
+	bool DualAttackStep(DualStep& out);
 
 	bool RunAfterSwing(int& gait, int& way);
 	bool IsRunAfterSwing();
+	bool IsRunUnderSwing();
+
+	bool MoveAfterBash(int& way, bool& whole);
 	bool IsReleaseRun();
+	bool IsSprintUnderSwing();
 	bool IsSprintCover();
 	void StopDrawForMove();
 	int BlockSprintGuard();
 	float LastGroundVelocity(float& x, float& y);
+	float RunLegSpeed();
 	float BlockLegSpeed();
 	float BowSprintLegYaw();
 

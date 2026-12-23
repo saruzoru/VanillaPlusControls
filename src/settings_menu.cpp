@@ -14,6 +14,7 @@ namespace VPC::Settings
 namespace
 {
     struct Vec2 { float x, y; };
+    struct Vec4 { float x, y, z, w; };
     struct Api {
         void* (*context)();
         void (*available)(Vec2*);
@@ -51,6 +52,7 @@ namespace
         void (*disable)(bool);
         void (*endDisable)();
         void (*scrollY)(float);
+        bool (*swatch)(const char*, Vec4, int, Vec2);
     } ui{};
 
     Config edit{}, startup{};
@@ -109,6 +111,7 @@ namespace
             return "Open Animation Replacer handles this.";
         if (f.group == Group::CustomKeys && f.offset != offsetof(Config, customKeys) && !edit.customKeys)
             return "Turn on Use custom keys first.";
+        if (f.offset == offsetof(Config, npcDodgeMinLevel) && edit.npcDodgeWho != 1) return "Only for Skilled fighters and bosses.";
         return nullptr;
     }
 
@@ -145,6 +148,7 @@ namespace
         static constexpr const char* mouse[]{ "Hold right to block", "Hold left to block", "Right only blocks" };
         static constexpr const char* attacks[]{ "Right hand only", "Every swing", "Power attacks only" };
         static constexpr const char* dodge[]{ "Sidestep", "Roll" };
+        static constexpr const char* dodgers[]{ "Everyone", "Skilled fighters and bosses", "Bosses only" };
         static constexpr const char* aim[]{ "Off", "Homing" };
         static constexpr const char* jumps[]{ "Single", "Double", "Triple", "Four", "Five" };
         static constexpr const char* shapes[]{ "Dot", "Ring", "Triangle", "Diamond", "Brackets" };
@@ -154,6 +158,12 @@ namespace
         case offsetof(Config, directionalDrawn):
         case offsetof(Config, directionalSheathed): return Choose(v, facing);
         case offsetof(Config, sneakStyle): return Choose(v, sneak);
+        case offsetof(Config, npcDodgeWho): return Choose(v, dodgers);
+        case offsetof(Config, npcDodgeMinLevel):
+            ui.width(ui.font() * 6.0f);
+            if (!ui.number("##level", &v, 1, 5, 0)) return false;
+            v = std::clamp(v, static_cast<int>(f.minVal), static_cast<int>(f.maxVal));
+            return true;
         case offsetof(Config, crouchSlideSneak): return Choose(v, slide);
         case offsetof(Config, dualWieldBlockMode):
         case offsetof(Config, unarmedBlockMode): return Choose(v, block);
@@ -262,6 +272,13 @@ namespace
         if (OffAt(f, source)) format = "Off";
         if (f.offset == offsetof(Config, blockedStaggerTime) && source < 0.0f) format = "Game default";
         if (f.unit == Unit::TurnRate && source == 0.0f) format = "Default (360 deg/s)";
+        if (f.offset == offsetof(Config, dodgeAfterimageHue) && ui.swatch) {
+            const auto part = [&](float at) { return std::clamp(2.0f - std::abs(std::fmod(v / 60.0f - at + 9.0f, 6.0f) - 3.0f), 0.0f, 1.0f); };
+            const float size = ui.frameHeight();
+            ui.swatch("##color", Vec4{ part(0.0f), part(2.0f), part(4.0f), 1.0f }, 1 << 6 | 1 << 9, Vec2{ size * 1.5f, size });
+            ui.line(0, -1);
+            ui.width(-1);
+        }
         const bool changed = ui.slider("##value", &v, f.minVal * scale, f.maxVal * scale, format, 0);
         if (!changed || !std::isfinite(v)) return false;
         source = std::clamp(v / scale, f.minVal, f.maxVal);
@@ -789,6 +806,7 @@ namespace VPC
             logger::warn("F1 controls unavailable. Use VanillaPlusControls.ini");
             return;
         }
+        ui.swatch = reinterpret_cast<decltype(ui.swatch)>(::GetProcAddress(m, "igColorButton"));
         edit = startup = GetConfig();
         add("Vanilla Plus Controls/Settings", &DrawMenuPanel);
         logger::info("Registered F1 settings menu with SKSEMenuFramework");

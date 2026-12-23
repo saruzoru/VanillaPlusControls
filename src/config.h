@@ -124,6 +124,9 @@ namespace VPC
 		bool stepFaceEnemy{ true };
 		bool dodgeAfterimage{ true };
 		float dodgeAfterimageStrength{ 0.15f };
+		float dodgeAfterimageGlow{ 0.0f };
+		float dodgeAfterimageTint{ 0.0f };
+		float dodgeAfterimageHue{ 210.0f };
 		float dodgeAfterimageBlur{ 0.20f };
 		float dodgeRollFlowCarrySpeed{ 100.0f };
 
@@ -132,8 +135,10 @@ namespace VPC
 		float dodgeLandingBuffer{ 0.30f };
 		bool npcDodgeEnabled{ true };
 		std::int32_t npcDodgeStyle{ 1 };
+		std::int32_t npcDodgeWho{ 1 };
+		std::int32_t npcDodgeMinLevel{ 15 };
 		float npcDodgeCooldown{ 2.50f };
-		float npcDodgeChance{ 0.45f };
+		float npcDodgeChance{ 0.35f };
 
 		bool jumpOverhaulEnabled{ true };
 		bool allowSprintJump{ true };
@@ -153,12 +158,16 @@ namespace VPC
 		float jumpInputBuffer{ 0.25f };
 
 		bool classicSprinting{ true };
+		bool sprintEndsWalk{ true };
+		float sprintStaminaFloor{ 0.0f };
 		bool blockSprint{ true };
 		bool bowDrawCancel{ true };
 		float bowCancelGrace{ 0.45f };
 		bool bowDrawnSprint{ true };
 		float sprintCameraEase{ 0.30f };
 		bool steadyTorchArm{ true };
+		bool castArmAim{ true };
+		float castArmAimStrength{ 100.0f };
 		bool bowSprintNeedsRanger{ true };
 		char bowSprintPerks[256]{ "Skyrim.esm|0x058F63" };
 		float holdSprintJumpAirSpeedMult{ 1.22f };
@@ -174,9 +183,11 @@ namespace VPC
 		bool blockCancelRecovery{ true };
 		float blockCancelBlend{ 0.14f };
 		bool attackCancelWithBlock{ true };
+		bool sheatheCancelsHold{ true };
 		bool sneakAttackMove{ true };
 		bool attackMoveSlowdown{ true };
 		float attackMoveSpeedReduction{ 50.0f };
+		bool dualAttackMove{ true };
 		bool noStaminaOutsideCombat{ true };
 		bool shieldOfStamina{ true };
 		bool sosGuardBreak{ true };
@@ -222,6 +233,7 @@ namespace VPC
 		bool dualWieldAddon{ true };
 		std::int32_t dualWieldBlockMode{ 1 };
 		std::int32_t unarmedBlockMode{ 1 };
+		bool spellBlock{ true };
 		bool dualBlockParry{ true };
 		bool leftAttackCombo{ true };
 		std::int32_t dualWieldButtons{ 2 };
@@ -234,6 +246,7 @@ namespace VPC
 
 		bool underwaterCombat{ true };
 		bool noBowUnderwater{ false };
+		bool noFireUnderwater{ false };
 		bool sinkOrSwim{ true };
 		bool svimexCombatSwitch{ true };
 		bool autoCleanRaceSwimFlag{ true };
@@ -251,6 +264,7 @@ namespace VPC
 		float swimSprintAnimSpeed{ 0.80f };
 		bool waterAttackSlow{ false };
 		float waterAttackSpeedReduction{ 30.0f };
+		bool waterAttackDamage{ false };
 		float swimSprintLegSpeed{ 0.50f };
 		bool firstPersonSwimArms{ true };
 		bool drawnSwimAsSheathed{ true };

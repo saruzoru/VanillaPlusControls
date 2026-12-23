@@ -122,6 +122,39 @@ namespace VPC::TDMBuiltin
 			return skyrim_cast<RE::ThirdPersonState*>(tp);
 		}
 
+		bool CastAims(RE::PlayerCharacter* pc)
+		{
+			static std::chrono::steady_clock::time_point s_last{};
+			static bool s_was = false;
+			const auto now = std::chrono::steady_clock::now();
+			auto* st = pc ? pc->AsActorState() : nullptr;
+			bool drawn = st && st->IsWeaponDrawn();
+			for (const bool left : { true, false }) {
+				if (!drawn) break;
+				const auto* held = pc->GetEquippedObject(left);
+				const auto* weapon = held ? held->As<RE::TESObjectWEAP>() : nullptr;
+				if (!held || !(weapon ? weapon->IsStaff() : held->As<RE::MagicItem>() != nullptr)) continue;
+				const auto* caster = pc->GetMagicCaster(left ? RE::MagicSystem::CastingSource::kLeftHand : RE::MagicSystem::CastingSource::kRightHand);
+				if (!caster || !caster->currentSpell || caster->state == RE::MagicCaster::State::kNone) continue;
+				bool aimed = caster->currentSpell->GetDelivery() != RE::MagicSystem::Delivery::kSelf;
+				for (const auto* effect : caster->currentSpell->effects) {
+					aimed = aimed || (effect && effect->baseEffect && effect->baseEffect->data.primaryAV == RE::ActorValue::kWardPower);
+				}
+				if (aimed) s_last = now;
+			}
+			const bool aims = drawn && now - s_last < std::chrono::milliseconds(350);
+			if (aims != s_was) {
+				s_was = aims;
+				static int s_logs = 0;
+				auto* cam = RE::PlayerCamera::GetSingleton();
+				auto* tps = cam && cam->currentState && !cam->IsInFirstPerson() ? skyrim_cast<RE::ThirdPersonState*>(cam->currentState.get()) : nullptr;
+				if (GetConfig().logDiagnostics && tps && s_logs++ < 120) {
+					logger::info("Cast turn: {}, {:.0f} deg off the camera{}", aims ? "on" : "off", WrapPi(tps->freeRotation.x) * 57.2958f, Offsets::InMidair(pc) ? ", in the air" : "");
+				}
+			}
+			return aims;
+		}
+
 		bool IsBuiltinDirectionalActiveNow(RE::PlayerCharacter* pc, RE::PlayerCamera* cam, bool& outStrafeLockMode) noexcept
 		{
 			outStrafeLockMode = false;
@@ -151,7 +184,7 @@ namespace VPC::TDMBuiltin
 			const auto atkA = st ? st->GetAttackState() : RE::ATTACK_STATE_ENUM::kNone;
 			const bool aiming = atkA >= RE::ATTACK_STATE_ENUM::kBowDraw && atkA <= RE::ATTACK_STATE_ENUM::kFired;
 			outStrafeLockMode = static_cast<bool>(g_lockedTarget) || (pc->IsBlocking() && cfg.faceCrosshairWhileBlocking && !DualMounted::IsBlockSprinting()) ||
-				(aiming && cfg.faceCrosshairWhileAiming);
+				(cfg.faceCrosshairWhileAiming && (aiming || CastAims(pc)));
 			if (outStrafeLockMode) return true;
 			if (!cfg.directionalMovement || style == 0) return false;
 			if (style == 1 && pc->IsInCombat()) return false;
@@ -1322,7 +1355,7 @@ namespace VPC::TDMBuiltin
 		static bool lastAim = false;
 		const bool holding = DualMounted::IsHoldingAttack();
 		const auto atkNow = st ? st->GetAttackState() : RE::ATTACK_STATE_ENUM::kNone;
-		const bool aimingNow = cfg.faceCrosshairWhileAiming && atkNow >= RE::ATTACK_STATE_ENUM::kBowDraw && atkNow <= RE::ATTACK_STATE_ENUM::kFired;
+		const bool aimingNow = cfg.faceCrosshairWhileAiming && ((atkNow >= RE::ATTACK_STATE_ENUM::kBowDraw && atkNow <= RE::ATTACK_STATE_ENUM::kFired) || CastAims(pc));
 		if (lastHold != holding || lastAim != aimingNow) {
 			lastHold = holding;
 			lastAim = aimingNow;
@@ -1427,6 +1460,17 @@ namespace VPC::TDMBuiltin
 	{
 		if (g_extTDM) return g_extTDM->GetCurrentTarget();
 		return g_lockedTarget;
+	}
+
+	bool SpellGuidancePoint(RE::NiPoint3& point)
+	{
+		const auto& cfg = GetConfig();
+		if (!cfg.enabled || !cfg.targetLockEnabled || !cfg.aimAssist || cfg.targetLockMissileAimType == 0 || !g_origMissileVel || !g_lockedTarget) return false;
+		const auto target = g_lockedTarget.get();
+		if (!target || target->IsDead()) return false;
+		point = target->GetPosition();
+		point.z += 95.0f;
+		return true;
 	}
 
 	bool IsDirectionalActive()

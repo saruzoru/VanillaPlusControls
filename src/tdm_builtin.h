@@ -15,6 +15,7 @@ namespace VPC::TDMBuiltin
 	void OnPlayerGraphEvent(const char* tag);
 
 	RE::ActorHandle GetCurrentTargetLock();
+	bool SpellGuidancePoint(RE::NiPoint3& point);
 	bool IsDirectionalActive();
 	void GetAnalogMoveVector(float& outX, float& outY);
 	void ResetInputState();

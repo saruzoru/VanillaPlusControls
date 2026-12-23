@@ -19,6 +19,7 @@
 #include "beast_hands.h"
 #include "equip_trace.h"
 #include "frame_cost.h"
+#include "landing_trace.h"
 #include "inject/behavior_inject.h"
 
 #include <cstdlib>
@@ -92,6 +93,7 @@ namespace
 		VPC::BeastHands::Update(dt);
 		VPC::Water::Update(dt);
 		VPC::PoseEngine::PublishMainThreadSnapshot(dt);
+		VPC::LandingTrace::Update(dt);
 	}
 
 	void OnMainUpdate()
@@ -201,7 +203,7 @@ namespace
 }
 
 SKSEPluginInfo(
-    .Version = {1, 2, 6, 0},
+    .Version = {1, 2, 12, 0},
     .Name = "VanillaPlusControls",
     .Author = "Saruzoru",
     .StructCompatibility = SKSE::StructCompatibility::Independent,
@@ -214,7 +216,7 @@ SKSEPluginLoad(const SKSE::LoadInterface* skse)
 	InitLogging();
 	::_set_purecall_handler(&PurecallHandler);
 
-	logger::info("VanillaPlusControls 1.2.6 loading (CommonLibSSE-NG)");
+	logger::info("VanillaPlusControls 1.2.12 loading (CommonLibSSE-NG)");
 	VPC::LoadConfig();
 
 	SKSE::AllocTrampoline(1024 + 64);

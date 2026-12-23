@@ -16,8 +16,10 @@ namespace VPC::Movement
 {
 	namespace
 	{
+		std::chrono::steady_clock::time_point g_walkLeftAt{};
 		bool SprintControlsFree(RE::PlayerCharacter* pc)
 		{
+			if (std::chrono::steady_clock::now() - g_walkLeftAt < std::chrono::milliseconds(180)) return false;
 			auto* cm = RE::ControlMap::GetSingleton();
 			return cm && cm->IsMovementControlsEnabled() && !TDMBuiltin::IsPlayerAIControlled(pc);
 		}
@@ -68,6 +70,10 @@ namespace VPC::Movement
 		std::chrono::steady_clock::time_point g_holdJumpAt{};
 		int g_holdJumpVerify{ 0 };
 		float g_jumpBufferAge{ 0.0f };
+		int g_jumpBufferTries{ 0 };
+		RE::PlayerInputHandler* g_jumpBufferHandler{ nullptr };
+		RE::INPUT_DEVICE g_jumpBufferDevice{};
+		std::uint32_t g_jumpBufferCode{ 0 };
 
 		struct DodgeJump
 		{
@@ -103,6 +109,14 @@ namespace VPC::Movement
 		bool g_landNudged{ false };
 		bool g_sawAirInJump{ false };
 		bool g_attackOnLanding{ false };
+
+		std::chrono::steady_clock::time_point g_jumpAskedAt{};
+		std::chrono::steady_clock::time_point g_lastAirAt{};
+
+		bool JumpJustAsked()
+		{
+			return std::chrono::steady_clock::now() - g_jumpAskedAt < std::chrono::milliseconds(250) && !(g_lastAirAt > g_jumpAskedAt && g_groundedTime > 0.06f);
+		}
 
 		std::atomic_bool g_sprintJumpActive{ false };
 		std::atomic<float> g_sprintJumpAge{ 0.0f };
@@ -384,15 +398,18 @@ namespace VPC::Movement
 						g_dispatchingSprintJump = true;
 						g_origJumpProcessButton(self, ev, data);
 						g_dispatchingSprintJump = false;
+						g_jumpAskedAt = std::chrono::steady_clock::now();
 						restoreMomentum();
 						if (cfg.logDiagnostics) logger::info("Sprint jump dispatched: reached sprint checks={}", g_sprintCheckVisited);
 						return;
 					}
 					const bool accepted = RE::SourceActionMap::DoAction(pc, RE::DEFAULT_OBJECT::kActionJump);
 					restoreMomentum();
+					if (accepted) g_jumpAskedAt = std::chrono::steady_clock::now();
 					if (cfg.logDiagnostics) logger::info("Sprint jump action accepted={}", accepted);
 					if (accepted) return;
 				}
+				g_jumpAskedAt = std::chrono::steady_clock::now();
 				if (holdJump) {
 					PoseEngine::RequestGraphCrossFade(pc->GetFormID(), 0.14f);
 					if (state->IsSprinting()) RE::SourceActionMap::DoAction(pc, RE::DEFAULT_OBJECT::kActionSprintStop);
@@ -446,8 +463,23 @@ namespace VPC::Movement
 			if (ev->IsDown() && cfg.jumpInputBuffer > 0.0f && CanStartJumpNow(pc) && !IsInJumpState(pc)) {
 				g_jumpBufferLeft = cfg.jumpInputBuffer;
 				g_jumpBufferAge = 0.0f;
+				g_jumpBufferTries = 0;
+				g_jumpBufferHandler = self;
+				g_jumpBufferDevice = ev->GetDevice();
+				g_jumpBufferCode = ev->GetIDCode();
 			}
 			g_origJumpProcessButton(self, ev, data);
+		}
+
+		void LeaveWalk(RE::PlayerCharacter* pc)
+		{
+			auto* controls = RE::PlayerControls::GetSingleton();
+			if (!controls || controls->data.running) return;
+			if (const auto* run = reinterpret_cast<const RE::HeldStateHandler*>(controls->runHandler); run && run->heldStateActive) return;
+			if (std::hypot(controls->data.moveInputVec.x, controls->data.moveInputVec.y) < 0.01f || !SprintControlsFree(pc)) return;
+			controls->data.running = true;
+			if (!Offsets::InMidair(pc)) g_walkLeftAt = std::chrono::steady_clock::now();
+			if (GetConfig().logDiagnostics) logger::info("Sprint pressed while walking: running again");
 		}
 
 		void HookedSprintProcessButton(RE::PlayerInputHandler* self, RE::ButtonEvent* ev, RE::PlayerControlsData* data)
@@ -458,6 +490,8 @@ namespace VPC::Movement
 				g_origSprintProcessButton(self, ev, data);
 				return;
 			}
+
+			if (cfg.sprintEndsWalk && ev->IsPressed()) LeaveWalk(pc);
 
 			if (cfg.exitSneakOnSprint && ev->IsDown() && pc->AsActorState() && pc->AsActorState()->IsSneaking()) {
 				Dodge::ExitPlayerSneakCleanly(ev, data);
@@ -858,6 +892,7 @@ namespace VPC::Movement
 			}
 		}
 		const bool tookOff = !g_wasInAir && inAir;
+		if (inAir) g_lastAirAt = std::chrono::steady_clock::now();
 
 		static RE::NiPoint3 s_takeoffPos{};
 		static float s_airTime = 0.0f;
@@ -914,7 +949,7 @@ namespace VPC::Movement
 			s_landCheck = (s_airTime > 0.20f && IsInJumpState(pc) && PoseEngine::LandClipTrackingActive()) ? 0.0f : -1.0f;
 			s_landFrames = 0;
 		} else if (s_landCheck >= 0.0f) {
-			if (inAir || !IsInJumpState(pc) || PoseEngine::SecondsSincePlayerLandClip() < 0.10f) {
+			if (inAir || !IsInJumpState(pc) || g_jumpAskedAt > g_lastAirAt || PoseEngine::SecondsSincePlayerLandClip() < 0.10f) {
 				s_landCheck = -1.0f;
 			} else if ((s_landCheck += dt) > 0.0f && ++s_landFrames >= 1) {
 				s_landCheck = -1.0f;
@@ -985,6 +1020,28 @@ namespace VPC::Movement
 				g_sprintJumpActive = false;
 			}
 		}
+
+		static float s_noLift = 0.0f;
+		static int s_noLiftFrames = 0;
+		static bool s_noLiftDone = false;
+		if (!inJumpState || inAir || g_sawAirInJump) {
+			s_noLift = 0.0f;
+			s_noLiftFrames = 0;
+			s_noLiftDone = false;
+		} else if (!s_noLiftDone && ++s_noLiftFrames >= 8 && s_noLift > 0.20f && std::chrono::steady_clock::now() - g_jumpAskedAt > std::chrono::milliseconds(200) &&
+			cfg.enabled && cfg.jumpOverhaulEnabled && cfg.landingFix && state && state->GetAttackState() == RE::ATTACK_STATE_ENUM::kNone && PlainLandingState(pc, true)) {
+			const bool ended = pc->NotifyAnimationGraph("JumpLandEnd");
+			if (ended) PoseEngine::RequestGroundPose();
+			if (cfg.logDiagnostics) {
+				static int s_logged = 0;
+				if (s_logged++ < 60) logger::info("Jump never left the ground: {:.2f} s in the jump state, controller state {}, sent JumpLandEnd (accepted={})", s_noLift,
+					ctrl ? static_cast<int>(ctrl->context.currentState) : -1, ended);
+			}
+			s_noLiftDone = true;
+		} else {
+			s_noLift += dt;
+		}
+		if (tookOff) g_landNudged = false;
 		if (!inJumpState) {
 			g_sawAirInJump = false;
 			g_groundedTime = 0.0f;
@@ -1004,7 +1061,25 @@ namespace VPC::Movement
 			const float softDue = PoseEngine::PlayerLandDue();
 			const bool soft = softDue < 1.0f && g_groundedTime > softDue && (PoseEngine::SecondsSincePlayerLandClip() < 0.60f || g_groundedTime > 0.05f);
 			const bool due = soft || g_groundedTime > landDue || (g_attackOnLanding && !attacking);
-			if (!g_landNudged && due && cfg.jumpOverhaulEnabled && cfg.landingFix && state && !attacking && !state->IsSwimming() &&
+
+			const bool jumpAsked = JumpJustAsked() && g_groundedTime < 1.5f;
+			if (jumpAsked && due && !g_landNudged && !attacking && cfg.logDiagnostics) {
+				static std::chrono::steady_clock::time_point s_for{};
+				static int s_logged = 0;
+				if (std::exchange(s_for, g_jumpAskedAt) != g_jumpAskedAt && s_logged++ < 60) {
+					logger::info("Stuck-fall net: waits, a new jump was asked for {} ms ago (grounded {:.2f}s)",
+						std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - g_jumpAskedAt).count(), g_groundedTime);
+				}
+			}
+
+			static std::chrono::steady_clock::time_point s_againFor{};
+			if (g_landNudged && g_jumpAskedAt > g_lastAirAt && s_againFor != g_jumpAskedAt && std::chrono::steady_clock::now() - g_jumpAskedAt > std::chrono::milliseconds(300) &&
+				g_groundedTime > 0.30f && cfg.jumpOverhaulEnabled && cfg.landingFix && !attacking && PlainLandingState(pc, true)) {
+				s_againFor = g_jumpAskedAt;
+				const bool ended = pc->NotifyAnimationGraph("JumpLandEnd");
+				if (cfg.logDiagnostics) logger::info("Jump never left the ground, asked for in the last landing: sent JumpLandEnd again (accepted={})", ended);
+			}
+			if (!g_landNudged && due && !jumpAsked && cfg.jumpOverhaulEnabled && cfg.landingFix && state && !attacking && !state->IsSwimming() &&
 				!pc->IsOnMount() && !pc->IsInKillMove() && !Dodge::IsDodging(pc) && PlainLandingState(pc, true)) {
 				g_landNudged = true;
 
@@ -1023,12 +1098,24 @@ namespace VPC::Movement
 			g_jumpBufferLeft -= dt;
 			if (inAir || IsInJumpState(pc)) {
 				g_jumpBufferLeft = 0.0f;
-			} else if (g_jumpBufferAge >= 0.10f) {
+			} else if (g_jumpBufferAge >= 0.10f + 0.05f * static_cast<float>(g_jumpBufferTries)) {
 				const bool canJump = CanStartJumpNow(pc);
-				if (canJump && RE::SourceActionMap::DoAction(pc, RE::DEFAULT_OBJECT::kActionJump)) {
-					if (cfg.logDiagnostics) logger::info("Jump buffer: press retried and accepted after {:.2f}s", g_jumpBufferAge);
-					g_jumpBufferLeft = 0.0f;
-				} else if (g_jumpBufferLeft <= 0.0f && cfg.logDiagnostics) {
+				auto* us = RE::UserEvents::GetSingleton();
+				auto* controls = RE::PlayerControls::GetSingleton();
+				if (auto* ev = canJump && us && controls && g_jumpBufferHandler ? RE::ButtonEvent::Create(g_jumpBufferDevice, us->jump, g_jumpBufferCode, 1.0f, 0.0f) : nullptr) {
+					const float left = g_jumpBufferLeft, age = g_jumpBufferAge;
+					const int tries = g_jumpBufferTries + 1;
+					HookedJumpProcessButton(g_jumpBufferHandler, ev, &controls->data);
+					ev->AsIDEvent()->userEvent = RE::BSFixedString{};
+					RE::free(ev);
+					g_jumpBufferLeft = left;
+					g_jumpBufferAge = age;
+					g_jumpBufferTries = tries;
+					if (IsInJumpState(pc)) g_jumpBufferLeft = 0.0f;
+					if (cfg.logDiagnostics) logger::info("Jump buffer: press handed to the game again after {:.2f}s (jump state {}, attack state {}, sprinting {})", age,
+						IsInJumpState(pc), state ? static_cast<int>(state->GetAttackState()) : -1, state && state->IsSprinting());
+				}
+				if (!inAir && !IsInJumpState(pc) && g_jumpBufferLeft <= 0.0f && cfg.logDiagnostics) {
 					auto* map = RE::ControlMap::GetSingleton();
 					logger::info("Jump buffer: press refused for {:.2f}s (canJump={} attackState={} sprinting={} weaponState={} knock={} jumpControls={})",
 						g_jumpBufferAge, canJump, state ? static_cast<int>(state->GetAttackState()) : -1,
@@ -1054,6 +1141,7 @@ namespace VPC::Movement
 		g_airJumpsUsed = 0;
 		g_wasInAir = false;
 		g_sprintHeld = false;
+		g_walkLeftAt = {};
 		g_jumpBufferLeft = 0.0f;
 		g_dodgeJump = DodgeJump{};
 		g_airShout = AirShout{};
@@ -1107,6 +1195,20 @@ namespace VPC::Movement
 	void EndEngineSprintForHold(RE::PlayerCharacter* pc)
 	{
 		if (pc && GetSprintFlag(pc)) SetSprintFlag(pc, false);
+	}
+
+	bool IsSprintFree(RE::PlayerCharacter* pc)
+	{
+		const auto& cfg = GetConfig();
+		if (!cfg.enabled || cfg.sprintStaminaFloor <= 0.0f || !pc) return false;
+		auto* values = pc->AsActorValueOwner();
+		constexpr auto stamina = RE::ActorValue::kStamina;
+		return values && values->GetActorValue(stamina) <= values->GetPermanentActorValue(stamina) * cfg.sprintStaminaFloor / 100.0f;
+	}
+
+	float SecondsSinceJumpAsked()
+	{
+		return std::min(1000.0f, std::chrono::duration<float>(std::chrono::steady_clock::now() - g_jumpAskedAt).count());
 	}
 
 	bool IsSprintHeld()

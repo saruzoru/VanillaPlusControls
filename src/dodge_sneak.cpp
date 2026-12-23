@@ -2,6 +2,7 @@
 // Copyright (C) 2026 Saruzoru
 
 #include "player_step.h"
+#include "human_body.h"
 #include "dodge_sneak.h"
 
 #include "config.h"
@@ -209,6 +210,13 @@ namespace VPC::Dodge
 			RE::free(down);
 		}
 
+		bool CanDodgeAtAll(RE::Actor* a)
+		{
+			if (!HasHumanBody(a)) return false;
+			const auto race = a->GetRace()->GetFormID();
+			return a->IsPlayerRef() || (race != 0x00067CD8 && race != 0x000A82BA);
+		}
+
 		bool BodyFreeForDodge(RE::Actor* a)
 		{
 			auto* st = a ? a->AsActorState() : nullptr;
@@ -217,8 +225,7 @@ namespace VPC::Dodge
 				st->GetLifeState() != RE::ACTOR_LIFE_STATE::kAlive) {
 				return false;
 			}
-			auto* race = a->GetRace();
-			if (!race || !race->data.flags.any(RE::RACE_DATA::Flag::kPlayable)) return false;
+			if (!CanDodgeAtAll(a)) return false;
 			for (const char* v : { "bAnimationDriven", "IsStaggering", "IsRecoiling", "SkyParkourOngoing" }) {
 				bool b = false;
 				if (a->GetGraphVariableBool(v, b) && b) return false;
@@ -701,6 +708,26 @@ namespace VPC::Dodge
 		}
 	}
 
+	namespace
+	{
+		bool IsBoss(RE::Actor* a)
+		{
+			const auto* x = a->extraList.GetByType<RE::ExtraLocationRefType>();
+			return x && x->locRefType && x->locRefType->GetFormID() == 0x000130F7;
+		}
+
+		bool IsMeleeFighter(RE::Actor* a)
+		{
+			const auto* base = a->GetActorBase();
+			const auto* job = base ? base->npcClass : nullptr;
+			if (!job) return false;
+			const auto& w = job->data.skillWeights;
+			const auto melee = std::max(w.oneHanded, w.twoHanded);
+			return melee >= 2 && melee >= std::max({ w.archery, w.smithing, w.pickpocket, w.lockpicking, w.alchemy, w.speech, w.alteration, w.conjuration,
+								  w.destruction, w.illusion, w.restoration, w.enchanting });
+		}
+	}
+
 	void NotifyAttackIncomingOn(RE::Actor* target, RE::Actor* attacker)
 	{
 		const auto& cfg = GetConfig();
@@ -714,8 +741,14 @@ namespace VPC::Dodge
 			}
 		};
 		if (target->IsDead() || Offsets::InMidair(target) || target->IsOnMount()) return why("dead, in the air or mounted");
-		if (!target->GetRace() || !target->GetRace()->GetPlayable()) return why("not a playable race");
+		if (!CanDodgeAtAll(target)) return why("not a person, or an old one");
 		if (!target->IsInCombat()) return why("not in combat");
+
+		if (cfg.npcDodgeWho > 0 && !IsBoss(target)) {
+			if (cfg.npcDodgeWho >= 2) return why("not a boss");
+			if (!IsMeleeFighter(target)) return why("not trained in melee");
+			if (target->GetLevel() < cfg.npcDodgeMinLevel) return why(std::format("level {}, too low", target->GetLevel()).c_str());
+		}
 
 		if (auto* tst = target->AsActorState(); tst && tst->GetAttackState() != RE::ATTACK_STATE_ENUM::kNone) {
 			return why("busy with its own attack");

@@ -13,6 +13,8 @@ namespace VPC::Water
 	void SyncWaterCombatForms();
 	void ResetWeaponState();
 	void SetSwimWeaponIntent(bool drawn);
+
+	std::string DescribeBowPlace(RE::PlayerCharacter* pc);
 	void Update(float dt);
 
 	void OnCombatInputPressed();

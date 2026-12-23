@@ -48,6 +48,18 @@ namespace VPC::PoseEngine
 		float swimClock{ 0.0f };
 
 		float aimPitchRad{ 0.0f };
+		std::uint8_t castHands{ 0 };
+		bool castDual{ false };
+		float castArmWeight[2]{};
+		float castAim{ 0.0f };
+		float castAside{ 0.0f };
+		bool castLook{ false };
+		bool castHeadFree{ true };
+		bool castShows{ false };
+		bool castMoves{ false };
+		bool castTurns{ false };
+		bool castQuick{ false };
+		float castGraphPitch{ 0.0f };
 		float timeInAir{ 0.0f };
 		float timeSinceLand{ 10.0f };
 		float airPoseWeight{ 0.0f };
@@ -55,10 +67,12 @@ namespace VPC::PoseEngine
 
 		float calmArmWeight{ 0.0f };
 		float shieldArmWeight{ 0.0f };
+		float leftSpellGuardWeight{ 0.0f };
 		float steadyAirWeight{ 0.0f };
 		float jumpTorsoWeight{ 0.0f };
 		float bowRunArmWeight{ 0.0f };
 		bool poseBusy{ false };
+		bool poseTaken{ false };
 		bool jumpArmFists{ false };
 		float airAttackLegWeight{ 0.0f };
 		bool inJumpState{ false };
@@ -70,6 +84,14 @@ namespace VPC::PoseEngine
 		bool landRunOn{ false };
 		float landIn{ 0.0f };
 		float landSink{ 0.0f };
+		float landSlide{ 0.0f };
+		bool landSlideRun{ false };
+		bool landMoves{ false };
+		bool landSprint{ false };
+		bool landHold{ false };
+		bool landWhole{ false };
+		int landLosses{ 0 };
+		float landSpeed{ 0.0f };
 		std::uint32_t softLandToken{ 0 };
 		float jumpUpperBlend{ 0.0f };
 		float airAttackLegTime{ 0.0f };
@@ -85,6 +107,7 @@ namespace VPC::PoseEngine
 		float swimGripWeight{ 0.0f };
 		bool gripRight{ false };
 		bool gripLeft{ false };
+		bool gripBow{ false };
 		bool swimWeaponVisible{ false };
 		float swim1PWeight{ 0.0f };
 		std::uint8_t swim1PSlot{ 0 };
@@ -113,7 +136,13 @@ namespace VPC::PoseEngine
 		"NPC L UpperArm [LUar]", "NPC L Forearm [LLar]", "NPC Spine [Spn0]", "NPC Spine1 [Spn1]", "NPC Spine2 [Spn2]" };
 
 	std::int64_t SwingBackAt();
+	float SwingTwist();
 	bool GetRunCoverStride(float& phase, float& left, float& right);
+	bool GetBashStride(float& phase, float& left, float& right);
+	bool BashRuns();
+	bool BashWindsUp();
+	bool ShieldChargeRuns();
+	std::uint32_t BashStarts();
 	bool GuardClipPose(std::array<std::array<float, 4>, 8>& out);
 
 	void OnBlockedHit(RE::Actor* player, float strength, bool stagger);
@@ -132,10 +161,15 @@ namespace VPC::PoseEngine
 	void TrackBowString(const RE::BShkbAnimationGraph* third, const RE::BShkbAnimationGraph* first);
 	void DropHoldRaise();
 	void CancelHoldRaise(RE::FormID formID);
+
+	void RequestHoldLower(float duration);
 	void ResetState();
 	void PublishMainThreadSnapshot(float dt);
 	void UpdateActorSnapshot(const ActorPoseRequest& req);
 	bool TryGetSnapshot(RE::FormID formID, ActorPoseRequest& out);
+
+	float WaterAttackSpeed(float submergeLevel);
+	float PlayerWaterAttackSpeed();
 
 	bool PlayerSwimLook(bool a_engineSwimming);
 
@@ -143,9 +177,16 @@ namespace VPC::PoseEngine
 
 	bool GetLeftFistPowerClip(float& outTime, float& outSpeed, bool& outFirstPerson);
 
+	bool GetLeftWeaponPowerClip(float& outTime, float& outSpeed, bool& outFirstPerson);
+
+	bool RunCoverInStep();
+
 	float SecondsSincePlayerLandClip();
 
 	float PlayerLandDue();
+
+	void RequestGroundPose();
+	const float* LandPlan();
 
 	bool LandClipTrackingActive();
 }

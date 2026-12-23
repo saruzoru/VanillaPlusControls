@@ -23,6 +23,7 @@ namespace VPC::Afterimage
 		struct Copy
 		{
 			RE::NiPointer<RE::BSFadeNode> root;
+			RE::NiPointer<RE::BSFadeNode> light;
 			RE::NiPointer<RE::NiNode> parent;
 			float age{ 0.0f };
 			float drawn{ 0.0f };
@@ -31,6 +32,7 @@ namespace VPC::Afterimage
 		struct Gone
 		{
 			RE::NiPointer<RE::BSFadeNode> root;
+			RE::NiPointer<RE::BSFadeNode> light;
 			int frames{ 0 };
 		};
 		struct Trail
@@ -46,7 +48,10 @@ namespace VPC::Afterimage
 
 			int made{ 0 }, shapes{ 0 }, bones{ 0 };
 			std::uint32_t verts{ 0 };
-			float slowest{ 0.0f }, strongest{ 0.0f };
+			int lit{ 0 };
+			RE::NiColor colour{};
+			float tint{ 0.0f };
+			float slowest{ 0.0f }, strongest{ 0.0f }, brightest{ 0.0f };
 		};
 
 		Trail& Get()
@@ -121,6 +126,125 @@ namespace VPC::Afterimage
 			return node;
 		}
 
+		float Brightness()
+		{
+			return std::clamp(GetConfig().dodgeAfterimageGlow, 0.0f, 1.0f);
+		}
+		float Override()
+		{
+			return std::clamp(GetConfig().dodgeAfterimageTint, 0.0f, 1.0f);
+		}
+
+		float Plain()
+		{
+			return Override() + Brightness() * (1.0f - Override());
+		}
+
+		RE::NiColor PlainColour(float& tint)
+		{
+			const float hue = std::fmod(std::clamp(GetConfig().dodgeAfterimageHue, 0.0f, 360.0f), 360.0f) / 60.0f, plain = Plain(), over = plain > 0.0f ? Override() / plain : 0.0f;
+			const auto part = [&](float at) {
+				const float d = std::abs(std::fmod(hue - at + 9.0f, 6.0f) - 3.0f);
+				return std::lerp(1.0f, std::clamp(2.0f - d, 0.0f, 1.0f), over);
+			};
+			const float want[3]{ part(0.0f), part(2.0f), part(4.0f) };
+			float c[3]{ want[0], want[1], want[2] };
+			tint = 0.0f;
+			if (auto* space = RE::ImageSpaceManager::GetSingleton()) {
+				const auto& of = space->GetImageSpaceData().baseData.tint;
+				const float by[3]{ of.color.red, of.color.green, of.color.blue };
+				if (std::isfinite(of.amount + by[0] + by[1] + by[2]) && of.amount > 0.0f && of.amount <= 1.0f) {
+					tint = std::min(of.amount, 0.9f);
+
+					const auto lightOf = [](const float (&v)[3]) { return 0.2125f * v[0] + 0.7154f * v[1] + 0.0721f * v[2]; };
+					const float light = lightOf(want) / std::max(0.05f, 1.0f - tint + tint * std::clamp(lightOf(by), 0.0f, 1.0f));
+					float most = 1.0f;
+					for (int n = 0; n < 3; ++n) {
+						c[n] = std::max(0.0f, (want[n] - tint * light * std::clamp(by[n], 0.0f, 1.0f)) / (1.0f - tint));
+						most = std::max(most, c[n]);
+					}
+					for (float& n : c) n /= most;
+				}
+			}
+			return { c[0], c[1], c[2] };
+		}
+
+		constexpr float kDark = 8.0f / 255.0f;
+		RE::NiSourceTexture* DarkTexture()
+		{
+			static auto& s_texture = *new RE::NiPointer<RE::NiTexture>();
+			static bool s_asked = false;
+			if (!s_asked) {
+				s_asked = true;
+				RE::BSShaderManager::GetTexture("textures\\VPC\\afterimage.dds", true, s_texture, false);
+				auto* t = netimmerse_cast<RE::NiSourceTexture*>(s_texture.get());
+
+				if (auto* state = RE::BSGraphics::State::GetSingleton(); t && state) {
+					const auto& d = state->GetRuntimeData();
+					if (t == d.defaultTextureNormalMap.get() || t == d.defaultTextureBlack.get() || t == d.defaultTextureWhite.get() || t == d.defaultTextureGrey.get()) {
+						s_texture.reset();
+						t = nullptr;
+					}
+				}
+				if (!t || !t->rendererTexture) logger::warn("Afterimage: textures\\VPC\\afterimage.dds not found, sunlight will tint the copies");
+			}
+			auto* t = netimmerse_cast<RE::NiSourceTexture*>(s_texture.get());
+			return t && t->rendererTexture ? t : nullptr;
+		}
+
+		bool TurnPlain(RE::BSShaderProperty* prop, bool cut, const RE::NiColor& colour)
+		{
+			auto* p = netimmerse_cast<RE::BSLightingShaderProperty*>(prop);
+			auto* state = RE::BSGraphics::State::GetSingleton();
+			if (!p || !p->material || !state) return false;
+			auto* worn = static_cast<RE::BSLightingShaderMaterialBase*>(p->material);
+			const auto& plain = state->GetRuntimeData();
+			if (!plain.defaultTextureWhite || !plain.defaultTextureBlack || !plain.defaultTextureNormalMap) return false;
+			using Shader = RE::BSShaderProperty::EShaderPropertyFlag;
+			auto* dark = DarkTexture();
+
+			const auto glow = [&](float c) { return cut ? 80.0f * c * c * c * c : dark ? c / kDark : c; };
+			const RE::NiColor lit{ glow(colour.red), glow(colour.green), glow(colour.blue) };
+			if (p->flags.all(Shader::kOwnEmit) && p->emissiveColor) {
+				*p->emissiveColor = lit;
+			} else {
+				auto* own = RE::malloc<RE::NiColor>();
+				if (!own) return false;
+				*own = lit;
+				p->emissiveColor = own;
+				p->flags.set(Shader::kOwnEmit);
+			}
+			p->emissiveMult = 1.0f;
+
+			auto* heap = RE::MemoryManager::GetSingleton()->GetThreadScrapHeap();
+			auto* made = RE::BSLightingShaderMaterialBase::CreateMaterial<RE::BSLightingShaderMaterial>();
+			if (!made) return false;
+			made->CopyBaseMembers(worn);
+			if (!cut || !made->diffuseTexture) {
+				if (dark) {
+					made->diffuseTexture = RE::NiPointer<RE::NiSourceTexture>(dark);
+				} else {
+					made->diffuseTexture = plain.defaultTextureWhite;
+				}
+				p->flags.reset(Shader::kVertexColors, Shader::kVertexAlpha);
+			}
+			if (!made->normalTexture) made->normalTexture = plain.defaultTextureNormalMap;
+			if (!made->rimSoftLightingTexture) made->rimSoftLightingTexture = plain.defaultTextureBlack;
+			if (!made->specularBackLightingTexture) made->specularBackLightingTexture = plain.defaultTextureBlack;
+			made->diffuseRenderTargetSourceIndex = -1;
+			made->materialAlpha = 1.0f;
+			made->specularColorScale = 0.0f;
+			p->flags.reset(Shader::kEnvMap, Shader::kEyeReflect, Shader::kFace, Shader::kFaceGenRGBTint, Shader::kHairTint, Shader::kGlowMap,
+				Shader::kParallax, Shader::kParallaxOcclusion, Shader::kMultiLayerParallax, Shader::kVertexLighting, Shader::kMenuScreen, Shader::kSoftLighting,
+				Shader::kRimLighting, Shader::kBackLighting, Shader::kSnow, Shader::kProjectedUV, Shader::kAnisotropicLighting, Shader::kSpecular,
+				Shader::kWeaponBlood, Shader::kCharacterLighting, Shader::kExternalEmittance);
+			p->SetMaterial(made, true);
+			static_cast<RE::BSLightingShaderMaterialBase*>(made)->~BSLightingShaderMaterialBase();
+			heap->Deallocate(made);
+			p->lastRenderPassState = (std::numeric_limits<std::int32_t>::max)();
+			return p->material && p->material != worn;
+		}
+
 		bool Wanted(RE::BSGeometry* g)
 		{
 			using Type = RE::BSGeometry::Type;
@@ -166,8 +290,8 @@ namespace VPC::Afterimage
 		class Maker
 		{
 		public:
-			explicit Maker(RE::BSFadeNode* root) :
-				_root(root), _back(root->world.Invert()), _blending(MakeBlending()) {}
+			Maker(RE::BSFadeNode* root, RE::BSFadeNode* light) :
+				_root(root), _light(light), _back(root->world.Invert()), _blending(MakeBlending()), _colour(light ? PlainColour(_tint) : RE::NiColor{ 1.0f, 1.0f, 1.0f }) {}
 
 			RE::NiNode* Frozen(const RE::NiTransform* at, const RE::BSFixedString& name)
 			{
@@ -225,6 +349,14 @@ namespace VPC::Afterimage
 					skin = Skin(of.skinInstance.get());
 					if (!skin) return false;
 				}
+				if (!Mesh(from, skin, false)) return false;
+				if (_light) Mesh(from, skin, true);
+				return true;
+			}
+
+			bool Mesh(RE::BSGeometry* from, const RE::NiPointer<RE::NiSkinInstance>& skin, bool white)
+			{
+				auto& of = from->GetGeometryRuntimeData();
 				RE::NiPointer<RE::NiObject> object(from->Clone());
 				auto* g = object ? object->AsGeometry() : nullptr;
 				if (!g || g == from) return false;
@@ -240,6 +372,10 @@ namespace VPC::Afterimage
 				using Shader = RE::BSShaderProperty::EShaderPropertyFlag;
 				prop->flags.reset(Shader::kCastShadows, Shader::kZBufferWrite);
 				if (!_blending) return false;
+				if (white) {
+					const auto* worn = of.alphaProperty.get();
+					if (!TurnPlain(prop, worn && (worn->GetAlphaBlending() || worn->GetAlphaTesting()), _colour)) return false;
+				}
 				to.alphaProperty = _blending;
 				prop->effectData.reset();
 				StripSmp(g);
@@ -247,25 +383,32 @@ namespace VPC::Afterimage
 				g->GetFlags().set(RE::NiAVObject::Flag::kNoDecals);
 				g->local = _back * from->world;
 				if (g->parent) g->parent->DetachChild(g);
-				_root->AttachChild(g, true);
-				_props.push_back(prop);
+				(white ? _light : _root)->AttachChild(g, true);
+				(white ? _lights : _props).push_back(prop);
 				return true;
 			}
 
 			void Own()
 			{
 				for (auto* p : _props) p->fadeNode = _root;
+				for (auto* p : _lights) p->fadeNode = _light;
 			}
 
 			std::size_t Shapes() const { return _props.size(); }
+			std::size_t Lit() const { return _lights.size(); }
 			std::size_t Nodes() const { return _nodes.size(); }
+			const RE::NiColor& Colour() const { return _colour; }
+			float Tint() const { return _tint; }
 
 		private:
 			RE::BSFadeNode* _root;
+			RE::BSFadeNode* _light;
 			RE::NiTransform _back;
 			RE::NiPointer<RE::NiAlphaProperty> _blending;
+			float _tint{ 0.0f };
+			RE::NiColor _colour;
 			std::unordered_map<const RE::NiTransform*, RE::NiNode*> _nodes;
-			std::vector<RE::BSShaderProperty*> _props;
+			std::vector<RE::BSShaderProperty*> _props, _lights;
 		};
 
 		bool Make(Trail& t, RE::NiAVObject* body, float share, const RE::NiPoint3& back)
@@ -283,7 +426,13 @@ namespace VPC::Afterimage
 			root->name = "VPC Afterimage";
 			root->local = parent->world.Invert() * at;
 			root->world = at;
-			Maker make(root.get());
+			RE::NiPointer<RE::BSFadeNode> light(Plain() > 0.005f ? MakeFadeNode(body->AsFadeNode()) : nullptr);
+			if (light) {
+				light->name = "VPC Afterimage Light";
+				light->local = root->local;
+				light->world = at;
+			}
+			Maker make(root.get(), light.get());
 			std::uint32_t verts = 0;
 			for (auto* g : meshes) {
 				if (!make.Add(g)) continue;
@@ -297,14 +446,25 @@ namespace VPC::Afterimage
 			RE::NiUpdateData ud{};
 			root->Update(ud);
 			root->Update(ud);
+			if (light && make.Lit() > 0) {
+				SetFade(light.get(), 0.0f);
+				light->local = root->local;
+				parent->AttachChild(light.get(), true);
+				light->Update(ud);
+				light->Update(ud);
+			}
 			make.Own();
 			Copy c;
 			c.root = root;
+			if (make.Lit() > 0) c.light = light;
 			c.parent = RE::NiPointer<RE::NiNode>(parent);
 			c.share = share;
 			t.copies.push_back(std::move(c));
 			++t.made;
-			t.shapes = static_cast<int>(make.Shapes());
+			t.shapes = static_cast<int>(make.Shapes() + make.Lit());
+			t.lit = static_cast<int>(make.Lit());
+			t.colour = make.Colour();
+			t.tint = make.Tint();
 			t.bones = static_cast<int>(make.Nodes());
 			t.verts = verts;
 			const float ms = std::chrono::duration<float, std::milli>(std::chrono::steady_clock::now() - from).count();
@@ -315,25 +475,32 @@ namespace VPC::Afterimage
 
 		void TakeAway(Trail& t, Copy& c)
 		{
+			if (c.light && c.light->parent) c.light->parent->DetachChild(c.light.get());
 			if (c.root && c.root->parent) c.root->parent->DetachChild(c.root.get());
-			t.gone.push_back({ c.root, 0 });
+			t.gone.push_back({ c.root, c.light, 0 });
 		}
 
 		void LogTrail(Trail& t)
 		{
 			if (t.made > 0 && GetConfig().logDiagnostics) {
-				logger::info("Afterimage: {} copies, each {} meshes, {} vertices, {} bones; the slowest took {:.2f} ms; strength {:.2f}, blur {:.2f}, one copy drawn at up to {:.3f}", t.made, t.shapes, t.verts, t.bones, t.slowest,
-					GetConfig().dodgeAfterimageStrength, GetConfig().dodgeAfterimageBlur, t.strongest);
+				logger::info("Afterimage: {} copies, each {} meshes ({} of them plain), {} vertices, {} bones; the slowest took {:.2f} ms; strength {:.2f}, brightness {:.2f}, color override {:.2f} at {:.0f}, blur {:.2f}, one copy drawn at up to {:.3f}, its plain part at up to {:.3f} in {:.2f} {:.2f} {:.2f} (the scene's tint {:.2f}, texture {})", t.made, t.shapes, t.lit, t.verts, t.bones, t.slowest,
+					GetConfig().dodgeAfterimageStrength, Brightness(), Override(), GetConfig().dodgeAfterimageHue, GetConfig().dodgeAfterimageBlur, t.strongest, t.brightest, t.colour.red, t.colour.green, t.colour.blue, t.tint,
+					t.lit > 0 && DarkTexture() != nullptr);
 			}
 			t.made = 0;
-			t.slowest = t.strongest = 0.0f;
+			t.slowest = t.strongest = t.brightest = 0.0f;
 		}
 	}
 
 	void Update(float dt)
 	{
 		auto& t = Get();
-		std::erase_if(t.gone, [](Gone& g) { return ++g.frames > kKeepFrames; });
+		std::erase_if(t.gone, [](Gone& g) {
+			if (++g.frames <= kKeepFrames) return false;
+			g.light.reset();
+			g.root.reset();
+			return true;
+		});
 
 		const auto& cfg = GetConfig();
 		auto* pc = RE::PlayerCharacter::GetSingleton();
@@ -374,14 +541,17 @@ namespace VPC::Afterimage
 
 		const auto* eyeNode = camera ? camera->cameraRoot.get() : nullptr;
 		for (auto& c : t.copies) {
-			if (!c.root->GetChildren().empty()) {
-				for (auto& child : c.root->GetChildren()) {
+			const auto shown = [](RE::BSFadeNode* node) {
+				for (auto& child : node->GetChildren()) {
 					auto* g = child ? child->AsGeometry() : nullptr;
 					if (!g) continue;
-					if (auto* p = g->GetGeometryRuntimeData().shaderProperty.get(); p && p->renderPassList.head) t.strongest = std::max(t.strongest, p->alpha);
-					break;
+					auto* p = g->GetGeometryRuntimeData().shaderProperty.get();
+					return p && p->renderPassList.head ? p->alpha : 0.0f;
 				}
-			}
+				return 0.0f;
+			};
+			t.strongest = std::max(t.strongest, shown(c.root.get()));
+			if (c.light) t.brightest = std::max(t.brightest, shown(c.light.get()));
 			const float in = std::min(1.0f, c.age / kRise);
 			c.age += dt;
 			if (c.age >= kFade || !cfg.dodgeAfterimage || !c.root->parent) {
@@ -399,9 +569,13 @@ namespace VPC::Afterimage
 				const float along = to.Dot(way), side = (to - way * along).Length();
 				see = 1.0f - (1.0f - kBetween) * Smooth(8.0f, 34.0f, far_ - along) * (1.0f - Smooth(25.0f, 60.0f, side));
 			}
-			const float whole = std::clamp(cfg.dodgeAfterimageStrength, 0.0f, 0.95f) * std::pow(1.0f - c.age / kFade, 1.1f) * in * see;
+			const float left = std::pow(1.0f - c.age / kFade, 1.1f) * in * see;
+			const float whole = std::clamp(cfg.dodgeAfterimageStrength, 0.0f, 0.99f) * left;
 			c.drawn = 1.0f - std::pow(1.0f - whole, c.share);
-			SetFade(c.root.get(), c.drawn);
+
+			const float plain = c.light ? Plain() : 0.0f;
+			SetFade(c.root.get(), c.drawn * (1.0f - plain) / std::max(0.01f, 1.0f - c.drawn * plain));
+			if (c.light) SetFade(c.light.get(), c.drawn * plain);
 		}
 		std::erase_if(t.copies, [](const Copy& c) { return c.age >= kFade; });
 		if (t.copies.empty()) LogTrail(t);

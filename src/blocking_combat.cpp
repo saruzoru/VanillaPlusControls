@@ -54,6 +54,30 @@ namespace VPC::Blocking
 
 		StaminaSample g_riderStamina, g_horseStamina;
 
+		void UpdateSprintFloor(RE::PlayerCharacter& pc, float dt)
+		{
+			static float s_previous = -1.0f;
+			static bool s_logged = false;
+			const auto& cfg = GetConfig();
+			auto* values = pc.AsActorValueOwner();
+			auto* st = pc.AsActorState();
+			if (!cfg.enabled || cfg.sprintStaminaFloor <= 0.0f || !values || !st || !st->IsSprinting() || pc.IsOnMount() || pc.IsDead()) {
+				s_previous = -1.0f;
+				s_logged = false;
+				return;
+			}
+			constexpr auto stamina = RE::ActorValue::kStamina;
+			const float current = values->GetActorValue(stamina);
+			const float floor = values->GetPermanentActorValue(stamina) * cfg.sprintStaminaFloor / 100.0f;
+			const float back = std::min(s_previous, floor) - current;
+			if (s_previous >= 0.0f && back > 0.0f && s_previous - current <= std::max(1.5f, 90.0f * std::clamp(dt, 0.0f, 0.1f))) {
+				values->ModActorValue(RE::ACTOR_VALUE_MODIFIER::kDamage, stamina, back);
+				if (!s_logged && cfg.logDiagnostics) logger::info("Sprint: free from {:.0f} stamina down (at {:.1f})", floor, current);
+				s_logged = true;
+			}
+			s_previous = values->GetActorValue(stamina);
+		}
+
 		bool PlayerFightingNow(RE::PlayerCharacter* pc, bool& byTarget)
 		{
 			byTarget = false;
@@ -434,6 +458,14 @@ namespace VPC::Blocking
 
 				const bool isBlocking = hitData.flags.any(RE::HitData::Flag::kBlocked);
 				const bool isProj = static_cast<bool>(hitData.sourceRef);
+
+				if (cfg.waterAttackDamage && aggressor && aggressor->IsPlayerRef() && !isProj && !hitData.flags.any(RE::HitData::Flag::kBash)) {
+					if (const float share = PoseEngine::PlayerWaterAttackSpeed(); share < 0.999f) {
+						if (cfg.logDiagnostics) logger::info("Attack in water: damage {:.1f} x {:.2f}", hitData.totalDamage, share);
+						hitData.totalDamage *= share;
+						hitData.physicalDamage *= share;
+					}
+				}
 				if (isBlocking) {
 					if (victim->IsPlayerRef()) {
 						g_playerBlockedHitMs = NowMs();
@@ -636,13 +668,14 @@ namespace VPC::Blocking
 		return drop;
 	}
 
-	void Update(float)
+	void Update(float dt)
 	{
 		const auto& cfg = GetConfig();
 
 		auto* pc = RE::PlayerCharacter::GetSingleton();
 		UpdateStamina(pc, cfg.enabled && cfg.noStaminaOutsideCombat);
 		if (!pc) return;
+		UpdateSprintFloor(*pc, dt);
 		if (const auto cutAt = g_staggerCutAtMs.load(); cutAt != 0 && NowMs() >= cutAt) {
 			g_staggerCutAtMs = 0;
 			const bool ok = pc->NotifyAnimationGraph("staggerStop");

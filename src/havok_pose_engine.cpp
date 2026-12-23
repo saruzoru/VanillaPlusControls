@@ -2,16 +2,19 @@
 // Copyright (C) 2026 Saruzoru
 
 #include "player_step.h"
+#include "human_body.h"
 #include "havok_pose_engine.h"
 #include "dodge_sneak.h"
 
 #include "blocking_combat.h"
+#include "cast_aim_core.h"
 #include "config.h"
 #include "dual_mounted.h"
 #include "havok_clip_replacer.h"
 #include "havok_ctx_call.h"
 #include "movement_sprint_jump.h"
 #include "offsets.h"
+#include "tdm_builtin.h"
 #include "water_swimming.h"
 #include "frame_cost.h"
 
@@ -59,7 +62,7 @@ namespace VPC::PoseEngine
 			std::int16_t lForearm{ -1 };
 			std::int16_t lForeTwist[2]{ -1, -1 };
 			std::int16_t lHand{ -1 };
-			std::int16_t lPauldron{ -1 };
+			std::int16_t lPauldron{ -1 }, rPauldron{ -1 };
 			std::int16_t lFoot{ -1 };
 		};
 
@@ -270,6 +273,7 @@ namespace VPC::PoseEngine
 				else if (nm == "NPC L ForearmTwist2 [LLt2]") cache.arm.lForeTwist[1] = static_cast<std::int16_t>(i);
 				else if (nm == "NPC L Hand [LHnd]") cache.arm.lHand = static_cast<std::int16_t>(i);
 				else if (nm == "NPC L Pauldron") cache.arm.lPauldron = static_cast<std::int16_t>(i);
+				else if (nm == "NPC R Pauldron") cache.arm.rPauldron = static_cast<std::int16_t>(i);
 				else if (nm == "NPC L Foot [Lft ]") cache.arm.lFoot = static_cast<std::int16_t>(i);
 				else if (nm == "NPC L Toe0 [LToe]") cache.lToeIdx = static_cast<std::int16_t>(i);
 				else if (nm == "NPC R Toe0 [RToe]") cache.rToeIdx = static_cast<std::int16_t>(i);
@@ -497,6 +501,11 @@ namespace VPC::PoseEngine
 			outPose = reinterpret_cast<RE::hkQsTransform*>(address);
 			outCount = pose.numData;
 			return true;
+		}
+
+		bool IsAdditivePose(const HavokLayout::hkbGeneratorOutput& output)
+		{
+			return output.tracks && output.tracks->numTracks > 2 && (output.tracks->tracks[2].flags & 0x01) != 0;
 		}
 
 		void ShowWeaponFloatSlots(HavokLayout::hkbGeneratorOutput& output)
@@ -810,11 +819,13 @@ namespace VPC::PoseEngine
 			float duration{ 0.6f };
 			float legDuration{ 0.25f };
 			bool cancel{ false };
+			bool lower{ false };
 			std::chrono::steady_clock::time_point start{}, lastSeen{};
 			std::vector<RE::hkQsTransform> source, last;
 		};
 		std::mutex g_holdRaiseMutex;
 		HoldRaiseState g_holdRaise;
+		HoldRaiseState g_holdLower1P;
 
 		int CameraControlBone(const RE::hkbContext& ctx, std::int32_t numBones)
 		{
@@ -879,11 +890,12 @@ namespace VPC::PoseEngine
 		}
 
 		float g_sprintLegsShare = 0.0f;
+		float g_bashLegs = 0.0f;
 
 		void ApplyHoldRaise(const BoneMaskCache& masks, RE::hkQsTransform* pose, int count)
 		{
 			std::lock_guard lk(g_holdRaiseMutex);
-			auto& st = g_holdRaise;
+			auto& st = masks.isFirstPerson ? g_holdLower1P : g_holdRaise;
 			const auto now = std::chrono::steady_clock::now();
 			const bool freshLast = std::ssize(st.last) == count && now - st.lastSeen < std::chrono::milliseconds(250);
 			st.lastSeen = now;
@@ -900,8 +912,8 @@ namespace VPC::PoseEngine
 				}
 				static std::atomic_int s_logged{ 0 };
 				if (GetConfig().logDiagnostics && s_logged.fetch_add(1) < 120) {
-					logger::info("Hold transition: {} ({:.2f} s, source pose {})", start ? "started" : "released during the raise", st.duration,
-						st.source.empty() ? "missing" : "taken");
+					logger::info("Hold transition: {} ({:.2f} s, source pose {}{})", !start ? "released during the raise" : st.lower ? "lowered" : "started", st.duration,
+						st.source.empty() ? "missing" : "taken", masks.isFirstPerson ? ", first person" : "");
 				}
 			}
 			if (!st.source.empty() && std::ssize(st.source) == count) {
@@ -914,6 +926,7 @@ namespace VPC::PoseEngine
 					const float wu = ease(tu), wl = ease(tl);
 					for (int i = 1; i < count; ++i) {
 						if (i >= std::ssize(masks.validBoneMask) || !masks.validBoneMask[i]) continue;
+						if (masks.isFirstPerson && i == masks.camControlIdx) continue;
 						const float w = (i < std::ssize(masks.upperBody) && masks.upperBody[i]) ? wu : wl;
 						if (w >= 0.999f) continue;
 						const auto& from = st.source[i];
@@ -1025,6 +1038,269 @@ namespace VPC::PoseEngine
 			}
 		}
 
+		float MountedAimPitch(const ActorPoseRequest& req)
+		{
+			const auto& cfg = GetConfig();
+			const float share = cfg.castArmAim ? std::clamp(cfg.castArmAimStrength * 0.01f, 0.0f, 1.0f) : 0.0f;
+			const float all = req.aimPitchRad * 0.90f;
+			return share > 0.0f ? std::lerp(all, CastAim::BackTurn(req.aimPitchRad / CastAim::kDeg, 20.0f) * CastAim::kDeg, share) : all;
+		}
+
+		CastAim::Bones CastBones(const BoneMaskCache& masks, const SkeletonInfo& sk, std::int32_t numBones, const ActorPoseRequest& req)
+		{
+			CastAim::Bones bones{};
+			bones.rig.n = numBones;
+			bones.rig.parent = sk.parents;
+			for (int i = 0; i < 3; ++i) bones.spine[i] = masks.spineIdx[i];
+			bones.neck = masks.neckIdx;
+			bones.head = masks.headIdx;
+			bones.arm[0] = { masks.arm.lClav, masks.arm.lUpperArm, masks.arm.lForearm, masks.arm.lHand, masks.arm.lPauldron };
+			bones.arm[1] = { masks.arm.rClav, masks.rUpperArmIdx, masks.rForearmIdx, masks.rHandIdx, masks.arm.rPauldron };
+			for (auto& arm : bones.arm) {
+				if (arm.pauldron >= numBones) arm.pauldron = -1;
+			}
+			if (req.leftHandType == 8) bones.staff[0] = masks.heldIdx[0];
+			if (req.rightHandType == 8) bones.staff[1] = masks.heldIdx[1];
+			return bones;
+		}
+
+		void ReadBones(const RE::hkQsTransform* pose, std::int32_t numBones, std::vector<StepCore::Bone>& out)
+		{
+			out.resize(static_cast<std::size_t>(numBones));
+			for (std::int32_t i = 0; i < numBones; ++i) {
+				const auto& q = pose[i].rotation.vec.quad.m128_f32;
+				const auto& t = pose[i].translation.quad.m128_f32;
+				out[i] = { { q[0], q[1], q[2], q[3] }, { t[0], t[1], t[2] } };
+			}
+		}
+
+		bool RestBones(const SkeletonInfo& sk, std::int32_t numBones, std::vector<StepCore::Bone>& out)
+		{
+			if (!sk.refPose || sk.numRef < numBones) return false;
+			ReadBones(sk.refPose, numBones, out);
+			return true;
+		}
+
+		void ApplyCastAhead(const RE::hkbContext& ctx, const ActorPoseRequest& req, const BoneMaskCache& masks, RE::hkQsTransform* pose, std::int32_t numBones)
+		{
+			struct Seen
+			{
+				float chest[2]{}, lean[2]{}, head[2]{}, side[2][2]{}, sideFrames[2]{}, step[2]{}, last[2]{}, time{ 0.0f }, frames{ 0.0f }, most{ 0.0f };
+				bool any{ false };
+			};
+			static CastAim::AheadState s_state;
+			static Seen s_seen;
+			static std::chrono::steady_clock::time_point s_last{};
+			const auto now = std::chrono::steady_clock::now();
+			const float dt = std::clamp(std::chrono::duration<float>(now - s_last).count(), 0.0f, 0.1f);
+			const bool gap = now - s_last > std::chrono::milliseconds(500);
+			s_last = now;
+			const auto& cfg = GetConfig();
+			if (req.poseTaken || !req.playableRace || gap) {
+				s_state = {};
+				s_seen = {};
+				if (!gap) return;
+			}
+			static bool s_ran = false;
+			if (!req.isInAir) s_ran = req.castMoves;
+			if (!req.castShows && s_state.cast <= 0.0f) return;
+			if (s_state.cast <= 0.0f) s_state.move = s_ran ? 1.0f : 0.0f;
+			const bool aims[2]{ (req.castHands & 1) != 0, (req.castHands & 2) != 0 };
+			s_state.strength = std::clamp(cfg.castArmAimStrength * 0.01f, 0.0f, 1.0f);
+			s_state.Step(req.castShows, aims, req.castMoves, req.isInAir, req.castTurns && !req.poseBusy && !req.isMounted, req.castQuick || req.poseBusy || req.isMounted, dt, req.castHeadFree);
+			if (s_state.cast <= 0.0f) {
+				static int s_logs = 0;
+				if (cfg.logDiagnostics && s_seen.any && s_logs++ < 150) {
+					const float n = std::max(1.0f, s_seen.frames);
+					const auto arm = [&](int s, int k) { return s_seen.side[s][k] / std::max(1.0f, s_seen.sideFrames[s]); };
+					logger::info("Cast on the move: {:.2f} s, weight {:.2f}, + is left: chest {:.0f} -> {:.0f} deg, leaning right {:.0f} -> {:.0f}, head {:.0f} -> {:.0f}, left arm {} {:.0f} -> {:.0f}, right arm {} {:.0f} -> {:.0f}; chest at most {:.1f} deg in a frame (graph {:.1f})",
+						s_seen.time, s_seen.most, s_seen.chest[0] / n, s_seen.chest[1] / n, s_seen.lean[0] / n, s_seen.lean[1] / n, s_seen.head[0] / n, s_seen.head[1] / n,
+						s_seen.sideFrames[0] > 0.0f ? "casting" : "free", arm(0, 0), arm(0, 1), s_seen.sideFrames[1] > 0.0f ? "casting" : "free", arm(1, 0), arm(1, 1),
+						s_seen.step[1], s_seen.step[0]);
+				}
+				s_seen = {};
+				return;
+			}
+			if (s_state.Weight() <= 0.0f) return;
+			SkeletonInfo sk{};
+			if (masks.isFirstPerson || !GetSkeletonInfo(ctx, numBones, sk) || !sk.parents) return;
+			const CastAim::Bones bones = CastBones(masks, sk, numBones, req);
+			thread_local std::vector<StepCore::Bone> tl_bones, tl_rest;
+			if (!bones.Valid() || !RestBones(sk, numBones, tl_rest)) return;
+			const int turned[]{ bones.spine[0], bones.spine[1], bones.spine[2], bones.neck, bones.head, bones.arm[0].upper, bones.arm[0].pauldron, bones.arm[1].upper, bones.arm[1].pauldron };
+			for (const int i : turned) {
+				if (i > 0 && !IsValidPoseTransform(pose[i])) return;
+			}
+			ReadBones(pose, numBones, tl_bones);
+			CastAim::AheadResult r{};
+			if (!CastAim::CastAhead(tl_bones.data(), tl_rest.data(), bones, s_state, r)) return;
+			for (const int i : turned) {
+				if (i <= 0) continue;
+				const auto& q = tl_bones[i].q;
+				if (!std::isfinite(q.x + q.y + q.z + q.w)) return;
+			}
+			for (const int i : turned) {
+				if (i <= 0) continue;
+				const auto& q = tl_bones[i].q;
+				auto& out = pose[i].rotation.vec.quad.m128_f32;
+				out[0] = q.x;
+				out[1] = q.y;
+				out[2] = q.z;
+				out[3] = q.w;
+			}
+			if (!cfg.logDiagnostics) return;
+			for (int k = 0; k < 2; ++k) {
+				if (s_seen.any) s_seen.step[k] = std::max(s_seen.step[k], std::abs(StepCore::WrapPi((r.chest[k] - s_seen.last[k]) * CastAim::kDeg)) / CastAim::kDeg);
+				s_seen.last[k] = r.chest[k];
+			}
+			s_seen.any = true;
+			s_seen.time += dt;
+			s_seen.most = std::max(s_seen.most, s_state.Weight());
+			if (s_state.Weight() < 0.95f * s_state.strength) return;
+			s_seen.frames += 1.0f;
+			for (int k = 0; k < 2; ++k) {
+				s_seen.chest[k] += r.chest[k];
+				s_seen.lean[k] += r.lean[k];
+				s_seen.head[k] += r.head[k];
+			}
+			for (int s = 0; s < 2; ++s) {
+				if (!aims[s] || r.out[s] < 0.9f) continue;
+				s_seen.sideFrames[s] += 1.0f;
+				for (int k = 0; k < 2; ++k) s_seen.side[s][k] += r.side[s][k];
+			}
+		}
+
+		void ApplyCastArmAim(const RE::hkbContext& ctx, const ActorPoseRequest& req, const BoneMaskCache& masks, RE::hkQsTransform* pose,
+			std::int32_t numBones)
+		{
+			struct Seen
+			{
+				float furthest[2]{}, before[2]{}, after[2]{}, aim[2]{}, turn[2]{}, last[2]{}, high[2]{}, side[2]{};
+				bool staff[2]{};
+				float step{ 0.0f }, back{ 0.0f }, lean{ 0.0f }, time{ 0.0f };
+				float lookAim{ 0.0f }, eyes[2]{}, aside[2]{}, bend{ 0.0f }, lookStep{ 0.0f }, lookFor{ -1.0f };
+				StepCore::Q4 head{};
+				bool headKnown{ false };
+				int hands{ 0 }, frames{ 0 };
+			};
+			static CastAim::State s_state;
+			static Seen s_seen;
+			static std::chrono::steady_clock::time_point s_last{};
+			const auto now = std::chrono::steady_clock::now();
+			const float dt = std::clamp(std::chrono::duration<float>(now - s_last).count(), 0.0f, 0.1f);
+			const bool gap = now - s_last > std::chrono::milliseconds(500);
+			s_last = now;
+			const auto& cfg = GetConfig();
+			if (gap) {
+				s_state = {};
+				s_seen = {};
+			}
+			const bool was = s_state.Active();
+			const bool want[2]{ !req.poseBusy && (req.castHands & 1) != 0, !req.poseBusy && (req.castHands & 2) != 0 };
+			if (!was && !want[0] && !want[1]) return;
+
+			if (req.poseTaken || !req.playableRace) {
+				s_state = {};
+				s_seen = {};
+				return;
+			}
+			const float target[2]{ req.castAim, req.castAim };
+			s_state.Step(want, req.castDual, !req.isAttacking, target, dt, req.castLook, req.castAside, req.castQuick || req.poseBusy, req.poseBusy);
+			if (!s_state.Active()) {
+				static std::atomic_int s_logs{ 0 };
+				if (was && cfg.logDiagnostics && s_seen.frames > 0 && s_logs.fetch_add(1) < 150) {
+					for (int s = 0; s < 2; ++s) {
+						if (!(s_seen.hands & (1 << s))) continue;
+						logger::info("Cast arm {}: {:.2f} s, furthest out {:.2f} at aim {:.0f}: arm {:.0f} -> {:.0f} deg, turned {:.0f}; back {:.0f}, lean {:.0f}; largest change in a frame {:.1f} deg",
+							s == 0 ? "left" : "right", s_seen.time, s_seen.furthest[s], s_seen.aim[s], s_seen.before[s], s_seen.after[s], s_seen.turn[s], s_seen.back, s_seen.lean, s_seen.step);
+					}
+					for (int s = 0; s < 2; ++s) {
+						if (s_seen.staff[s]) logger::info("Cast staff {}: at most {:.0f} deg above or below the aim and {:.0f} to the side", s == 0 ? "left" : "right", s_seen.high[s], s_seen.side[s]);
+					}
+					if (s_seen.lookFor >= 0.0f) {
+						logger::info("Cast head: at aim {:.0f} deg up the eyes {:.0f} -> {:.0f} up, {:.0f} -> {:.0f} to the left, bent {:.0f} back against the chest; at most {:.1f} deg in a frame",
+							s_seen.lookAim, s_seen.eyes[0], s_seen.eyes[1], s_seen.aside[0], s_seen.aside[1], s_seen.bend, s_seen.lookStep);
+					}
+				}
+				s_seen = {};
+				return;
+			}
+
+			SkeletonInfo sk{};
+			if (masks.isFirstPerson || !GetSkeletonInfo(ctx, numBones, sk) || !sk.parents) return;
+			const CastAim::Bones bones = CastBones(masks, sk, numBones, req);
+			static std::atomic_bool s_missing{ false };
+			if (!bones.Valid()) {
+				if (!s_missing.exchange(true)) logger::info("Cast arm: this skeleton has no such arm or spine bones, left as it is");
+				return;
+			}
+			thread_local std::vector<StepCore::Bone> tl_bones, tl_rest;
+			ReadBones(pose, numBones, tl_bones);
+			const int turned[]{ bones.spine[0], bones.spine[1], bones.spine[2], bones.neck, bones.head, bones.arm[0].clavicle, bones.arm[0].upper, bones.arm[0].hand, bones.arm[0].pauldron,
+				bones.arm[1].clavicle, bones.arm[1].upper, bones.arm[1].hand, bones.arm[1].pauldron };
+			for (const int i : turned) {
+				if (i > 0 && !IsValidPoseTransform(pose[i])) return;
+			}
+			CastAim::Input in{};
+			in.strength = std::clamp(cfg.castArmAimStrength * 0.01f, 0.0f, 1.0f);
+			in.inPose = req.isMounted ? (cfg.mountedCasting && req.isCastingMounted ? MountedAimPitch(req) / CastAim::kDeg : 0.0f) : req.castGraphPitch;
+			if (RestBones(sk, numBones, tl_rest)) in.rest = tl_rest.data();
+			CastAim::Result r{};
+			if (!CastAim::Apply(tl_bones.data(), bones, s_state, in, r)) return;
+			for (const int i : turned) {
+				if (i <= 0) continue;
+				const auto& q = tl_bones[i].q;
+				if (!std::isfinite(q.x) || !std::isfinite(q.y) || !std::isfinite(q.z) || !std::isfinite(q.w)) return;
+			}
+			for (const int i : turned) {
+				if (i <= 0) continue;
+				const auto& q = tl_bones[i].q;
+				auto& out = pose[i].rotation.vec.quad.m128_f32;
+				out[0] = q.x;
+				out[1] = q.y;
+				out[2] = q.z;
+				out[3] = q.w;
+			}
+			if (!cfg.logDiagnostics) return;
+			s_seen.time += dt;
+			if (s_state.eyes > 0.0f) {
+				const StepCore::Q4 head = s_state.headShown;
+				if (s_seen.headKnown) s_seen.lookStep = std::max(s_seen.lookStep, 2.0f * std::acos(std::min(1.0f, std::abs(StepCore::QDot(head, s_seen.head)))) / CastAim::kDeg);
+				s_seen.head = head;
+				s_seen.headKnown = true;
+				if (s_state.eyes >= 1.0f && std::abs(s_state.look[0]) >= s_seen.lookFor) {
+					s_seen.lookFor = std::abs(s_state.look[0]);
+					s_seen.lookAim = s_state.look[0];
+					s_seen.bend = r.bend[1];
+					for (int k = 0; k < 2; ++k) {
+						s_seen.eyes[k] = r.eyes[k];
+						s_seen.aside[k] = r.eyesAside[k];
+					}
+				}
+			}
+			for (int s = 0; s < 2; ++s) {
+				const float turn = r.turn[s] * s_state.Weight(s);
+				if (s_seen.frames > 0) s_seen.step = std::max(s_seen.step, std::abs(turn - s_seen.last[s]));
+				s_seen.last[s] = turn;
+				if (!want[s]) continue;
+				s_seen.hands |= 1 << s;
+				if (bones.staff[s] > 0 && s_state.ramp[s] >= 1.0f) {
+					s_seen.staff[s] = true;
+					s_seen.high[s] = std::max(s_seen.high[s], std::abs(r.points[s][0] - s_state.aim[s]));
+					s_seen.side[s] = std::max(s_seen.side[s], std::abs(r.points[s][1]));
+				}
+				if (r.out[s] < s_seen.furthest[s]) continue;
+				s_seen.furthest[s] = r.out[s];
+				s_seen.before[s] = r.before[s];
+				s_seen.after[s] = r.after[s];
+				s_seen.aim[s] = s_state.aim[s];
+				s_seen.turn[s] = turn;
+				s_seen.back = r.back;
+				s_seen.lean = r.lean;
+			}
+			++s_seen.frames;
+		}
+
 		struct LungeRecovery
 		{
 			bool pending{ false }, active{ false }, legs{ false };
@@ -1068,6 +1344,7 @@ namespace VPC::PoseEngine
 		};
 		BashCapture g_bashShown[2];
 		BashCapture g_blockIdle[2];
+		float g_airGuardW = 0.0f;
 
 		void CaptureGuardPose(bool firstPerson, const std::string& clipLower, const RE::hkQsTransform* pose, std::int32_t numBones)
 		{
@@ -1469,6 +1746,7 @@ namespace VPC::PoseEngine
 				bool redraw{ false };
 				float out{ 1.0f };
 				float legs{ 0.0f };
+				float swim{ 0.0f };
 				float time{ 0.0f };
 				float sourceAge{ 0.0f };
 				float drawFor{ -1.0f };
@@ -1488,6 +1766,7 @@ namespace VPC::PoseEngine
 			const auto now = std::chrono::steady_clock::now();
 			const float el = std::chrono::duration<float>(now - b.at).count();
 			const bool still = !masks.isFirstPerson && b.clip != 2 && !req.isMoving && !req.isSprinting && !req.isInAir && !req.isMounted && !req.isSwimming;
+			const bool swims = !masks.isFirstPerson && b.clip != 2 && !req.isMounted && (req.isSwimming || req.swimLook);
 			const auto takeSource = [&] {
 				const auto& g = g_guard[view];
 				s.source.clear();
@@ -1499,6 +1778,7 @@ namespace VPC::PoseEngine
 				s.serial = b.serial;
 				s.done = false;
 				s.legs = still ? 1.0f : 0.0f;
+				s.swim = swims ? 1.0f : 0.0f;
 				s.last = now;
 				takeSource();
 			}
@@ -1506,7 +1786,8 @@ namespace VPC::PoseEngine
 			s.last = now;
 			s.sourceAge += dt;
 			s.legs = std::clamp(s.legs + (still ? dt : -dt) / 0.18f, 0.0f, 1.0f);
-			float w = 1.0f;
+			s.swim = std::clamp(s.swim + (swims ? dt : -dt) / 0.18f, 0.0f, 1.0f);
+			float w = 1.0f, upright = 1.0f;
 			if (b.leave == BowLowerRequest::Leave::kRedraw) {
 				if (!s.redraw) {
 					s.redraw = true;
@@ -1523,6 +1804,8 @@ namespace VPC::PoseEngine
 				s.time = b.curve.At(el);
 				const float length = b.curve.Length(), end = std::min(0.30f, length);
 				w = 1.0f - Smooth01((el - (length - end)) / end);
+				const float lie = std::min(0.45f, length);
+				upright = 1.0f - Smooth01((el - (length - lie)) / lie);
 				if (b.leave == BowLowerRequest::Leave::kFade) s.out -= dt / 0.20f;
 				if (el >= length) s.out = 0.0f;
 			}
@@ -1547,10 +1830,31 @@ namespace VPC::PoseEngine
 			const float legs = Smooth01(s.legs);
 			w *= Smooth01(s.out);
 			BlendBowLower(tl_clip.data(), keep > 0.0f ? s.source.data() : nullptr, masks, keep, legs, w, pose, numBones);
+
+			const float swim = Smooth01(s.swim);
+			if (const float hold = s.sampled ? swim * upright * Smooth01(s.out) : 0.0f; hold > 0.0f) {
+				const bool src = std::ssize(s.source) == numBones;
+				for (const auto i : { masks.comIdx, masks.spineIdx[0] }) {
+					if (i <= 0 || i >= numBones || !IsValidPoseTransform(tl_clip[i]) || !IsValidPoseTransform(pose[i])) continue;
+					const bool from = src && IsValidPoseTransform(s.source[i]);
+					pose[i].rotation = SlerpQuat(pose[i].rotation, from ? SlerpQuat(tl_clip[i].rotation, s.source[i].rotation, keep) : tl_clip[i].rotation, hold);
+					if (i != masks.comIdx || !from) continue;
+					for (int k = 0; k < 3; ++k) pose[i].translation.quad.m128_f32[k] = std::lerp(pose[i].translation.quad.m128_f32[k], s.source[i].translation.quad.m128_f32[k], hold);
+				}
+			}
 			SkeletonInfo sk{};
 			if (s.sampled && !masks.isFirstPerson && b.clip != 2 && legs < 1.0f && GetSkeletonInfo(ctx, numBones, sk) && sk.parents) {
-				TurnBowLowerChest(tl_clip.data(), masks, sk, w * (1.0f - legs) * (1.0f - keep), pose, numBones);
+				TurnBowLowerChest(tl_clip.data(), masks, sk, w * (1.0f - legs) * (1.0f - swim) * (1.0f - keep), pose, numBones);
 			}
+		}
+
+		bool BowLowerPlaying()
+		{
+			if (g_bowLowerSerial.load(std::memory_order_relaxed) == 0) return false;
+			std::lock_guard lk(g_bowLowerMutex);
+			const auto& b = g_bowLower;
+			return b.leave == BowLowerRequest::Leave::kNo && b.curve.n > 0 &&
+				std::chrono::duration<float>(std::chrono::steady_clock::now() - b.at).count() < b.curve.Length() - 0.30f;
 		}
 
 		struct BowString
@@ -1882,6 +2186,10 @@ namespace VPC::PoseEngine
 		std::atomic<std::int64_t> g_runPhaseAt{ 0 };
 		std::mutex g_runPathMutex;
 		std::string g_runPath;
+
+		int RunHands(const std::string& lower) { return lower.find("crossbow") != std::string::npos ? 2 : lower.find("bow_") != std::string::npos ? 1 : 0; }
+		std::atomic_int g_handsNow{ 0 };
+		int g_runHands = -1;
 		std::atomic<float> g_gameSprintOffset{ 0.0f }, g_gameSprintPhase{ 0.0f };
 		std::atomic<std::int64_t> g_gameSprintPhaseAt{ 0 };
 
@@ -1919,6 +2227,8 @@ namespace VPC::PoseEngine
 				return q;
 			};
 			const RE::hkQuaternion root = pose[0].rotation;
+
+			const float lw = w * (1.0f - Smooth01((req.landReach - 0.3f) / 0.5f));
 			const std::int16_t com = masks.comIdx, sp0 = masks.spineIdx[0];
 			const bool comOk = com > 0 && com < numBones;
 			RE::hkQuaternion comTarget{};
@@ -1935,14 +2245,14 @@ namespace VPC::PoseEngine
 					s_held = true;
 				}
 				const RE::hkQuaternion heldLocal = MulQuat(conj(root), MulQuat(s_twist, comTarget));
-				pose[com].rotation = SlerpQuat(pose[com].rotation, heldLocal, w);
+				pose[com].rotation = SlerpQuat(pose[com].rotation, heldLocal, lw);
 				for (int k = 0; k < 3; ++k) {
 					auto& p = pose[com].translation.quad.m128_f32[k];
-					p = std::lerp(p, tl_f[com].translation.quad.m128_f32[k], 0.6f * w);
+					p = std::lerp(p, tl_f[com].translation.quad.m128_f32[k], 0.6f * lw);
 				}
 			}
 
-			SampleClipIntoPose(ctx, kFall, 0.0f, 0.6f * w, &masks.lowerBody, pose, numBones);
+			SampleClipIntoPose(ctx, kFall, 0.0f, 0.6f * lw, &masks.lowerBody, pose, numBones);
 
 			const RE::hkQuaternion comNow = comOk ? MulQuat(root, pose[com].rotation) : RE::hkQuaternion{};
 			const std::int32_t n = std::min<std::int32_t>(numBones, static_cast<std::int32_t>(masks.jumpTorso.size()));
@@ -2301,6 +2611,8 @@ namespace VPC::PoseEngine
 		}
 
 		std::atomic<std::int64_t> g_swingBackAt{ 0 };
+		std::atomic<float> g_swingTwist{ 180.0f };
+		std::atomic<std::int64_t> g_swingTwistAt{ 0 };
 
 		void WatchSwingBack(const ArmMath::V3 (&foot)[2], const ArmMath::Q4& chest, const ArmMath::Q4& sprint, float dt)
 		{
@@ -2317,8 +2629,11 @@ namespace VPC::PoseEngine
 				s_gap = gap;
 				s_back = false;
 			}
-			if (hit == 0 || s_back) return;
+			if (hit == 0) return;
 			const auto now = std::chrono::steady_clock::now();
+			g_swingTwist.store(std::abs(VerticalTwist(chest, sprint)) * 180.0f / kPi);
+			g_swingTwistAt.store(now.time_since_epoch().count());
+			if (s_back) return;
 			const float since = std::chrono::duration<float>(now - std::chrono::steady_clock::time_point(std::chrono::steady_clock::duration(hit))).count();
 			const float off = 2.0f * std::acos(std::min(1.0f, std::abs(Norm(Mul(sprint, Conj(chest))).w))) * 180.0f / kPi;
 			s_peak = std::max(s_peak, off);
@@ -2361,20 +2676,42 @@ namespace VPC::PoseEngine
 		struct LandStride
 		{
 			bool on{ false }, sprint{ false }, leaving{ false };
+			bool fast{ false };
 			float phase{ 0.0f }, length{ 0.6f }, weight{ 0.0f }, age{ 0.0f };
+			float joined{ -1.0f };
 			std::string path;
 		};
+		std::vector<RE::hkQsTransform> g_airShown;
+
+		struct LandClip
+		{
+			static constexpr const char* kPath = "Animations\\mt_jumpland.hkx";
+			float hold{ 0.05f }, over{ 0.25f };
+			bool on{ false };
+			float age{ 0.0f }, most{ 1.0f }, out{ 1.0f };
+		};
+		LandClip g_landClip;
 		LandStride g_landStride;
 
 		float Phase01(float p) { return p - std::floor(p); }
 		float PhaseGap(float p) { return Phase01(p + 0.5f) - 0.5f; }
 
-		bool GameRunPhase(float& phase)
+		bool GameRunPhase(float& phase, float* seen = nullptr)
 		{
 			const auto at = std::chrono::steady_clock::time_point(std::chrono::steady_clock::duration(g_runPhaseAt.load()));
 			const float since = std::chrono::duration<float>(std::chrono::steady_clock::now() - at).count();
+			if (seen) *seen = since;
 			if (g_runPhaseAt.load() == 0 || since > 2.0f) return false;
 			phase = Phase01(g_runPhase.load() + since / std::max(0.3f, g_runLength.load()));
+			return true;
+		}
+
+		bool GameSprintPhase(float& phase)
+		{
+			const auto at = std::chrono::steady_clock::time_point(std::chrono::steady_clock::duration(g_gameSprintPhaseAt.load()));
+			const float since = std::chrono::duration<float>(std::chrono::steady_clock::now() - at).count();
+			if (g_gameSprintPhaseAt.load() == 0 || since > 0.06f) return false;
+			phase = Phase01(g_gameSprintPhase.load() + since / 0.6f);
 			return true;
 		}
 
@@ -2389,41 +2726,86 @@ namespace VPC::PoseEngine
 			StrideFeet feet{};
 			bool have = false;
 			float game = 0.0f;
-			if (req.landRunOn) {
+			bool known = false;
+			const bool fast = !req.landRunOn && req.landSprint;
+			if (fast) known = GameSprintPhase(game);
+			if (req.landRunOn || fast) {
 				for (const char* src : kSprintLegClips) {
 					const auto* b = ClipReplacer::FindLoadedAnimation(ctx, src);
 					if (!b || !b->animation || b->animation->duration < 0.1f) continue;
 					have = FindStride(ctx, src, masks, sk, numBones, feet);
 					break;
 				}
-			} else if (GameRunPhase(game)) {
+			} else {
+				known = GameRunPhase(game);
 				std::string path;
 				{
 					std::lock_guard lk(g_runPathMutex);
-					path = g_runPath;
+
+					const int hands = g_handsNow.load();
+					if (g_runHands == hands) path = g_runPath;
+					else {
+						known = false;
+						if (hands > 0) path = hands == 1 ? "Animations\\Bow_RunForward.hkx" : "Animations\\CrossBow_RunForward.hkx";
+					}
 				}
 				have = !path.empty() && FindStride(ctx, path, masks, sk, numBones, feet);
 			}
 			if (!have) return;
-			bool left = true;
-			if (req.landRunOn) {
-				Xf l{}, r{};
-				if (ModelTransform(pose, numBones, sk.parents, masks.arm.lFoot, l) && ModelTransform(pose, numBones, sk.parents, masks.rFootIdx, r)) left = l.t.y >= r.t.y;
-			} else {
-				const float then = game + req.landIn / feet.length;
-				left = std::abs(PhaseGap(then - feet.left)) <= std::abs(PhaseGap(then - feet.right));
+			Xf l{}, r{};
+			if (!ModelTransform(pose, numBones, sk.parents, masks.arm.lFoot, l) || !ModelTransform(pose, numBones, sk.parents, masks.rFootIdx, r)) return;
+			bool left = l.t.y >= r.t.y;
+			float at = left ? feet.left : feet.right;
+			if (!req.landRunOn && g_landClip.on) {
+				constexpr int n = StrideFeet::kPhases;
+				float from[2]{}, off[2]{};
+				for (int q = 0; q < 2; ++q) {
+					float best = 1.0e9f;
+					for (int i = 0; i < n; ++i) {
+						const float apart = std::abs(feet.ahead[0][i] - feet.ahead[1][i]);
+						if (feet.high[q][i] < feet.high[1 - q][i] && apart < best) {
+							best = apart;
+							from[q] = Phase01(static_cast<float>(i) / n - (g_landClip.hold + 0.5f * g_landClip.over) / feet.length);
+						}
+					}
+					off[q] = known ? std::abs(PhaseGap(game - from[q])) : 0.0f;
+				}
+				left = off[0] <= off[1] + 0.15f;
+				at = from[left ? 0 : 1];
+			} else if (!req.landRunOn) {
+				constexpr int n = StrideFeet::kPhases;
+				const float shown[2]{ l.t.y, r.t.y };
+				float best = 1.0e9f;
+				for (int q = 0; q < 2; ++q) {
+					const float low = *std::min_element(std::begin(feet.high[q]), std::end(feet.high[q])), to = std::clamp(shown[q] + 8.0f, 8.0f, 24.0f), behind = std::max(0.0f, shown[1 - q] - shown[q]) * 1.5f;
+					for (int i = 0; i < n; ++i) {
+						const float ahead = feet.ahead[q][i];
+						if (feet.high[q][i] > low + 4.0f || ahead < 0.0f || ahead > 28.0f || feet.ahead[q][(i + 1) % n] >= ahead) continue;
+						const float phase = static_cast<float>(i) / n, gap = known ? PhaseGap(game - phase) * 12.0f : 0.0f;
+						const float cost = gap * gap + (ahead - to) * (ahead - to) + behind * behind;
+						if (cost < best) {
+							best = cost;
+							at = phase;
+							left = q == 0;
+						}
+					}
+				}
 			}
 			s.on = true;
 			s.sprint = req.landRunOn;
+			s.fast = fast;
 			s.leaving = false;
-			s.phase = left ? feet.left : feet.right;
+			s.phase = at;
 			s.length = feet.length;
 			s.weight = 1.0f;
 			s.age = 0.0f;
+			s.joined = -1.0f;
 			s.path = feet.path;
 			static int s_logs = 0;
 			if (GetConfig().logDiagnostics && s_logs++ < 60) {
-				logger::info("Landing stride: on the {} foot in {:.2f} s ({}, the game's run at {:.2f} then)", left ? "left" : "right", req.landIn, s.sprint ? "sprint" : "run", s.sprint ? -1.0f : Phase01(game + req.landIn / feet.length));
+				const int k = static_cast<int>(s.phase * StrideFeet::kPhases) % StrideFeet::kPhases;
+				logger::info("Landing stride: on the {} foot at {:.2f} ({}, the game's run at {:.2f}), feet L {:.0f}/{:.0f} R {:.0f}/{:.0f}, there L {:.0f}/{:.0f} R {:.0f}/{:.0f}", left ? "left" : "right", s.phase,
+					s.sprint ? "sprint" : fast ? "sprint, no attack" : "run", known ? game : -1.0f, l.t.y, l.t.z, r.t.y, r.t.z, feet.ahead[0][k], feet.high[0][k], feet.ahead[1][k], feet.high[1][k]);
 			}
 		}
 
@@ -2431,28 +2813,41 @@ namespace VPC::PoseEngine
 		{
 			using namespace ArmMath;
 			static bool s_tried = false;
+			static std::chrono::steady_clock::time_point s_last{};
 			if (masks.isFirstPerson) return;
-			if (!req.isInAir) {
+			const auto now = std::chrono::steady_clock::now();
+			const float dt = std::clamp(std::chrono::duration<float>(now - s_last).count(), 0.0f, 0.1f);
+			s_last = now;
+			if (!req.isInAir || req.landHold) {
 				s_tried = false;
 				return;
-			}
-			if (req.landReach <= 0.001f) {
-				g_landStride.on = false;
-				return;
-			}
-			if (!s_tried) {
-				s_tried = true;
-				g_landStride.on = false;
-				if (req.landStride) StartLandStride(ctx, req, masks, pose, numBones);
 			}
 			thread_local std::vector<std::uint8_t> tl_mask;
 			tl_mask = masks.lowerBody;
 			if (masks.comIdx > 0 && masks.comIdx < std::ssize(tl_mask)) tl_mask[masks.comIdx] = 1;
-			const auto& s = g_landStride;
-			if (!s.on) {
-				SampleClipIntoPose(ctx, "Animations\\mt_jump.hkx", 0.82f, req.landReach, &tl_mask, pose, numBones);
+			const bool run = req.landSlideRun && req.landReach > 0.001f && req.landSlide > 0.001f;
+			if ((req.landSlide >= 0.999f && !run) || req.landReach <= 0.001f) {
+				if (g_landStride.age <= 0.0f || g_landStride.sprint) g_landStride.on = false;
+				if (req.landReach <= 0.001f && !g_landStride.on) s_tried = false;
+				if (req.landSlide > 0.001f) SampleClipIntoPose(ctx, "Animations\\mt_jump.hkx", 0.82f, req.landSlide, &tl_mask, pose, numBones);
 				return;
 			}
+			auto& s = g_landStride;
+			if (!s_tried) {
+				s_tried = true;
+				s.on = false;
+				if (req.landStride && req.landRunOn) StartLandStride(ctx, req, masks, pose, numBones);
+			}
+			if (!s.on || !s.sprint) {
+				SampleClipIntoPose(ctx, "Animations\\mt_jump.hkx", 0.82f, std::max(req.landReach, req.landSlide), &tl_mask, pose, numBones);
+				if (!run) s.on = false;
+				else if (!s.on && req.landStride && std::ssize(g_airShown) == numBones) StartLandStride(ctx, req, masks, g_airShown.data(), numBones);
+				if (!s.on) return;
+				s.phase = Phase01(s.phase + dt * std::max(req.landSlide, 0.5f) / s.length);
+				SampleClipIntoPose(ctx, s.path, s.phase * s.length, req.landSlide * req.landReach, &tl_mask, pose, numBones);
+				return;
+			}
+			if (run) s.phase = Phase01(s.phase + dt * req.landSlide / s.length);
 			const std::int16_t s0 = masks.spineIdx[0], s1 = masks.spineIdx[1], s2 = masks.spineIdx[2];
 			SkeletonInfo sk{};
 			Xf spine[3]{}, rest{};
@@ -2470,19 +2865,22 @@ namespace VPC::PoseEngine
 				return;
 			}
 			SampleClipIntoPose(ctx, s.path, s.phase * s.length, req.landReach, &tl_mask, pose, numBones);
+			if (req.landSlide > 0.001f && !run) SampleClipIntoPose(ctx, "Animations\\mt_jump.hkx", 0.82f, req.landSlide, &tl_mask, pose, numBones);
 		}
 
 		void ApplyLandStride(const RE::hkbContext& ctx, const ActorPoseRequest& req, const BoneMaskCache& masks, float dt, std::vector<RE::hkQsTransform>& root, std::int32_t numBones)
 		{
 			auto& s = g_landStride;
-			if (!s.on || s.sprint || req.isInAir) return;
-			float game = 0.0f;
-			const bool known = GameRunPhase(game);
+			if (!s.on || s.sprint || (req.isInAir && s.age <= 0.0f)) return;
+			float game = 0.0f, seen = 0.0f;
+			const bool known = s.fast ? GameSprintPhase(game) : GameRunPhase(game, &seen);
 			const float gap = known ? PhaseGap(game - s.phase) : 0.0f;
-			if (s.age > 0.0f) s.phase = Phase01(s.phase + dt * std::clamp(1.0f / s.length + gap / 0.14f, 0.45f / s.length, 1.7f / s.length));
+			s.phase = Phase01(s.phase + dt / s.length * std::clamp(1.0f + gap / 0.30f, 0.85f, 1.2f));
 			s.age += std::max(dt, 0.001f);
-			const bool sprint = std::chrono::steady_clock::now() - std::chrono::steady_clock::time_point(std::chrono::steady_clock::duration(g_gameSprintPhaseAt.load())) < std::chrono::milliseconds(60);
-			if (!known || !req.isMoving || req.isAttacking || req.isBlocking || req.dodgeActive || sprint || s.age > 0.8f || (s.age > 0.25f && std::abs(gap) < 0.03f)) s.leaving = true;
+			const bool joined = (known || !s.fast) && s.age > 0.25f && std::abs(gap) < 0.03f;
+			if (joined && s.joined < 0.0f) s.joined = s.age;
+			const bool sprint = !s.fast && std::chrono::steady_clock::now() - std::chrono::steady_clock::time_point(std::chrono::steady_clock::duration(g_gameSprintPhaseAt.load())) < std::chrono::milliseconds(60);
+			if ((!known && s.age > 0.4f) || !req.landMoves || req.isAttacking || req.isBlocking || req.dodgeActive || sprint || s.age > 2.0f || (s.age > 0.3f && seen > 0.2f && !req.inJumpState) || joined) s.leaving = true;
 			if (s.leaving) s.weight = std::max(0.0f, s.weight - dt / 0.15f);
 			if (s.weight <= 0.0f) {
 				s.on = false;
@@ -2491,7 +2889,27 @@ namespace VPC::PoseEngine
 			thread_local std::vector<std::uint8_t> tl_mask;
 			tl_mask = masks.lowerBody;
 			if (masks.comIdx > 0 && masks.comIdx < std::ssize(tl_mask)) tl_mask[masks.comIdx] = 1;
-			SampleClipIntoPose(ctx, s.path, s.phase * s.length, s.weight * s.weight * (3.0f - 2.0f * s.weight), &tl_mask, root.data(), numBones);
+			const float share = s.weight * s.weight * (3.0f - 2.0f * s.weight);
+			SampleClipIntoPose(ctx, s.path, s.phase * s.length, share, &tl_mask, root.data(), numBones);
+		}
+
+		void ApplyLandClip(const RE::hkbContext& ctx, const ActorPoseRequest& req, const BoneMaskCache& masks, float dt, std::vector<RE::hkQsTransform>& root, std::int32_t numBones)
+		{
+			auto& c = g_landClip;
+			if (!c.on) return;
+			const float along = Smooth01((c.age - c.hold) / c.over);
+			c.age += dt;
+			if (req.isInAir || req.isAttacking || req.isBlocking || req.dodgeActive) c.out = std::max(0.0f, c.out - dt / 0.10f);
+			if (along >= 1.0f || c.out <= 0.0f) {
+				c.on = false;
+				return;
+			}
+			thread_local std::vector<std::uint8_t> tl_mask;
+			tl_mask = masks.lowerBody;
+			for (const std::int16_t b : { masks.comIdx, masks.spineIdx[0], masks.spineIdx[1], masks.spineIdx[2], masks.neckIdx, masks.headIdx }) {
+				if (b > 0 && b < std::ssize(tl_mask)) tl_mask[b] = 1;
+			}
+			SampleClipIntoPose(ctx, LandClip::kPath, c.age, c.most * c.out * (1.0f - along), &tl_mask, root.data(), numBones);
 		}
 
 		float LandHard(float impact)
@@ -2499,31 +2917,75 @@ namespace VPC::PoseEngine
 			return Smooth01((impact - 0.9f) / 0.1f);
 		}
 
+		bool g_landFading{ false }, g_landRebase{ false };
+
+		bool WholeLanding(const ActorPoseRequest& req)
+		{
+			return req.landWhole && !(g_airGuardW > 0.5f) && !(g_sprintLegsShare > 0.5f) && !(g_bashLegs > 0.5f);
+		}
+
+		bool g_wholeCut{ false };
+		std::uint32_t g_wholeToken{ 0 };
+
 		void ApplySoftLanding(const RE::hkbContext& ctx, const ActorPoseRequest& req, const BoneMaskCache& masks, RE::hkQsTransform* pose, std::int32_t numBones)
 		{
 			static float s_share = 0.0f;
 			static std::chrono::steady_clock::time_point s_last{};
+			static std::uint32_t s_token = 0;
+			static bool s_cut = false;
 			const auto now = std::chrono::steady_clock::now();
 			const float dt = std::clamp(std::chrono::duration<float>(now - s_last).count(), 0.0f, 0.1f);
 			if (now - s_last > std::chrono::milliseconds(200)) s_share = 0.0f;
 			s_last = now;
+			const bool ground = !req.isInAir || req.landHold;
+			const bool first = ground && req.softLandToken != s_token;
+			if (first) {
+				s_cut = g_wholeCut = WholeLanding(req);
+				g_wholeToken = req.softLandToken;
+				g_landClip = {};
+				g_landClip.on = s_cut && req.landMoves && !req.landRunOn && !req.isInAir && ClipReplacer::FindLoadedAnimation(ctx, LandClip::kPath);
+				if (req.landSprint) {
+					g_landClip.hold = 0.02f;
+					g_landClip.over = 0.20f;
+				}
+				g_landClip.most = std::clamp(-req.landSink / 300.0f, 0.35f, 1.0f);
+				if (!(g_landStride.on && g_landStride.sprint)) {
+					g_landStride.on = false;
+
+					if (req.softLanding && req.landStride && !req.landSprint && req.landMoves && !req.isInAir && !req.isAttacking && !req.isBlocking && std::ssize(g_airShown) == numBones) StartLandStride(ctx, req, masks, g_airShown.data(), numBones);
+				}
+			}
+			else if (!ground || !req.landWhole) s_cut = false;
+			s_token = req.softLandToken;
 			float want = 0.0f;
-			if (req.softLanding && !req.isInAir && !req.dodgeActive && !req.poseBusy) {
+			if (req.softLanding && ground && !req.dodgeActive && !req.poseBusy) {
 				const float hard = LandHard(req.landImpact);
 				want = 1.0f - hard * (1.0f - Smooth01(req.landAge / 0.45f) * (1.0f - hard));
 			}
-			if (s_share <= 0.0f && want <= 0.0f) return;
+			if (s_share <= 0.0f && want <= 0.0f) {
+				if (g_landStride.age > 0.0f) g_landStride.on = false;
+				return;
+			}
 			thread_local std::vector<RE::hkQsTransform> tl_root;
 			if (!GetRootPose(tl_root, numBones)) {
 				s_share = 0.0f;
 				return;
 			}
 			ApplyLandStride(ctx, req, masks, dt, tl_root, numBones);
-			s_share = std::clamp(s_share + std::clamp(want - s_share, -dt / (req.isInAir ? 0.10f : 0.25f), dt / 0.08f), 0.0f, 1.0f);
+			ApplyLandClip(ctx, req, masks, dt, tl_root, numBones);
+			s_share = std::clamp(s_share + std::clamp(want - s_share, -dt / (ground ? 0.25f : 0.10f), dt / 0.08f), 0.0f, 1.0f);
+
+			if (s_cut && want >= 0.999f && (first || g_landFading)) {
+				if (!first && s_share < 0.999f) g_landRebase = true;
+				s_share = 1.0f;
+				s_cut = false;
+			}
 			MixPose(masks, pose, tl_root, numBones, s_share);
 		}
 
-		void ApplyLandingFade(const ActorPoseRequest& req, const BoneMaskCache& masks, RE::hkQsTransform* pose, std::int32_t numBones)
+		void SetModelTurn(RE::hkQsTransform* pose, std::int32_t numBones, const SkeletonInfo& sk, std::int16_t bone, const ArmMath::Q4& q);
+
+		void ApplyLandingFade(const RE::hkbContext& ctx, const ActorPoseRequest& req, const BoneMaskCache& masks, RE::hkQsTransform* pose, std::int32_t numBones)
 		{
 			using namespace ArmMath;
 			struct Off
@@ -2532,45 +2994,102 @@ namespace VPC::PoseEngine
 				V3 t{};
 				bool on{ false };
 			};
-			static std::vector<RE::hkQsTransform> s_air;
+			static std::vector<RE::hkQsTransform> s_air, s_from;
 			static std::vector<Off> s_off;
 			static std::chrono::steady_clock::time_point s_airAt{}, s_start{};
 			static std::uint32_t s_token = 0;
 			static bool s_fading = false;
 			static float s_legs = 0.0f, s_time = 0.24f;
+
+			static bool s_whole = false;
+			static std::vector<RE::hkQsTransform> s_shown;
+
+			static bool s_bash = false;
+			static Q4 s_turn[3]{};
+			const std::int16_t upper[3]{ masks.spineIdx[2], masks.neckIdx, masks.headIdx };
+			SkeletonInfo sk{};
+			const auto turns = [&](const RE::hkQsTransform* from, Q4 (&to)[3]) {
+				for (int i = 0; i < 3; ++i) {
+					Xf x{};
+					if (upper[i] <= 0 || upper[i] >= numBones || !ModelTransform(from, numBones, sk.parents, upper[i], x)) return false;
+					to[i] = x.q;
+				}
+				return true;
+			};
 			const auto now = std::chrono::steady_clock::now();
-			if (req.isInAir) {
+			const auto keepAir = [&] {
 				s_air.assign(pose, pose + numBones);
+				g_airShown = s_air;
 				s_airAt = now;
+			};
+			if (req.isInAir) {
 				s_token = req.softLandToken;
-				s_fading = false;
-				return;
+
+				if (!s_fading || req.dodgeActive || now - s_start >= std::chrono::milliseconds(240)) {
+					s_fading = g_landFading = false;
+					keepAir();
+					return;
+				}
 			}
 			const auto lower = [&](std::int32_t i) { return i == masks.comIdx || (i < std::ssize(masks.lowerBody) && masks.lowerBody[i]); };
-			if (req.softLandToken != s_token) {
+			const bool rebase = std::exchange(g_landRebase, false) && s_fading && s_whole && std::ssize(s_shown) == numBones;
+			if (rebase) {
+				s_air = s_shown;
+				s_airAt = now;
+			}
+			if (req.softLandToken != s_token || rebase) {
 				s_token = req.softLandToken;
 				s_fading = now - s_airAt < std::chrono::milliseconds(150) && std::ssize(s_air) == numBones && !req.dodgeActive && !req.poseBusy;
 				s_start = now;
+				if (s_fading) s_from = s_air;
+				s_whole = s_fading && (g_wholeToken == req.softLandToken ? g_wholeCut : WholeLanding(req));
+				g_landFading = s_fading;
 				const bool stride = g_landStride.on;
 				const float hips = s_fading && masks.comIdx > 0 && masks.comIdx < numBones ? s_air[masks.comIdx].translation.quad.m128_f32[2] : 0.0f;
-				s_legs = stride || g_sprintLegsShare > 0.5f ? 1.0f : std::max(1.0f - LandHard(req.landImpact), std::clamp((hips - 55.0f) / 12.0f, 0.0f, 1.0f));
-				s_time = stride ? 0.20f : 0.24f;
+				s_legs = stride || g_sprintLegsShare > 0.5f || g_bashLegs > 0.5f ? 1.0f : std::max(1.0f - LandHard(req.landImpact), std::clamp((hips - 55.0f) / 12.0f, 0.0f, 1.0f));
+				s_time = g_landClip.on ? (req.landSprint ? 0.12f : 0.14f) : stride ? 0.20f : 0.24f;
+				if (Xf l{}, r{}; s_fading && !(g_airGuardW > 0.5f) && masks.arm.lFoot > 0 && masks.rFootIdx > 0 && GetSkeletonInfo(ctx, numBones, sk) && sk.parents &&
+					ModelTransform(s_air.data(), numBones, sk.parents, masks.arm.lFoot, l) && ModelTransform(s_air.data(), numBones, sk.parents, masks.rFootIdx, r)) {
+					const float foot = std::min(l.t.z, r.t.z);
+					const bool tucked = foot > 18.0f && s_legs >= 1.0f;
+					if (tucked) s_time = 0.18f;
+					static int s_logs = 0;
+					if (GetConfig().logDiagnostics && !rebase && s_logs++ < 100) {
+						logger::info("Landing legs: lower foot {:.0f}, hips {:.0f} high at the touchdown, down in {:.2f} s{}{}", foot, hips, s_time, tucked ? " (still tucked)" : "", s_whole ? ", one fade" : "");
+					}
+				}
 				s_off.assign(numBones, Off{});
+				s_bash = false;
+				if (s_fading && g_airGuardW > 0.5f && now - std::max(g_bashShown[0].at, g_bashShown[1].at) < std::chrono::milliseconds(400) && GetSkeletonInfo(ctx, numBones, sk) && sk.parents) {
+					Q4 air[3]{}, ground[3]{};
+					s_bash = turns(s_air.data(), air) && turns(pose, ground);
+					for (int i = 0; s_bash && i < 3; ++i) s_turn[i] = Norm(Mul(air[i], Conj(ground[i])));
+					static int s_logs = 0;
+					if (s_bash && GetConfig().logDiagnostics && s_logs++ < 40) {
+						const auto deg = [](const Q4& q) { return 2.0f * std::acos(std::min(1.0f, std::abs(q.w))) * 57.3f; };
+						logger::info("Landing in a bash: chest and head go on from the air ({:.0f} and {:.0f} deg off in that frame)", deg(s_turn[0]), deg(s_turn[2]));
+					}
+				}
 				const bool swing = req.isAttacking && !IsGuardOrBash(req);
 				for (std::int32_t i = 1; s_fading && i < numBones && i < std::ssize(masks.validBoneMask); ++i) {
-					if (lower(i) || !masks.validBoneMask[i] || i == masks.camControlIdx || !IsValidPoseTransform(s_air[i]) || !IsValidPoseTransform(pose[i])) continue;
+					if ((lower(i) && !s_whole) || !masks.validBoneMask[i] || i == masks.camControlIdx || !IsValidPoseTransform(s_air[i]) || !IsValidPoseTransform(pose[i])) continue;
 					if (swing && i != masks.spineIdx[0] && i != masks.spineIdx[1] && i != masks.spineIdx[2] && i != masks.neckIdx && i != masks.headIdx) continue;
 					const auto &a = s_air[i].translation.quad.m128_f32, &g = pose[i].translation.quad.m128_f32;
 					s_off[i] = { Norm(Mul(LoadQ(s_air[i].rotation), Conj(LoadQ(pose[i].rotation)))), { a[0] - g[0], a[1] - g[1], a[2] - g[2] }, true };
 				}
 			}
-			if (!s_fading) return;
-			const float t = std::chrono::duration<float>(now - s_start).count(), u = t / s_time, v = t / 0.24f;
-			if ((u >= 1.0f && v >= 1.0f) || req.dodgeActive || std::ssize(s_air) != numBones || std::ssize(s_off) != numBones) {
-				s_fading = false;
+			if (!s_fading) {
+				if (req.inJumpState) keepAir();
 				return;
 			}
-			if (u < 1.0f && s_legs > 0.0f) MixPose(masks, pose, s_air, numBones, (1.0f - u) * (1.0f - u) * s_legs, true);
+			const float t = std::chrono::duration<float>(now - s_start).count(), u = t / s_time, v = t / (s_whole && s_time < 0.19f ? s_time : 0.24f);
+			if ((u >= 1.0f && v >= 1.0f) || req.dodgeActive || std::ssize(s_from) != numBones || std::ssize(s_off) != numBones) {
+				s_fading = g_landFading = false;
+				return;
+			}
+			Q4 keep[3]{};
+			const bool bash = s_bash && GetSkeletonInfo(ctx, numBones, sk) && sk.parents && turns(pose, keep);
+			if (u < 1.0f && s_legs > 0.0f && !s_whole) MixPose(masks, pose, s_from, numBones, (1.0f - u) * (1.0f - u) * s_legs, true);
 			const float w = v < 1.0f ? (1.0f - v) * (1.0f - v) * (1.0f + 2.0f * v) : 0.0f;
 			for (std::int32_t i = 1; w > 0.0f && i < numBones; ++i) {
 				if (!s_off[i].on || !IsValidPoseTransform(pose[i])) continue;
@@ -2580,6 +3099,19 @@ namespace VPC::PoseEngine
 				p[1] += s_off[i].t.y * w;
 				p[2] += s_off[i].t.z * w;
 			}
+			if (s_whole) s_shown.assign(pose, pose + numBones);
+			if (req.isInAir) keepAir();
+			Q4 is[3]{};
+			if (!bash || !turns(pose, is)) return;
+			for (int i = 0; i < 3; ++i) keep[i] = Norm(Mul(Slerp(Q4{}, s_turn[i], w), keep[i]));
+			const Q4 off = Norm(Mul(keep[0], Conj(is[0])));
+			Xf low[2]{};
+			for (int i = 0; i < 2; ++i) {
+				const std::int16_t b = masks.spineIdx[i];
+				if (b <= 0 || b >= numBones || !ModelTransform(pose, numBones, sk.parents, b, low[i])) return;
+			}
+			for (int i = 0; i < 2; ++i) SetModelTurn(pose, numBones, sk, masks.spineIdx[i], Norm(Mul(Slerp(Q4{}, off, (i + 1) / 3.0f), low[i].q)));
+			for (int i = 0; i < 3; ++i) SetModelTurn(pose, numBones, sk, upper[i], keep[i]);
 		}
 
 		void TracePose(const RE::hkbContext& ctx, const ActorPoseRequest& req, const BoneMaskCache& masks, const RE::hkQsTransform* pose, std::int32_t numBones)
@@ -2625,6 +3157,160 @@ namespace VPC::PoseEngine
 				2.0f * std::acos(std::min(1.0f, std::abs(lean.w))) * 57.3f, yaw * 57.3f, WrapPi(VerticalTwist(head.q, headRest.q)) * 57.3f);
 			const float since = std::chrono::duration<float>(now - (s_jump && !req.isInAir ? s_landed : s_start)).count();
 			if ((!req.isInAir && since > (s_jump ? 0.8f : 1.3f)) || s_text.size() > 1800) finish();
+		}
+
+		void ApplyJumpSteady(const RE::hkbContext& ctx, RE::Actor* actor, const ActorPoseRequest& req, const BoneMaskCache& masks, RE::hkQsTransform* pose, std::int32_t numBones)
+		{
+			using namespace ArmMath;
+			struct Bone
+			{
+				Q4 q{};
+				V3 turn{}, off{}, offSpeed{};
+				bool on{ false };
+				int snaps{ 0 };
+			};
+			static std::vector<Bone> s_bones;
+			static V3 s_hips{}, s_hipsMove{}, s_hipsOff{}, s_hipsOffSpeed{};
+			static bool s_hipsSnapped = false;
+			static std::chrono::steady_clock::time_point s_last{};
+			static float s_since = 10.0f, s_down = 10.0f;
+			const auto now = std::chrono::steady_clock::now();
+			const float gap = std::chrono::duration<float>(now - s_last).count();
+			if (gap < 0.002f) return;
+			s_last = now;
+			const std::int16_t com = masks.comIdx;
+			const auto& cfg = GetConfig();
+			if (!cfg.enabled || !cfg.jumpOverhaulEnabled || !cfg.landingFix || !req.playableRace || req.isMounted || req.isSwimming || gap > 0.12f ||
+				com <= 0 || com >= numBones || !IsValidPoseTransform(pose[com])) {
+				s_bones.clear();
+				s_since = 10.0f;
+				return;
+			}
+			const bool jump = req.isInAir || req.inJumpState || Movement::SecondsSinceJumpAsked() < 0.35f;
+			s_since = jump ? 0.0f : s_since + gap;
+
+			static float s_airFor = 0.0f;
+			s_airFor = req.isInAir ? s_airFor + gap : 0.0f;
+			const bool dropped = req.isInAir && s_down < 1.2f && s_down > 0.0f && s_airFor < 0.12f && Movement::SecondsSinceJumpAsked() > s_airFor + 0.30f;
+			s_down = req.isInAir && !dropped ? 0.0f : s_down + gap;
+			const bool fresh = std::ssize(s_bones) != numBones;
+			if (fresh) s_bones.assign(numBones, Bone{});
+			const float frames = std::clamp(gap * 60.0f, 0.25f, 6.0f);
+			const auto vec = [](Q4 q) {
+				if (q.w < 0.0f) q = { -q.x, -q.y, -q.z, -q.w };
+				const float s = std::sqrt(q.x * q.x + q.y * q.y + q.z * q.z);
+				return s < 1e-6f ? V3{} : Scale(V3{ q.x / s, q.y / s, q.z / s }, 2.0f * std::atan2(s, q.w));
+			};
+			const auto turnOf = [](const V3& v) {
+				const float l = Len(v);
+				return l < 1e-6f ? Q4{} : AxisAngle(Scale(v, 1.0f / l), l);
+			};
+			const auto most = [](const V3& v, float limit) {
+				const float l = Len(v);
+				return l > limit ? Scale(v, limit / l) : v;
+			};
+
+			constexpr float kDamp = 22.0f, kDeg = 3.14159265f / 180.0f;
+			const float decay = std::exp(-kDamp * gap);
+			const auto runOut = [&](V3& off, V3& speed) {
+				const V3 j = Add(speed, Scale(off, kDamp));
+				off = Scale(Add(off, Scale(j, gap)), decay);
+				speed = Scale(Sub(speed, Scale(j, kDamp * gap)), decay);
+			};
+
+			const bool around = req.isInAir || req.inJumpState || s_down < 0.3f || Movement::SecondsSinceJumpAsked() < 0.35f;
+			const bool watch = !fresh && around && s_since < 0.8f && !(req.isAttacking && !req.isBlocking) && !req.dodgeActive && !req.poseBusy;
+			const float room = std::max(1.0f, frames), ahead = std::min(frames, 2.0f);
+			float worst = 0.0f, hop = 0.0f;
+			std::int32_t which = -1;
+
+			SkeletonInfo sk{};
+			Xf look[2]{};
+			const std::int16_t lookers[2]{ masks.neckIdx, masks.headIdx };
+			const bool looks = lookers[0] > 0 && lookers[0] < numBones && lookers[1] > lookers[0] && lookers[1] < numBones && GetSkeletonInfo(ctx, numBones, sk) && sk.parents &&
+				ModelTransform(pose, numBones, sk.parents, lookers[0], look[0]) && ModelTransform(pose, numBones, sk.parents, lookers[1], look[1]);
+			bool moved = false;
+			int snaps = 0;
+			for (std::int32_t i = 1; i < numBones; ++i) {
+				Bone& b = s_bones[i];
+				if (i >= std::ssize(masks.validBoneMask) || !masks.validBoneMask[i] || i == masks.camControlIdx || !IsValidPoseTransform(pose[i])) {
+					b = {};
+					continue;
+				}
+				const int looker = i == lookers[0] ? 0 : i == lookers[1] ? 1 : -1;
+				if (looker >= 0 && !looks) {
+					b = {};
+					continue;
+				}
+				const Q4 q = looker >= 0 ? look[looker].q : LoadQ(pose[i].rotation);
+				const bool had = b.on;
+				if (had) runOut(b.off, b.offSpeed);
+				const V3 step = had ? vec(Norm(Mul(q, Conj(b.q)))) : V3{};
+				bool snapped = false;
+				if (had && watch) {
+					const bool chain = looker >= 0 || i == masks.spineIdx[0] || i == masks.spineIdx[1] || i == masks.spineIdx[2];
+
+					const bool leg = i != com && i != masks.pelvisIdx && i < std::ssize(masks.lowerBody) && masks.lowerBody[i];
+					const float limit = (chain ? 2.5f : leg ? 26.0f : 5.0f) * kDeg * room;
+
+					const V3 stays = Scale(step, -1.0f);
+					const V3 goesOn = vec(Norm(Mul(Norm(Mul(turnOf(Scale(b.turn, ahead)), b.q)), Conj(q))));
+
+					const bool moves = chain ? Len(step) < 1.6f * limit : b.snaps != 1 || Len(step) < limit;
+					const V3 jumpOff = b.snaps ? stays : goesOn;
+					if (std::min(Len(stays), moves ? Len(goesOn) : 1000.0f) > limit) {
+						snapped = true;
+						++snaps;
+						b.off = most(vec(Norm(Mul(turnOf(b.off), turnOf(jumpOff)))), 100.0f * kDeg);
+						b.offSpeed = most(b.offSpeed, 8.0f);
+						if (Len(jumpOff) > worst) {
+							worst = Len(jumpOff);
+							which = i;
+						}
+					}
+				}
+				b.turn = Scale(step, 1.0f / frames);
+				b.snaps = snapped ? b.snaps + 1 : 0;
+				b.q = q;
+				b.on = true;
+				if (looker >= 0) {
+					if (moved || Len(b.off) > 0.0005f) {
+						SetModelTurn(pose, numBones, sk, static_cast<std::int16_t>(i), Norm(Mul(turnOf(b.off), q)));
+						moved = true;
+					}
+				} else if (Len(b.off) > 0.0005f) {
+					StoreQ(pose[i].rotation, Norm(Mul(turnOf(b.off), q)));
+					moved = moved || i < lookers[0];
+				}
+			}
+			{
+				auto& p = pose[com].translation.quad.m128_f32;
+				const V3 at{ p[0], p[1], p[2] };
+				bool snapped = false;
+				if (fresh) {
+					s_hipsMove = s_hipsOff = s_hipsOffSpeed = {};
+				} else {
+					runOut(s_hipsOff, s_hipsOffSpeed);
+					const V3 stays = Sub(s_hips, at), goesOn = Add(stays, Scale(s_hipsMove, ahead));
+					const V3 off = s_hipsSnapped ? stays : goesOn;
+					if (watch && std::min(Len(stays), Len(goesOn)) > 1.6f * room) {
+						snapped = true;
+						s_hipsOff = most(Add(s_hipsOff, off), 16.0f);
+						hop = Len(off);
+					}
+					s_hipsMove = Scale(stays, -1.0f / frames);
+				}
+				s_hipsSnapped = snapped;
+				s_hips = at;
+				p[0] += s_hipsOff.x;
+				p[1] += s_hipsOff.y;
+				p[2] += s_hipsOff.z;
+			}
+			static int s_logs = 0;
+			if ((worst > 12.0f * kDeg || hop > 3.0f) && cfg.logDiagnostics && s_logs++ < 200) {
+				logger::info("Jump snap taken out: {} bones, {:.0f} deg at bone {} at most, hips {:.1f} units, {}, {:.2f} s after the touchdown, frame {:.0f} ms", snaps, worst / kDeg, which, hop,
+					req.isInAir ? "in the air" : "on the ground", s_down, gap * 1000.0f);
+			}
 		}
 
 		void SetModelTurn(RE::hkQsTransform* pose, std::int32_t numBones, const SkeletonInfo& sk, std::int16_t bone, const ArmMath::Q4& q)
@@ -2879,7 +3565,8 @@ namespace VPC::PoseEngine
 			const float dt = std::clamp(std::chrono::duration<float>(now - s_last).count(), 0.0f, 0.1f);
 			s_last = now;
 			if (masks.comIdx <= 0 || masks.comIdx >= numBones) return;
-			if (req.isInAir) {
+			const bool air = req.isInAir && !req.landHold;
+			if (air) {
 				const float z = pose[masks.comIdx].translation.quad.m128_f32[2], since = std::chrono::duration<float>(now - s_hipsAt).count();
 				if (since >= 0.03f) {
 					s_fall = since < 0.1f ? (z - s_hips) / since : 0.0f;
@@ -2893,8 +3580,10 @@ namespace VPC::PoseEngine
 				s_token = req.softLandToken;
 				const float share = req.softLanding ? 1.0f - LandHard(req.landImpact) : g_sprintLegsShare > 0.5f ? 1.0f : 0.0f;
 				s_wait = share <= 0.0f && req.landRunOn && now - s_landed < std::chrono::milliseconds(60);
-				s_speed = -std::clamp(-(req.landSink + std::clamp(s_fall, -160.0f, 0.0f)), 90.0f, 430.0f) * share;
-				s_on = share > 0.01f && !req.dodgeActive && !req.poseBusy;
+
+				const bool goesOn = g_landStride.on && !g_landStride.sprint;
+				s_speed = -std::clamp(-(req.landSink + (goesOn ? 0.0f : std::clamp(s_fall, -160.0f, 0.0f))), goesOn ? 60.0f : 90.0f, 430.0f) * share;
+				s_on = share > 0.01f && !req.dodgeActive && !req.poseBusy && !g_landClip.on;
 				s_out = 1.0f;
 				s_start = now;
 				static int s_logs = 0;
@@ -2903,7 +3592,7 @@ namespace VPC::PoseEngine
 				}
 			}
 			if (!s_on) return;
-			if (req.isInAir || req.dodgeActive || req.poseBusy) s_out = std::max(0.0f, s_out - dt / 0.08f);
+			if (air || req.dodgeActive || req.poseBusy) s_out = std::max(0.0f, s_out - dt / 0.08f);
 			const float u = std::chrono::duration<float>(now - s_start).count();
 			SkeletonInfo sk{};
 			if (u > 0.6f || s_out <= 0.0f || !GetSkeletonInfo(ctx, numBones, sk) || !sk.parents) {
@@ -2922,14 +3611,94 @@ namespace VPC::PoseEngine
 			tip(masks.headIdx, -lean * 0.35f);
 		}
 
+		void TraceLanding(const RE::hkbContext& ctx, const ActorPoseRequest& req, const BoneMaskCache& masks, const RE::hkQsTransform* pose, std::int32_t numBones)
+		{
+			using namespace ArmMath;
+			static int s_lines = 0;
+			static bool s_on = false;
+			static std::uint32_t s_token = 0;
+			static std::chrono::steady_clock::time_point s_start{}, s_last{};
+			static float s_airZ = 0.0f, s_low = 0.0f, s_ext = 0.0f, s_z = 0.0f, s_step = 0.0f, s_frame = 0.0f, s_foot[2]{}, s_lean = 0.0f, s_leanMost = 0.0f, s_leanStep = 0.0f;
+			static float s_atSpeed = -1.0f, s_slide = 0.0f, s_downFor = 0.0f, s_speed = 0.0f;
+			static int s_way = 0, s_turns = 0, s_frames = 0, s_match = 0;
+			if (!GetConfig().logDiagnostics || s_lines >= 120) return;
+			const auto now = std::chrono::steady_clock::now();
+			const float dt = std::chrono::duration<float>(now - s_last).count();
+			s_last = now;
+			const float t = std::chrono::duration<float>(now - s_start).count();
+			const bool left = req.isInAir && !req.landHold;
+			if (s_on && (left || req.dodgeActive || t > 0.8f)) {
+				s_on = false;
+				if (t > 0.12f) {
+					++s_lines;
+					logger::info("Landing result: ground lost {} times, hips {:.0f} -> {:.0f} lowest, {} turns up or down, {:.1f} units in a frame at most, chest leans {:.0f} at the touchdown, {:.0f} at most, {:.0f} deg in a frame; feet at his speed after {:.2f} s, slid {:.0f} u/s on average (he goes {:.0f}), in step with the game's run after {:.2f} s; longest frame {:.0f} ms of {}, watched {:.2f} s{}",
+						req.landLosses, s_airZ, s_low, s_turns, s_step, s_lean, s_leanMost, s_leanStep, s_atSpeed, s_downFor > 0.0f ? s_slide / s_downFor : 0.0f, s_speed, g_landStride.joined,
+						s_frame * 1000.0f, s_frames, t, s_frame > 0.05f ? " (the game stood still)" : "");
+				}
+			}
+			const bool start = !req.isInAir && req.softLandToken != s_token;
+			if (!s_on && !start && !left) return;
+			SkeletonInfo sk{};
+			Xf com{}, chest{}, rest{}, foot[2]{};
+			if (!GetSkeletonInfo(ctx, numBones, sk) || !sk.parents || !sk.refPose || sk.numRef < numBones || !ModelTransform(pose, numBones, sk.parents, masks.comIdx, com) ||
+				!ModelTransform(pose, numBones, sk.parents, masks.spineIdx[2], chest) || !ModelTransform(sk.refPose, numBones, sk.parents, masks.spineIdx[2], rest) ||
+				!ModelTransform(pose, numBones, sk.parents, masks.arm.lFoot, foot[0]) || !ModelTransform(pose, numBones, sk.parents, masks.rFootIdx, foot[1])) return;
+			float yaw = 0.0f;
+			const float lean = 2.0f * std::acos(std::min(1.0f, std::abs(LeanOf(Norm(Mul(chest.q, Conj(rest.q))), yaw).w))) * 57.3f;
+			if (left) {
+				s_token = req.softLandToken;
+				s_airZ = s_z = com.t.z;
+				s_lean = lean;
+			} else {
+				if (start) {
+					s_token = req.softLandToken;
+					s_on = true;
+					s_start = now;
+					s_low = s_ext = s_airZ;
+					s_leanMost = s_lean;
+					s_step = s_frame = s_leanStep = s_slide = s_downFor = 0.0f;
+					s_atSpeed = -1.0f;
+					s_way = s_turns = s_frames = s_match = 0;
+				}
+				static float s_leanLast = 0.0f;
+				s_leanStep = std::max(s_leanStep, std::abs(lean - (start ? s_lean : s_leanLast)));
+				s_leanLast = lean;
+				s_leanMost = std::max(s_leanMost, lean);
+				s_step = std::max(s_step, std::abs(com.t.z - s_z));
+				s_z = com.t.z;
+				s_low = std::min(s_low, com.t.z);
+
+				if (s_way >= 0 ? com.t.z < s_ext - 1.5f : com.t.z > s_ext + 1.5f) {
+					if (s_way != 0) ++s_turns;
+					s_way = s_way >= 0 ? -1 : 1;
+					s_ext = com.t.z;
+				} else {
+					s_ext = s_way >= 0 ? std::max(s_ext, com.t.z) : std::min(s_ext, com.t.z);
+				}
+				++s_frames;
+				if (!start) s_frame = std::max(s_frame, dt);
+				s_speed = req.landSpeed;
+				const int low = foot[0].t.z <= foot[1].t.z ? 0 : 1;
+				if (!start && dt > 0.001f && foot[low].t.z < 10.0f && req.landSpeed > 100.0f) {
+					const float slide = std::abs((foot[low].t.y - s_foot[low]) / dt + req.landSpeed);
+					s_slide += slide * dt;
+					s_downFor += dt;
+					s_match = slide < 0.35f * req.landSpeed ? s_match + 1 : 0;
+					if (s_match >= 2 && s_atSpeed < 0.0f) s_atSpeed = t;
+				}
+			}
+			for (int i = 0; i < 2; ++i) s_foot[i] = foot[i].t.y;
+		}
+
 		void TraceBash(const RE::hkbContext& ctx, const ActorPoseRequest& req, const BoneMaskCache& masks, const RE::hkQsTransform* pose, std::int32_t numBones)
 		{
 			using namespace ArmMath;
 			static int s_logs = 0;
 			static bool s_on = false;
-			static V3 s_best{};
+			static V3 s_best{}, s_tip{};
 			static float s_chest = 0.0f;
 			static const char* s_where = "";
+			static bool s_state = false;
 			static std::chrono::steady_clock::time_point s_start{}, s_seen{};
 			if (!GetConfig().logDiagnostics || s_logs >= 60) return;
 			const auto now = std::chrono::steady_clock::now();
@@ -2938,22 +3707,32 @@ namespace VPC::PoseEngine
 				s_on = true;
 				s_start = now;
 				s_best = { 0.0f, -1000.0f, 0.0f };
+				s_tip = s_best;
+				s_state = req.inJumpState;
 				s_where = req.isInAir ? "in the air" : DualMounted::HoldGait() >= 2 ? "in the sprint" : "on the ground";
 			}
 			if (strike) s_seen = now;
 			if (!s_on) return;
 			SkeletonInfo sk{};
 			Xf hand{}, chest{}, rest{};
-			const std::int16_t bone = req.leftHandType == 10 ? masks.arm.lHand : masks.rHandIdx;
+			const auto weapon = [](std::int32_t type) { return type >= 1 && type <= 4; };
+			const bool two = weapon(req.leftHandType) && weapon(req.rightHandType);
+			const std::int16_t bone = req.leftHandType == 10 || two ? masks.arm.lHand : masks.rHandIdx;
 			if (GetSkeletonInfo(ctx, numBones, sk) && sk.parents && sk.refPose && sk.numRef >= numBones && ModelTransform(pose, numBones, sk.parents, bone, hand) && hand.t.y > s_best.y &&
 				ModelTransform(pose, numBones, sk.parents, masks.spineIdx[2], chest) && ModelTransform(sk.refPose, numBones, sk.parents, masks.spineIdx[2], rest)) {
 				s_best = hand.t;
 				s_chest = WrapPi(VerticalTwist(chest.q, rest.q)) * 57.3f;
 			}
+			Xf held{};
+			if (two && sk.parents && masks.heldIdx[0] > 0 && ModelTransform(pose, numBones, sk.parents, masks.heldIdx[0], held)) {
+				if (const V3 tip = Add(held.t, Rot(held.q, V3{ 0.0f, 45.0f, 0.0f })); tip.y > s_tip.y) s_tip = tip;
+			}
 			if (now - s_start > std::chrono::milliseconds(200)) {
 				s_on = false;
 				++s_logs;
-				logger::info("Bash {}: hand {:.0f} ahead, {:.0f} to the {}, {:.0f} high, chest turned {:.0f}", s_where, s_best.y, std::abs(s_best.x), s_best.x < 0.0f ? "left" : "right", s_best.z, s_chest);
+				logger::info("Bash {}: {} hand {:.0f} ahead, {:.0f} to the {}, {:.0f} high, chest turned {:.0f}{}{}", s_where, bone == masks.arm.lHand ? "left" : "right", s_best.y, std::abs(s_best.x),
+					s_best.x < 0.0f ? "left" : "right", s_best.z, s_chest, two ? std::format(", the weapon's tip {:.0f} ahead, {:.0f} to the {}", s_tip.y, std::abs(s_tip.x), s_tip.x < 0.0f ? "left" : "right") : "",
+					s_state ? ", in the jump state" : "");
 			}
 		}
 
@@ -3027,8 +3806,6 @@ namespace VPC::PoseEngine
 		std::atomic_bool g_weaponBashReset{ false };
 		std::atomic<std::uint32_t> g_bashStarts[2]{};
 
-		float g_airGuardW = 0.0f;
-
 		void ApplyAirGuard(const RE::hkbContext& ctx, const ActorPoseRequest& req, const BoneMaskCache& masks, RE::hkQsTransform* pose, std::int32_t numBones)
 		{
 			using namespace ArmMath;
@@ -3040,7 +3817,7 @@ namespace VPC::PoseEngine
 			s_last = now;
 
 			const bool running = !req.isInAir && DualMounted::HoldGait() >= 2;
-			const bool want = IsGuardOrBash(req) && (req.isInAir || req.inJumpState) && !running && req.playableRace && !req.dodgeActive && !req.isMounted && !req.isSwimming && !req.poseBusy;
+			const bool want = IsGuardOrBash(req) && req.leftSpellGuardWeight <= 0.0f && (req.isInAir || req.inJumpState) && !running && req.playableRace && !req.dodgeActive && !req.isMounted && !req.isSwimming && !req.poseBusy;
 			const bool was = s_w > 0.0f;
 
 			static std::chrono::steady_clock::time_point s_groundGuard{};
@@ -3123,7 +3900,10 @@ namespace VPC::PoseEngine
 				const auto& b = g_bashShown[i];
 
 				const bool on = std::ssize(b.pose) == numBones && now - b.at < std::chrono::milliseconds(40) && (i == 0 || now - b.start < std::chrono::milliseconds(b.hold));
-				s_bash[i] = std::clamp(s_bash[i] + (on ? dt / (i == 0 ? 0.09f : 0.07f) : -dt / 0.35f), 0.0f, 1.0f);
+
+				s_bash[i] = std::clamp(s_bash[i] + (on ? dt / (i == 0 ? 0.16f : 0.08f) : -dt / 0.35f), 0.0f, 1.0f);
+
+				if (i == 1 && on && s_bash[1] >= 1.0f) s_bash[0] = 0.0f;
 				static Q4 s_hit[2][3]{};
 				const float share = Smooth01(s_bash[i]) * (1.0f - Smooth01(g_bash.w));
 				if (on) {
@@ -3135,8 +3915,10 @@ namespace VPC::PoseEngine
 				}
 				if (share <= 0.0f) continue;
 				chestG.q = Slerp(chestG.q, s_hit[i][0], share);
-				headG.q = Slerp(headG.q, s_hit[i][1], share);
-				neckLocal = Slerp(neckLocal, s_hit[i][2], share);
+
+				const float look = share * 0.4f * (i == 0 ? 1.0f - Smooth01(s_bash[1]) : 1.0f);
+				headG.q = Slerp(headG.q, s_hit[i][1], look);
+				neckLocal = Slerp(neckLocal, s_hit[i][2], look);
 			}
 			const float strike = Smooth01(s_bash[1]) * (1.0f - Smooth01(g_bash.w));
 			const auto level = [](const Q4& q, const Q4& rest, float max) {
@@ -3589,7 +4371,9 @@ namespace VPC::PoseEngine
 			s_last = now;
 
 			g_bash.step = std::abs(g_bash.hips) < 0.03f ? to : g_bash.step + std::clamp(to - g_bash.step, -dt / 0.35f, dt / 0.35f);
-			PoseShieldBash(pose, numBones, sk, masks, g_bash, Smooth01(g_bash.w), g_stand);
+			ShieldBash bash = g_bash;
+			bash.step *= 1.0f - g_bashLegs;
+			PoseShieldBash(pose, numBones, sk, masks, bash, Smooth01(g_bash.w), g_stand * (1.0f - g_bashLegs));
 		}
 
 		struct SlideRiseShape
@@ -3856,14 +4640,27 @@ namespace VPC::PoseEngine
 			g_sprintBody = { std::move(path), lower.ends_with("dw_sprintforwardsword.hkx") ? 0.2f : 0.0f, req.rightHandType, req.leftHandType, weapon, now };
 		}
 
+		bool TwoWeapons(const ActorPoseRequest& req)
+		{
+			return req.rightHandType >= 1 && req.rightHandType <= 4 && req.leftHandType >= 1 && req.leftHandType <= 4;
+		}
+
 		bool GetSprintBody(const ActorPoseRequest& req, std::string& path, float& ahead)
 		{
 			std::lock_guard lk(g_sprintBodyMutex);
-			if (g_sprintBody.path.empty() || g_sprintBody.right != req.rightHandType || g_sprintBody.left != req.leftHandType) return false;
+			if (g_sprintBody.path.empty() || g_sprintBody.right != req.rightHandType || g_sprintBody.left != req.leftHandType) {
+				if (!TwoWeapons(req)) return false;
+				path = "Animations\\dw_sprintforwardsword.hkx";
+				ahead = 0.2f;
+				return true;
+			}
 			path = g_sprintBody.path;
 			ahead = g_sprintBody.ahead;
 			return true;
 		}
+
+		void BeginSprintFromHit(const RE::hkbContext& ctx, const std::string& path, const BoneMaskCache& masks, std::int32_t numBones, const ArmMath::V3 (&at)[2], float& phase);
+		bool ApplySprintFromHit(const RE::hkbContext& ctx, const BoneMaskCache& masks, const RE::hkQsTransform* from, RE::hkQsTransform* pose, std::int32_t numBones, float phase, bool want, float weight, float dt);
 
 		void ApplyHoldSprintLegs(const RE::hkbContext& ctx, const ActorPoseRequest& req, const BoneMaskCache& masks,
 			RE::hkQsTransform* pose, std::int32_t numBones)
@@ -3927,6 +4724,10 @@ namespace VPC::PoseEngine
 			if (!cover) s_afterHit = s_match = false;
 			s_wasCover = cover;
 
+			static bool s_under = false;
+			if (!fresh) s_under = false;
+			if (s_match && want && s_feetKnown && DualMounted::IsSprintUnderSwing()) s_under = true;
+
 			if (!fresh) s_full = 0.0f;
 			if (cover && want) s_full = std::min(1.0f, s_full + dt / (s_afterHit ? 0.40f : 0.45f));
 			else if (req.isAttacking || want) s_full = std::max(0.0f, s_full - dt / 0.12f);
@@ -3934,6 +4735,7 @@ namespace VPC::PoseEngine
 			s_weight = std::clamp((fresh ? s_weight : 0.0f) + (want ? dt / (s_afterHit ? 0.32f : 0.22f) : -dt / fadeOut), 0.0f, 1.0f);
 
 			if (landed && fresh) s_weight = 1.0f;
+			if (s_match && s_under) s_weight = s_full = 1.0f;
 			g_sprintLegsShare = Smooth01(s_weight);
 
 			static std::atomic_int s_logged{ 0 };
@@ -3943,21 +4745,29 @@ namespace VPC::PoseEngine
 			}
 			static bool s_running = false;
 			static SteadyRun s_run{};
+			bool starting = false;
 			if (s_weight <= 0.0f) {
 				s_clock = 0.0f;
 				s_full = 0.0f;
 				s_running = false;
 				s_run = SteadyRun{};
+				s_under = false;
 				return;
 			}
+			thread_local std::vector<RE::hkQsTransform> tl_from;
+			if (s_under) tl_from.assign(pose, pose + numBones);
 			if (!s_running) {
-				s_running = true;
+				s_running = starting = true;
 				const auto at = std::chrono::steady_clock::time_point(std::chrono::steady_clock::duration(g_gameSprintPhaseAt.load()));
 				if (!s_match && now - at < std::chrono::milliseconds(300)) {
 					s_clock = std::fmod(g_gameSprintPhase.load() * 0.6f + std::chrono::duration<float>(now - at).count(), 0.6f);
 					static std::atomic_int s_stepLogs{ 0 };
 					if (GetConfig().logDiagnostics && s_stepLogs.fetch_add(1) < 40) logger::info("Hold sprint legs: start at {:.2f} of the stride, in step with the game's sprint", s_clock / 0.6f);
 				}
+			}
+			if (starting && !s_match && !landed) {
+				float phase = 0.0f, left = 0.0f, right = 0.0f;
+				if (GetBashStride(phase, left, right)) s_clock = Phase01(phase - left + 0.0556f) * 0.6f;
 			}
 			if (landed && g_landStride.on && g_landStride.sprint) s_clock = g_landStride.phase * g_landStride.length;
 
@@ -4049,7 +4859,11 @@ namespace VPC::PoseEngine
 				if (!b || !b->animation || b->animation->duration < 0.1f) continue;
 				const float dur = b->animation->duration;
 
-				const float rate = (bow || s_afterCarry) ? 1.0f : std::clamp(DualMounted::HoldMoveSpeed() / 500.0f, 0.6f, 1.3f);
+				float rate = (bow || s_afterCarry) ? 1.0f : std::clamp(DualMounted::HoldMoveSpeed() / 500.0f, 0.6f, 1.3f);
+				if (s_under) {
+					float vx = 0.0f, vy = 0.0f;
+					rate = std::clamp(DualMounted::LastGroundVelocity(vx, vy) / 500.0f, 0.1f, 1.3f);
+				}
 				if (std::exchange(s_match, false)) {
 					StrideFeet stride{};
 					if (s_feetKnown && GetSkeletonInfo(ctx, numBones, skM) && FindStride(ctx, src, masks, skM, numBones, stride)) {
@@ -4060,6 +4874,11 @@ namespace VPC::PoseEngine
 							logger::info("Sprint after a power attack: comes in at {:.2f} of the stride (left foot {:.0f} ahead {:.0f} up, right {:.0f} / {:.0f})", phase,
 								s_footAt[0].y, s_footAt[0].z, s_footAt[1].y, s_footAt[1].z);
 						}
+					}
+					if (s_under) {
+						float phase = s_clock / dur;
+						BeginSprintFromHit(ctx, src, masks, numBones, s_footAt, phase);
+						s_clock = phase * dur;
 					}
 				}
 				s_clock = std::fmod(s_clock + dt * rate, dur);
@@ -4123,8 +4942,37 @@ namespace VPC::PoseEngine
 				float ahead = 0.0f;
 				if (!GetSprintBody(req, body, ahead)) body = used;
 				const float w = Smooth01(s_weight) * Smooth01(s_full), len = ClipReplacer::FindLoadedAnimation(ctx, used)->animation->duration;
-				bool own = SampleClipIntoPose(ctx, body, std::fmod(s_clock + ahead * len, len), w, &masks.nonCamera1P, pose, numBones);
-				if (!own) SampleClipIntoPose(ctx, used, s_clock, w, &masks.nonCamera1P, pose, numBones);
+				bool own = false;
+				if (TwoWeapons(req)) {
+					struct Body
+					{
+						std::string path;
+						float ahead{ 0.0f };
+					};
+					static Body s_shown{}, s_before{};
+					static float s_new = 1.0f;
+					static std::chrono::steady_clock::time_point s_shownAt{};
+					own = ClipReplacer::FindLoadedAnimation(ctx, body) != nullptr;
+					const std::string next = own ? body : std::string(used);
+					if (now - s_shownAt > std::chrono::milliseconds(200)) {
+						s_shown = { next, own ? ahead : 0.0f };
+						s_new = 1.0f;
+					} else if (next != s_shown.path) {
+						s_before = std::exchange(s_shown, Body{ next, own ? ahead : 0.0f });
+						s_new = 0.0f;
+						static std::atomic_int s_swapLogs{ 0 };
+						if (GetConfig().logDiagnostics && s_swapLogs.fetch_add(1) < 20) logger::info("Sprint through a power attack: the sprint pose goes from {} to {} over 0.2 s", s_before.path, s_shown.path);
+					} else {
+						s_new = std::min(1.0f, s_new + dt / 0.2f);
+					}
+					s_shownAt = now;
+					const float part = w * Smooth01(s_new);
+					if (s_new < 1.0f && part < 0.999f) SampleClipIntoPose(ctx, s_before.path, std::fmod(s_clock + s_before.ahead * len, len), 1.0f - (1.0f - w) / (1.0f - part), &masks.nonCamera1P, pose, numBones);
+					SampleClipIntoPose(ctx, s_shown.path, std::fmod(s_clock + s_shown.ahead * len, len), part, &masks.nonCamera1P, pose, numBones);
+				} else {
+					own = SampleClipIntoPose(ctx, body, std::fmod(s_clock + ahead * len, len), w, &masks.nonCamera1P, pose, numBones);
+					if (!own) SampleClipIntoPose(ctx, used, s_clock, w, &masks.nonCamera1P, pose, numBones);
+				}
 				static std::string s_loggedBody;
 				if (GetConfig().logDiagnostics && s_loggedBody != body) {
 					s_loggedBody = body;
@@ -4172,6 +5020,7 @@ namespace VPC::PoseEngine
 					}
 				}
 			}
+			if (sampled && s_under) s_under = ApplySprintFromHit(ctx, masks, tl_from.data(), pose, numBones, s_clock / ClipReplacer::FindLoadedAnimation(ctx, used)->animation->duration, want, Smooth01(s_weight), dt);
 			if (!sampled && GetConfig().logDiagnostics) {
 				static std::atomic_bool s_missLogged{ false };
 				if (!s_missLogged.exchange(true)) logger::info("Hold sprint legs: no sprint clip loaded yet (last tried {})", used);
@@ -4796,6 +5645,7 @@ namespace VPC::PoseEngine
 		std::array<std::atomic<std::int64_t>, 2> g_moveClipPhaseAt{};
 		std::atomic<float> g_runCoverPhase{ 0.0f }, g_runCoverDown[2]{};
 		std::atomic<std::int64_t> g_runCoverAt{ 0 };
+		std::atomic_bool g_runCoverInStep{ true };
 
 		int MoveClipWay(std::string_view lower, int& gait)
 		{
@@ -4953,6 +5803,169 @@ namespace VPC::PoseEngine
 			return static_cast<float>(phase) / static_cast<float>(n);
 		}
 
+		struct FirstSteps
+		{
+			bool on{ false }, first{ false }, up[2]{};
+			ArmMath::V3 held[2]{}, off[2]{}, last[2]{};
+			float flown[2]{}, flight[2]{};
+			float phase{ 0.0f }, k{ 1.0f }, age{ 0.0f }, slid{ 0.0f }, shortBy{ 0.0f };
+			float leaveK{ 0.0f }, leaveW{ 0.0f };
+		};
+
+		bool StrideFootDown(const MoveStride& s, int q, int i)
+		{
+			float low = 1.0e6f;
+			for (const auto& p : s.foot[q]) low = std::min(low, p.z);
+			return s.foot[q][i % MoveStride::kPhases].z <= low + 2.5f;
+		}
+
+		int StridePhase(float phase) { return std::clamp(static_cast<int>(phase * MoveStride::kPhases), 0, MoveStride::kPhases - 1); }
+
+		float BeginFirstSteps(FirstSteps& s, const MoveStride& stride, const ArmMath::V3 (&at)[2], float angle)
+		{
+			using namespace ArmMath;
+			const V3 way{ std::sin(angle), std::cos(angle), 0.0f };
+			int best[2]{ -1, -1 };
+			float gap[2]{ 1.0e6f, 1.0e6f };
+			for (int q = 0; q < 2; ++q) {
+				for (int i = 0; i < MoveStride::kPhases; ++i) {
+					if (!StrideFootDown(stride, q, i)) continue;
+					const float g = std::abs(Dot(Sub(stride.foot[q][i], at[q]), way));
+					if (g < gap[q]) {
+						gap[q] = g;
+						best[q] = i;
+					}
+				}
+			}
+			int stand = Dot(at[0], way) > Dot(at[1], way) ? 0 : 1;
+			if (gap[stand] > 15.0f && gap[1 - stand] < gap[stand]) stand = 1 - stand;
+			s = {};
+			s.on = s.first = true;
+			for (int q = 0; q < 2; ++q) s.held[q] = at[q];
+			static std::atomic_int s_logs{ 0 };
+			if (GetConfig().logDiagnostics && s_logs.fetch_add(1) < 40) logger::info("First steps after both weapons: the {} foot stands, {:.0f} units off the stride's; the other goes first", stand == 0 ? "left" : "right", gap[stand]);
+			return static_cast<float>(std::max(0, best[stand])) / MoveStride::kPhases;
+		}
+
+		void ApplyFirstSteps(FirstSteps& s, const MoveStride& stride, float phase, float speed, float angle, float dt, float w, bool want, const RE::hkQsTransform* run, RE::hkQsTransform* pose,
+			std::int32_t numBones, const SkeletonInfo& sk, const BoneMaskCache& masks)
+		{
+			using namespace ArmMath;
+			if (!s.on) return;
+			RecoveryLegs legs[2];
+			Xf to[2]{};
+			if (!GetRecoveryLegs(masks, numBones, legs) || !ModelTransform(run, numBones, sk.parents, legs[0].foot, to[0]) || !ModelTransform(run, numBones, sk.parents, legs[1].foot, to[1])) {
+				s.on = false;
+				return;
+			}
+			const V3 way{ std::sin(angle), std::cos(angle), 0.0f };
+			float step = s.first ? 0.0f : std::fmod(phase - s.phase + 1.0f, 1.0f);
+			if (step > 0.5f) step = 0.0f;
+			s.phase = phase;
+			if (want) {
+				s.k = std::min(1.0f, s.k + dt / 0.10f);
+				s.leaveW = 0.0f;
+			} else {
+				if (s.leaveW <= 0.0f) {
+					s.leaveK = s.k;
+					s.leaveW = std::max(w, 0.001f);
+				}
+				s.k = std::max(0.0f, std::min(s.k - dt / 0.20f, s.leaveK * std::min(1.0f, w / s.leaveW)));
+			}
+			bool done = w >= 1.0f;
+			V3 shown[2]{};
+			for (int q = 0; q < 2; ++q) {
+				if (s.first) s.off[q] = Sub(s.held[q], to[q].t);
+				if (!s.up[q]) {
+					if (const int now = StridePhase(phase); StrideFootDown(stride, q, now)) {
+						if (!s.first) {
+							s.held[q] = Sub(s.held[q], Scale(way, speed * dt));
+							s.off[q].x = s.held[q].x - to[q].t.x;
+							s.off[q].y = s.held[q].y - to[q].t.y;
+						}
+						done = false;
+					} else {
+						int n = 0;
+						while (n < MoveStride::kPhases && !StrideFootDown(stride, q, now + n)) ++n;
+						s.up[q] = true;
+						s.flight[q] = std::max(0.1f, static_cast<float>(n) / MoveStride::kPhases);
+					}
+				}
+				float left = 1.0f;
+				if (s.up[q]) {
+					s.flown[q] += step;
+					left = 1.0f - Smooth01(s.flown[q] / (0.95f * s.flight[q]));
+					if (left > 0.0f) done = false;
+				}
+				Xf hip{}, knee{}, foot{};
+				if (!ModelTransform(pose, numBones, sk.parents, legs[q].thigh, hip) || !ModelTransform(pose, numBones, sk.parents, legs[q].calf, knee) || !ModelTransform(pose, numBones, sk.parents, legs[q].foot, foot)) {
+					s.on = false;
+					return;
+				}
+				const float k = Smooth01(s.k);
+				V3 goal = Add(to[q].t, { s.off[q].x * left, s.off[q].y * left, s.off[q].z * std::min(left, 1.0f - w) });
+				goal = Add(foot.t, Scale(Sub(goal, foot.t), k));
+				s.shortBy = std::max(s.shortBy, SolveTwoBone(pose, numBones, sk, legs[q].thigh, legs[q].calf, legs[q].foot, goal, KneePole(hip.t, knee.t, foot.t), Slerp(foot.q, to[q].q, w * k), 0.01f));
+				if (Xf x{}; ModelTransform(pose, numBones, sk.parents, legs[q].foot, x)) shown[q] = x.t;
+			}
+			if (!s.first) {
+				const int q = shown[0].z < shown[1].z ? 0 : 1;
+				const V3 moved = Add(Sub(shown[q], s.last[q]), Scale(way, speed * dt));
+				s.slid += std::hypot(moved.x, moved.y);
+			}
+			for (int q = 0; q < 2; ++q) s.last[q] = shown[q];
+			s.first = false;
+			s.age += dt;
+			if (!done && (want || s.k > 0.0f)) return;
+			s.on = false;
+			static std::atomic_int s_logs{ 0 };
+			if (GetConfig().logDiagnostics && s_logs.fetch_add(1) < 40) {
+				logger::info("First steps after both weapons: {} after {:.2f} s at {:.0f} u/s, the lower foot slid {:.0f} units in all, a leg was {:.1f} short at most", done ? "in the stride" : "given up", s.age, speed, s.slid, s.shortBy);
+			}
+		}
+
+		struct SprintFromHit
+		{
+			MoveStride stride;
+			FirstSteps steps;
+			float legs{ 0.0f }, torso{ 0.0f }, age{ 0.0f };
+		};
+		SprintFromHit g_sprintFromHit;
+
+		void BeginSprintFromHit(const RE::hkbContext& ctx, const std::string& path, const BoneMaskCache& masks, std::int32_t numBones, const ArmMath::V3 (&at)[2], float& phase)
+		{
+			auto& s = g_sprintFromHit;
+			s = {};
+			SkeletonInfo sk{};
+			if (GetSkeletonInfo(ctx, numBones, sk) && sk.parents && sk.refPose && sk.numRef >= numBones && FindMoveStride(ctx, path, masks, sk, numBones, s.stride)) phase = BeginFirstSteps(s.steps, s.stride, at, 0.0f);
+		}
+
+		bool ApplySprintFromHit(const RE::hkbContext& ctx, const BoneMaskCache& masks, const RE::hkQsTransform* from, RE::hkQsTransform* pose, std::int32_t numBones, float phase, bool want, float weight, float dt)
+		{
+			auto& s = g_sprintFromHit;
+			if (want) {
+				s.legs = std::min(1.0f, s.legs + dt / 0.32f);
+				s.age += dt;
+				if (s.age > 0.12f) s.torso = std::min(1.0f, s.torso + dt / 0.40f);
+			}
+			const float body = Smooth01(s.legs), torso = body * Smooth01(s.torso), arms = torso * Smooth01(s.torso);
+			thread_local std::vector<RE::hkQsTransform> tl_run;
+			tl_run.assign(pose, pose + numBones);
+			for (std::int32_t i = 1; i < numBones && i < std::ssize(masks.nonCamera1P); ++i) {
+				if (!masks.nonCamera1P[i] || !IsValidPoseTransform(from[i]) || !IsValidPoseTransform(tl_run[i])) continue;
+				const bool legs = i == masks.comIdx || (i < std::ssize(masks.lowerBody) && masks.lowerBody[i]);
+				const float w = legs ? body : i < std::ssize(masks.bodyNoArms) && masks.bodyNoArms[i] ? torso : arms;
+				pose[i].rotation = SlerpQuat(from[i].rotation, tl_run[i].rotation, w);
+				for (int k = 0; k < 3; ++k) pose[i].translation.quad.m128_f32[k] = std::lerp(from[i].translation.quad.m128_f32[k], tl_run[i].translation.quad.m128_f32[k], w);
+			}
+			SkeletonInfo sk{};
+			float vx = 0.0f, vy = 0.0f;
+			if (s.steps.on && GetSkeletonInfo(ctx, numBones, sk) && sk.parents) {
+				ApplyFirstSteps(s.steps, s.stride, phase, DualMounted::LastGroundVelocity(vx, vy), 0.0f, dt, want ? body : body * weight, want, tl_run.data(), pose, numBones, sk, masks);
+			}
+			return !want || s.steps.on || s.legs < 1.0f || s.torso < 1.0f;
+		}
+
 		void ApplyCalmArm(const RE::hkbContext& ctx, const RE::hkaAnimationBinding* tgtBinding, float localTime, std::string_view clipLower,
 			const ActorPoseRequest& req, const BoneMaskCache& masks, RE::hkQsTransform* pose, std::int32_t numBones);
 
@@ -4968,19 +5981,37 @@ namespace VPC::PoseEngine
 			static Shown s_run{}, s_old{};
 			static float s_w = 0.0f, s_arms = 0.0f, s_phase = 0.0f, s_rate = 1.0f, s_swap = 1.0f, s_in = 0.32f;
 			static bool s_wanted = false, s_known = false;
+
+			static bool s_under = false;
+			static float s_age = 0.0f, s_torso = 0.0f;
+			static FirstSteps s_steps{};
 			static V3 s_at[2]{}, s_speed[2]{};
 			static std::chrono::steady_clock::time_point s_last{};
+			static std::string s_trace;
+			static float s_traceT = 0.0f, s_traceNext = 0.0f;
+			static int s_traces = 0;
 			if (masks.isFirstPerson) return;
 			const auto now = std::chrono::steady_clock::now();
 			const float dt = std::clamp(std::chrono::duration<float>(now - s_last).count(), 0.0f, 0.1f);
+			const auto endTrace = [&] {
+				if (s_trace.empty()) return;
+				logger::info("Run after a power attack: stride shown/the game's, every 0.05 s from the pose-in (hands {} / {}):{}", req.rightHandType, req.leftHandType, s_trace);
+				s_trace.clear();
+			};
 			if (now - s_last > std::chrono::milliseconds(200)) {
 				s_w = 0.0f;
 				s_wanted = s_known = false;
+				g_runCoverInStep.store(true);
+				endTrace();
 			}
 			s_last = now;
 			int gait = 0, way = 0;
 			const bool able = !req.isInAir && !req.poseBusy && !req.isSwimming && !req.isMounted && !req.dodgeActive && req.playableRace;
 			bool want = DualMounted::RunAfterSwing(gait, way) && able;
+			if (!want && s_w <= 0.0f) {
+				g_runCoverInStep.store(true);
+				endTrace();
+			}
 			if (!want && s_w <= 0.0f && !(req.isAttacking && able)) {
 				s_wanted = s_known = false;
 				return;
@@ -5004,14 +6035,24 @@ namespace VPC::PoseEngine
 				next.gait = gait;
 				next.way = way;
 				if (GetMoveClip(ctx, req, gait, way, next.clip) && FindMoveStride(ctx, next.clip.path, masks, sk, numBones, next.stride)) {
-					const bool fresh = !s_wanted && s_w < 0.3f;
+					const bool fresh = !s_wanted && s_w < (s_under ? 0.01f : 0.3f);
 					if (fresh) {
+						s_under = DualMounted::IsRunUnderSwing();
+						s_age = s_torso = 0.0f;
 						float off = 60.0f;
 						s_phase = s_known ? MatchMoveStride(next.stride, s_at, s_speed, off) : 0.0f;
 						s_in = std::lerp(0.32f, 0.44f, std::clamp((off - 25.0f) / 25.0f, 0.0f, 1.0f));
+						s_steps.on = false;
+						if (s_under && s_known) {
+							s_phase = BeginFirstSteps(s_steps, next.stride, s_at, static_cast<float>(way) * kPi / 4.0f);
+							s_in = 0.32f;
+						}
 						s_w = s_arms = 0.0f;
 						s_swap = 1.0f;
 						s_rate = 1.0f;
+						endTrace();
+						s_traceT = s_traceNext = 0.0f;
+						++s_traces;
 					} else {
 						s_old = s_run;
 						s_swap = 0.0f;
@@ -5020,7 +6061,7 @@ namespace VPC::PoseEngine
 					s_wanted = true;
 					static std::atomic_int s_logs{ 0 };
 					if (GetConfig().logDiagnostics && s_logs.fetch_add(1) < 60) {
-						logger::info("Run after a power attack: {} {} at {:.2f} of the stride over {:.2f} s (left foot {:.0f} {:.0f} {:.0f}, right {:.0f} {:.0f} {:.0f})", s_run.clip.path, fresh ? "comes in" : "takes over", s_phase, fresh ? s_in : 0.18f,
+						logger::info("Run after a power attack: {} {}{} at {:.2f} of the stride over {:.2f} s (left foot {:.0f} {:.0f} {:.0f}, right {:.0f} {:.0f} {:.0f})", s_run.clip.path, fresh ? "comes in" : "takes over", s_under ? " legs first" : "", s_phase, fresh ? s_in : 0.18f,
 							s_at[0].x, s_at[0].y, s_at[0].z, s_at[1].x, s_at[1].y, s_at[1].z);
 					}
 				} else if (!s_wanted) {
@@ -5031,20 +6072,44 @@ namespace VPC::PoseEngine
 			}
 			if (!want) s_wanted = false;
 
-			s_w = std::clamp(s_w + (want ? dt / s_in : -dt / (req.isInAir ? 0.10f : req.isAttacking ? 0.12f : 0.25f)), 0.0f, 1.0f);
-			if (want) s_arms = std::min(1.0f, s_arms + dt / 0.40f);
+			s_w = std::clamp(s_w + (want ? dt / s_in : -dt / (req.isInAir ? 0.10f : req.isAttacking && !DualMounted::IsRunUnderSwing() ? 0.12f : 0.25f)), 0.0f, 1.0f);
+			if (want) {
+				s_arms = std::min(1.0f, s_arms + dt / 0.40f);
+				s_age += dt;
+				if (s_age > 0.12f) s_torso = std::min(1.0f, s_torso + dt / 0.40f);
+			}
 			if (s_w <= 0.0f || s_run.stride.length <= 0.0f) return;
 			float vx = 0.0f, vy = 0.0f;
-			const float rate = std::clamp(DualMounted::LastGroundVelocity(vx, vy) / s_run.stride.speed, 0.6f, 1.8f);
+			const float speed = DualMounted::LastGroundVelocity(vx, vy), rate = std::clamp(speed / s_run.stride.speed, 0.6f, 1.8f);
 			s_rate += (rate - s_rate) * (1.0f - std::exp(-dt / 0.08f));
-			s_phase = std::fmod(s_phase + dt * s_rate / s_run.stride.length, 1.0f);
+			if (s_steps.on) s_rate = std::clamp(speed / s_run.stride.speed, 0.1f, 1.8f);
+			const float own = dt * s_rate / s_run.stride.length;
+			const bool twoWeapons = TwoWeapons(req);
+			bool inStep = true;
+			float gamePhase = -1.0f;
+			s_phase = std::fmod(s_phase + own, 1.0f);
 			if (!req.isAttacking) {
 				for (const int g : { s_run.gait, 1 - s_run.gait }) {
+					if (g != s_run.gait && twoWeapons) break;
 					const auto at = std::chrono::steady_clock::time_point(std::chrono::steady_clock::duration(g_moveClipPhaseAt[g].load()));
 					if (now - at > std::chrono::milliseconds(60)) continue;
-					const float off = std::fmod(g_moveClipPhase[g].load() - s_phase + 1.5f, 1.0f) - 0.5f;
-					s_phase = std::fmod(s_phase + off * std::min(1.0f, dt / 0.12f) + 1.0f, 1.0f);
+					gamePhase = g_moveClipPhase[g].load();
+					const float off = std::fmod(gamePhase - s_phase + 1.5f, 1.0f) - 0.5f;
+					float pull = off * std::min(1.0f, dt / 0.12f);
+					if (twoWeapons) {
+						pull = std::clamp(pull, -0.35f * own, 0.35f * own);
+						inStep = std::abs(off) < 0.12f;
+					}
+					s_phase = std::fmod(s_phase + pull + 1.0f, 1.0f);
 					break;
+				}
+			}
+			g_runCoverInStep.store(inStep);
+			if (GetConfig().logDiagnostics && s_traces <= 40) {
+				s_traceT += dt;
+				if (s_traceT >= s_traceNext) {
+					s_traceNext += 0.05f;
+					s_trace += gamePhase >= 0.0f ? std::format(" {:.2f}/{:.2f}", s_phase, gamePhase) : std::format(" {:.2f}/-", s_phase);
 				}
 			}
 			g_runCoverPhase.store(s_phase);
@@ -5061,7 +6126,7 @@ namespace VPC::PoseEngine
 			if (!sample(s_run, tl_run)) return;
 			s_swap = std::min(1.0f, s_swap + dt / 0.18f);
 			const bool two = s_swap < 1.0f && sample(s_old, tl_old);
-			const float body = Smooth01(s_w), arms = body * Smooth01(s_arms), swap = Smooth01(s_swap);
+			const float body = Smooth01(s_w), torso = s_under ? body * Smooth01(s_torso) : body, arms = s_under ? torso * Smooth01(s_torso) : body * Smooth01(s_arms), swap = Smooth01(s_swap);
 			const auto mix = [](RE::hkQsTransform& to, const RE::hkQsTransform& from, float w) {
 				to.rotation = SlerpQuat(to.rotation, from.rotation, w);
 				for (int k = 0; k < 3; ++k) {
@@ -5072,7 +6137,709 @@ namespace VPC::PoseEngine
 			for (std::int32_t i = 1; i < numBones && i < std::ssize(masks.nonCamera1P); ++i) {
 				if (!masks.nonCamera1P[i] || !IsValidPoseTransform(tl_run[i]) || !IsValidPoseTransform(pose[i])) continue;
 				if (two && IsValidPoseTransform(tl_old[i])) mix(tl_run[i], tl_old[i], 1.0f - swap);
-				mix(pose[i], tl_run[i], i < std::ssize(masks.bodyNoArms) && masks.bodyNoArms[i] ? body : arms);
+				const bool legs = i == masks.comIdx || (i < std::ssize(masks.lowerBody) && masks.lowerBody[i]);
+				mix(pose[i], tl_run[i], legs ? body : i < std::ssize(masks.bodyNoArms) && masks.bodyNoArms[i] ? torso : arms);
+			}
+			ApplyFirstSteps(s_steps, s_run.stride, s_phase, speed, static_cast<float>(s_run.way) * kPi / 4.0f, dt, body, want, tl_run.data(), pose, numBones, sk, masks);
+		}
+
+		struct BashClipNow
+		{
+			std::atomic<const RE::hkbClipGenerator*> clip{ nullptr };
+			std::atomic<float> time{ 0.0f }, length{ 0.0f };
+			std::atomic<std::int64_t> at{ 0 };
+			std::atomic_bool charge{ false };
+			std::atomic_bool windUp{ false };
+		};
+		BashClipNow g_bashNow[2];
+		std::atomic<std::uint32_t> g_bashNowStarts{ 0 };
+		struct BowMoveClips
+		{
+			std::mutex lock;
+			std::string path[2][2][8];
+			std::atomic<const RE::hkbClipGenerator*> playing[2]{};
+			std::atomic<float> phase[2]{};
+			std::atomic<std::int64_t> phaseAt[2]{};
+		};
+		BowMoveClips g_bowMove;
+		std::atomic<float> g_bashStridePhase{ 0.0f };
+		std::atomic<float> g_bashStrideDown[2][2]{};
+		std::atomic<std::int64_t> g_bashStrideAt{ 0 };
+
+		int BowMoveClipWay(std::string_view lower, int& kind, int& gait)
+		{
+			const auto slash = lower.find_last_of("\\/");
+			const std::string_view base = slash == std::string_view::npos ? lower : lower.substr(slash + 1);
+			if (base.starts_with("bow_")) kind = 0;
+			else if (base.starts_with("crossbow_")) kind = 1;
+			else return -1;
+			return MoveClipWay(std::string("1hm") + std::string(base.substr(base.find('_'))), gait);
+		}
+
+		void NoteBashAndBowClips(const RE::hkbClipGenerator* clip, const RE::hkbContext& ctx, const std::string& lower)
+		{
+			const bool first = ClipReplacer::IsFirstPersonProject(ctx);
+			if (lower.find("blockbash") != std::string::npos) {
+				auto& b = g_bashNow[first ? 1 : 0];
+				b.clip.store(clip);
+				b.time.store(0.0f);
+				b.length.store(0.0f);
+				b.charge.store(lower.find("blockbashsprint") != std::string::npos);
+				b.windUp.store(lower.find("intro") != std::string::npos);
+				b.at.store(std::chrono::steady_clock::now().time_since_epoch().count());
+				if (!first) g_bashNowStarts.fetch_add(1);
+				return;
+			}
+			int kind = 0, gait = 0;
+			const int way = first ? -1 : BowMoveClipWay(lower, kind, gait);
+			if (way < 0) return;
+			g_bowMove.playing[gait].store(clip);
+			std::string path = ClipReplacer::GetBoundAnimationName(ctx, clip->animationBindingIndex);
+			if (path.empty()) path = clip->animationName.c_str();
+			std::lock_guard lk(g_bowMove.lock);
+			g_bowMove.path[kind][gait][way] = std::move(path);
+		}
+
+		void KeepBashTime(RE::hkbClipGenerator* clip)
+		{
+			if (!clip) return;
+			for (auto& b : g_bashNow) {
+				if (clip != b.clip.load(std::memory_order_relaxed)) continue;
+				const float was = b.time.load(), now = clip->localTime;
+				if (b.length.load() <= 0.0f || was - now < 0.05f || !GetConfig().enabled) return;
+				clip->localTime = was;
+				static std::atomic_int s_logs{ 0 };
+				if (GetConfig().logDiagnostics && s_logs.fetch_add(1) < 60) logger::info("Parry: the bash clip was put back from {:.2f} to {:.2f} s by a blend, goes on where it was ({})", was, now, &b == &g_bashNow[0] ? "third person" : "first person");
+				return;
+			}
+		}
+
+		void TrackBashAndBowClips(const RE::hkbClipGenerator* clip)
+		{
+			if (!clip) return;
+			const auto length = [&] {
+				const auto* bound = clip->binding ? clip->binding : (clip->animationControl ? clip->animationControl->binding : nullptr);
+				return bound && bound->animation ? bound->animation->duration : 0.0f;
+			};
+			const auto now = std::chrono::steady_clock::now().time_since_epoch().count();
+			for (auto& b : g_bashNow) {
+				if (clip != b.clip.load(std::memory_order_relaxed)) continue;
+				b.time.store(clip->localTime);
+				b.length.store(length() - clip->cropEndAmountLocalTime);
+				b.at.store(now);
+			}
+			for (int gait = 0; gait < 2; ++gait) {
+				if (clip != g_bowMove.playing[gait].load(std::memory_order_relaxed)) continue;
+				const float len = length();
+				if (len < 0.3f) continue;
+				const float phase = std::fmod(std::max(0.0f, clip->localTime) / len, 1.0f);
+				if (g_bowMove.phase[gait].exchange(phase) == phase) continue;
+				g_bowMove.phaseAt[gait].store(now);
+			}
+		}
+
+		void ForgetBashAndBowClips(const RE::hkbClipGenerator* clip)
+		{
+			for (auto& b : g_bashNow) {
+				if (clip == b.clip.load(std::memory_order_relaxed)) b.clip.store(nullptr);
+			}
+			for (auto& p : g_bowMove.playing) {
+				if (clip == p.load(std::memory_order_relaxed)) p.store(nullptr);
+			}
+		}
+
+		bool GameMovePhase(int gait, bool ranged, int ms, float& phase)
+		{
+			const auto& at = ranged ? g_bowMove.phaseAt[gait] : g_moveClipPhaseAt[gait];
+			if (at.load() == 0 || SinceStamp(at) > std::chrono::milliseconds(ms)) return false;
+			phase = ranged ? g_bowMove.phase[gait].load() : g_moveClipPhase[gait].load();
+			return true;
+		}
+
+		bool GetBashMoveClip(const RE::hkbContext& ctx, const ActorPoseRequest& req, int gait, int way, MoveClip& out)
+		{
+			const int kind = req.rightHandType == 7 ? 0 : req.rightHandType == 9 ? 1 : -1;
+			if (kind < 0) return GetMoveClip(ctx, req, gait, way, out);
+			const auto usable = [&](const std::string& path) {
+				const auto* b = path.empty() ? nullptr : ClipReplacer::FindLoadedAnimation(ctx, path);
+				return b && b->animation && b->animation->duration > 0.3f && b->animation->duration < 3.0f;
+			};
+			static constexpr const char* kWays[8]{ "Forward", "ForwardRight", "Right", "BackwardRight", "Backward", "BackwardLeft", "Left", "ForwardLeft" };
+			out = {};
+			{
+				std::lock_guard lk(g_bowMove.lock);
+				out.path = g_bowMove.path[kind][gait][way];
+			}
+			if (!usable(out.path)) out.path = std::string(kind == 1 ? "Animations\\DLC01\\CrossBow_" : "Animations\\Bow_") + (gait == 1 ? "Run" : "Walk") + kWays[way] + ".hkx";
+			out.name = out.path;
+			std::transform(out.name.begin(), out.name.end(), out.name.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+			return usable(out.path);
+		}
+
+		void ApplyBashStride(const RE::hkbContext& ctx, const ActorPoseRequest& req, const BoneMaskCache& masks, RE::hkQsTransform* pose, std::int32_t numBones)
+		{
+			using namespace ArmMath;
+			struct Way
+			{
+				MoveClip clip[2];
+				MoveStride stride[2];
+				bool has[2]{};
+				int way{ -1 };
+			};
+			static Way s_now{}, s_old{};
+			static float s_w = 0.0f, s_in = 0.16f, s_torso = 0.0f, s_arms = 0.0f, s_phase = 0.0f, s_run = 0.0f, s_swap = 1.0f, s_rate = 0.0f;
+			static bool s_wanted = false;
+			static std::uint32_t s_token = 0;
+			static std::chrono::steady_clock::time_point s_last{}, s_landAt{};
+			if (masks.isFirstPerson) return;
+			const auto now = std::chrono::steady_clock::now();
+			const float dt = std::clamp(std::chrono::duration<float>(now - s_last).count(), 0.0f, 0.1f);
+			if (now - s_last > std::chrono::milliseconds(200)) {
+				s_w = 0.0f;
+				s_wanted = false;
+			}
+			s_last = now;
+			if (std::exchange(s_token, req.softLandToken) != req.softLandToken) s_landAt = now;
+			int way = 0;
+			bool whole = false;
+			const bool able = !req.isInAir && !req.isSwimming && !req.isMounted && !req.dodgeActive && req.playableRace;
+			bool want = DualMounted::MoveAfterBash(way, whole) && able;
+			g_bashLegs = 0.0f;
+			if (!want && s_w <= 0.0f) {
+				s_wanted = false;
+				return;
+			}
+			const bool ranged = req.rightHandType == 7 || req.rightHandType == 9;
+			SkeletonInfo sk{};
+			const std::int16_t foot[2]{ masks.arm.lFoot, masks.rFootIdx }, chest = masks.spineIdx[2];
+			if (!GetSkeletonInfo(ctx, numBones, sk) || !sk.parents || !sk.refPose || sk.numRef < numBones || foot[0] <= 0 || foot[1] <= 0 || foot[0] >= numBones || foot[1] >= numBones ||
+				chest <= 0 || chest >= numBones || masks.comIdx <= 0) return;
+			float vx = 0.0f, vy = 0.0f;
+			const float speed = DualMounted::LastGroundVelocity(vx, vy);
+
+			const auto walkSpeed = [](const Way& w) { return w.way == 0 || w.way == 1 || w.way == 7 ? 85.0f : w.way == 2 || w.way == 6 ? 80.0f : 70.0f; };
+			const auto runShare = [&](const Way& w) {
+				if (!w.has[0] || !w.has[1]) return w.has[1] ? 1.0f : 0.0f;
+				const float walk = walkSpeed(w) * 1.15f, run = std::max(walk + 30.0f, w.stride[1].speed * 0.62f);
+				return Smooth01((speed - walk) / (run - walk));
+			};
+			if (want && (!s_wanted || way != s_now.way)) {
+				Way next{};
+				next.way = way;
+				for (int g = 0; g < 2; ++g) next.has[g] = GetBashMoveClip(ctx, req, g, way, next.clip[g]) && FindMoveStride(ctx, next.clip[g].path, masks, sk, numBones, next.stride[g]);
+				if (next.has[0] || next.has[1]) {
+					const bool fresh = !s_wanted && s_w < 0.3f;
+					const bool landed = now - s_landAt < std::chrono::milliseconds(80);
+					const char* from = "";
+					if (fresh) {
+						s_run = runShare(next);
+						const int g = s_run > 0.5f ? 1 : 0;
+						float at = 0.0f, off = 0.0f;
+						if (GameMovePhase(g, ranged, 150, at)) {
+							s_phase = Phase01(at - next.stride[g].down[0]);
+							s_in = 0.12f;
+							from = "on the game's stride";
+						} else if (GameMovePhase(1 - g, ranged, 150, at) && next.has[1 - g]) {
+							s_phase = Phase01(at - next.stride[1 - g].down[0]);
+							s_in = 0.14f;
+							from = "on the stride of the other gait";
+						} else {
+							Xf x[2]{};
+							if (!ModelTransform(pose, numBones, sk.parents, foot[0], x[0]) || !ModelTransform(pose, numBones, sk.parents, foot[1], x[1])) return;
+							const V3 where[2]{ x[0].t, x[1].t }, still[2]{};
+							s_phase = Phase01(MatchMoveStride(next.stride[g], where, still, off) - next.stride[g].down[0]);
+							s_in = std::lerp(0.18f, 0.30f, std::clamp((off - 25.0f) / 25.0f, 0.0f, 1.0f));
+							from = "where his feet are";
+						}
+						s_w = landed ? 1.0f : 0.0f;
+						s_torso = s_arms = 0.0f;
+						s_swap = 1.0f;
+						s_rate = 0.0f;
+					} else {
+						s_old = s_now;
+						s_swap = 0.0f;
+					}
+					s_now = std::move(next);
+					s_wanted = true;
+					static int s_logs = 0;
+					if (GetConfig().logDiagnostics && s_logs++ < 80) {
+						logger::info("Bash on the move: legs {} way {} at {:.2f} of the stride{} ({}{}; run share {:.2f}, {:.0f} u/s; {} / {})", fresh ? "come in," : "turn,", way, s_phase, landed && fresh ? ", landed" : "", from,
+							fresh ? std::format(", over {:.2f} s", s_in) : "", s_run, speed, s_now.has[0] ? s_now.clip[0].path : "no walk", s_now.has[1] ? s_now.clip[1].path : "no run");
+					}
+				} else if (!s_wanted) {
+					want = false;
+					static int s_logs = 0;
+					if (GetConfig().logDiagnostics && s_logs++ < 20) logger::info("Bash on the move: no walk or run for way {} (hands {} / {})", way, req.rightHandType, req.leftHandType);
+				}
+			}
+			if (!want) s_wanted = false;
+			const bool sprint = DualMounted::HoldGait() >= 2, bashing = BashRuns();
+			const float out = req.isInAir || req.dodgeActive ? 0.10f : req.isAttacking && !bashing && !sprint ? 0.12f : 0.25f;
+			s_w = std::clamp(s_w + (want ? dt / s_in : -dt / out), 0.0f, 1.0f);
+			if (s_w <= 0.0f || (!s_now.has[0] && !s_now.has[1])) return;
+			if (want) {
+				s_torso = std::clamp(s_torso + (whole ? dt / 0.30f : -dt / 0.15f), 0.0f, 1.0f);
+				s_arms = std::clamp(s_arms + (whole ? dt / 0.38f : -dt / 0.15f), 0.0f, 1.0f);
+			}
+
+			s_run += (runShare(s_now) - s_run) * (1.0f - std::exp(-dt / 0.06f));
+			const auto length = [&](int g) { return (g == 0 ? std::max(walkSpeed(s_now), s_now.stride[0].speed) : s_now.stride[1].speed) * s_now.stride[g].length; };
+			const float stride = !s_now.has[1] ? length(0) : !s_now.has[0] ? length(1) : std::lerp(length(0), length(1), s_run);
+			s_rate = std::clamp(speed / std::max(20.0f, stride), 0.0f, 2.6f);
+			s_phase = Phase01(s_phase + dt * s_rate);
+			const auto pull = [&](float to, float time) { s_phase = Phase01(s_phase + PhaseGap(to - s_phase) * std::min(1.0f, dt / time)); };
+			float at = 0.0f;
+			if (sprint && SinceStamp(g_holdSprintPhaseAt) < std::chrono::milliseconds(60)) {
+				pull(g_holdSprintPhase.load() - 0.0556f, 0.06f);
+			} else if (!bashing) {
+				for (const int g : { s_run > 0.5f ? 1 : 0, s_run > 0.5f ? 0 : 1 }) {
+					if (!s_now.has[g] || !GameMovePhase(g, ranged, 60, at)) continue;
+					pull(at - s_now.stride[g].down[0], 0.12f);
+					break;
+				}
+			}
+			g_bashStridePhase.store(s_phase);
+			for (int g = 0; g < 2; ++g) {
+				const auto& from = s_now.stride[s_now.has[g] ? g : 1 - g];
+				for (int q = 0; q < 2; ++q) g_bashStrideDown[g][q].store(from.down[q]);
+			}
+			if (want) g_bashStrideAt.store(now.time_since_epoch().count());
+
+			thread_local std::vector<std::uint8_t> tl_mask;
+			tl_mask = masks.lowerBody;
+			if (masks.comIdx < std::ssize(tl_mask)) tl_mask[masks.comIdx] = 1;
+			const auto lay = [&](const Way& w, float run, const std::vector<std::uint8_t>& mask, std::vector<RE::hkQsTransform>& to) {
+				bool ok = false;
+				for (int g = 0; g < 2; ++g) {
+					const float part = !ok ? 1.0f : run;
+					if (!w.has[g] || (g == 0 && w.has[1] && run >= 0.999f) || part <= 0.001f) continue;
+					const float t = Phase01(s_phase + w.stride[g].down[0]) * w.stride[g].length;
+					ok = SampleClipIntoPose(ctx, w.clip[g].path, t, part, &mask, to.data(), numBones) || ok;
+				}
+				return ok;
+			};
+			const auto mix = [](RE::hkQsTransform& to, const RE::hkQsTransform& from, float w) {
+				to.rotation = SlerpQuat(to.rotation, from.rotation, w);
+				for (int k = 0; k < 3; ++k) {
+					auto& v = to.translation.quad.m128_f32[k];
+					v = std::lerp(v, from.translation.quad.m128_f32[k], w);
+				}
+			};
+			Xf chestWas{};
+			if (!ModelTransform(pose, numBones, sk.parents, chest, chestWas)) return;
+			s_swap = std::min(1.0f, s_swap + dt / 0.18f);
+			const float swap = Smooth01(s_swap);
+			thread_local std::vector<RE::hkQsTransform> tl_to, tl_old, tl_all;
+			tl_to.assign(pose, pose + numBones);
+			if (!lay(s_now, s_run, tl_mask, tl_to)) return;
+			const bool turning = s_swap < 1.0f && s_old.way >= 0;
+			if (turning) {
+				tl_old.assign(pose, pose + numBones);
+				if (lay(s_old, runShare(s_old), tl_mask, tl_old)) {
+					for (std::int32_t i = 1; i < numBones && i < std::ssize(tl_mask); ++i) {
+						if (tl_mask[i] && IsValidPoseTransform(tl_to[i]) && IsValidPoseTransform(tl_old[i])) mix(tl_to[i], tl_old[i], 1.0f - swap);
+					}
+				}
+			}
+			if (!CurveToChest(tl_to.data(), numBones, sk, masks, chestWas.q, 1.0f, "Bash stride spine")) return;
+			if (s_arms > 0.0f || s_torso > 0.0f) {
+				tl_all.assign(pose, pose + numBones);
+				if (lay(s_now, s_run, masks.nonCamera1P, tl_all)) {
+					const int g = s_run > 0.5f && s_now.has[1] ? 1 : s_now.has[0] ? 0 : 1;
+					if (req.calmArmWeight > 0.001f) ApplyCalmArm(ctx, ClipReplacer::FindLoadedAnimation(ctx, s_now.clip[g].path), Phase01(s_phase + s_now.stride[g].down[0]) * s_now.stride[g].length, s_now.clip[g].name, req, masks, tl_all.data(), numBones);
+					const float torso = Smooth01(s_torso), arms = Smooth01(s_arms);
+					for (std::int32_t i = 1; i < numBones && i < std::ssize(masks.nonCamera1P); ++i) {
+						if (!masks.nonCamera1P[i] || !IsValidPoseTransform(tl_all[i]) || !IsValidPoseTransform(tl_to[i])) continue;
+						mix(tl_to[i], tl_all[i], i < std::ssize(masks.bodyNoArms) && masks.bodyNoArms[i] ? torso : arms);
+					}
+				}
+			}
+			const float w = Smooth01(s_w);
+			g_bashLegs = w;
+			for (std::int32_t i = 1; i < numBones && i < std::ssize(masks.nonCamera1P); ++i) {
+				if (masks.nonCamera1P[i] && IsValidPoseTransform(pose[i]) && IsValidPoseTransform(tl_to[i])) mix(pose[i], tl_to[i], w);
+			}
+
+			struct Trace
+			{
+				std::string text;
+				float t{ 0.0f }, next{ 0.0f }, slip{ 0.0f }, slipFor{ 0.0f };
+				V3 at[2]{};
+				bool have{ false };
+			};
+			static Trace s_trace{};
+			static int s_traces = 0;
+			if (!GetConfig().logDiagnostics || s_traces >= 60) return;
+			Xf x[2]{};
+			if (!ModelTransform(pose, numBones, sk.parents, foot[0], x[0]) || !ModelTransform(pose, numBones, sk.parents, foot[1], x[1])) return;
+			if (s_trace.have && dt > 0.001f && w > 0.9f) {
+				const int q = x[0].t.z < x[1].t.z ? 0 : 1;
+				const float ground = std::hypot(x[q].t.x - s_trace.at[q].x, x[q].t.y - s_trace.at[q].y) / dt;
+				s_trace.slip += std::abs(ground - speed) * dt;
+				s_trace.slipFor += dt;
+			}
+			s_trace.at[0] = x[0].t;
+			s_trace.at[1] = x[1].t;
+			s_trace.have = true;
+			s_trace.t += dt;
+			if (s_trace.t >= s_trace.next && s_trace.text.size() < 900) {
+				s_trace.next += 0.1f;
+				s_trace.text += std::format(" {:.1f}:{:.2f}/{:.2f},{:.0f},{:.0f}/{:.0f},{:.0f}/{:.0f}", s_trace.t, s_w, s_phase, speed, x[0].t.y, x[0].t.z, x[1].t.y, x[1].t.z);
+			}
+			if (!want && s_w - dt / out <= 0.0f) {
+				++s_traces;
+				logger::info("Bash on the move: the legs are the game's again after {:.2f} s, the lower foot slid at {:.0f} u/s on average | s:share/stride,speed,left ahead/up,right ahead/up{}", s_trace.t,
+					s_trace.slip / std::max(0.01f, s_trace.slipFor), s_trace.text);
+				s_trace = {};
+			}
+		}
+
+		std::atomic<float> g_dualLegsPhase{ 0.0f };
+		std::atomic<std::int64_t> g_dualLegsRunAt{ 0 };
+		std::atomic_bool g_dualLegsInStep{ true };
+
+		bool GetDualClip(const RE::hkbContext& ctx, const ActorPoseRequest& req, int gait, int way, bool sideStep, MoveClip& out)
+		{
+			if (sideStep) {
+				for (const char* set : { "1hm_", "mt_", "male\\mt_" }) {
+					const std::string path = std::string("animations\\") + set + (way == 2 ? "runstraferight.hkx" : "runstrafeleft.hkx");
+					const auto* b = ClipReplacer::FindLoadedAnimation(ctx, path);
+					if (!b || !b->animation || b->animation->duration < 0.3f || b->animation->duration > 3.0f) continue;
+					out = {};
+					out.name = out.path = path;
+					return true;
+				}
+			}
+			return GetMoveClip(ctx, req, gait, way, out);
+		}
+
+		void ApplyDualAttackLegs(const RE::hkbContext& ctx, const ActorPoseRequest& req, const BoneMaskCache& masks, RE::hkQsTransform* pose, std::int32_t numBones)
+		{
+			using namespace ArmMath;
+			constexpr float kDeg = kPi / 180.0f;
+			struct Shown
+			{
+				MoveClip clip;
+				MoveStride stride;
+				V3 mean[2]{};
+				float low[2]{};
+				int gait{ 0 }, way{ 0 };
+				bool side{ false };
+			};
+			struct Foot
+			{
+				V3 at{}, pole{};
+				Q4 turn{};
+			};
+			struct Legs
+			{
+				std::vector<RE::hkQsTransform> body;
+				Foot foot[2]{};
+				float rate{ 1.0f };
+			};
+
+			static Shown s_now{}, s_old{};
+			static std::vector<RE::hkQsTransform> s_last, s_from;
+			static bool s_on = false, s_frozen = false;
+			static float s_w = 0.0f, s_in = 0.26f, s_spine = 0.0f, s_run = 0.0f, s_phase = 0.0f, s_swap = 1.0f, s_swapLen = 0.18f, s_hips = 0.0f, s_worst = 0.0f;
+			static int s_first = 0, s_warm = 0, s_hands = 0;
+			static std::chrono::steady_clock::time_point s_time{};
+			static std::atomic_int s_logs{ 0 };
+			if (masks.isFirstPerson) return;
+			const auto now = std::chrono::steady_clock::now();
+			const float dt = std::clamp(std::chrono::duration<float>(now - s_time).count(), 0.0f, 0.1f);
+			if (now - s_time > std::chrono::milliseconds(200)) {
+				s_on = false;
+				s_w = 0.0f;
+				s_last.clear();
+			}
+			s_time = now;
+			const bool armed = TwoWeapons(req) && req.isWeaponDrawn;
+			if (!GetConfig().dualAttackMove || !req.playableRace || (!armed && !(s_on && s_w > 0.0f))) {
+				g_dualLegsInStep.store(true);
+				s_on = false;
+				s_w = 0.0f;
+				s_last.clear();
+				s_warm = 0;
+				return;
+			}
+
+			if (const int hands = req.rightHandType * 16 + req.leftHandType; std::exchange(s_hands, hands) != hands) s_warm = 0;
+			if (armed && s_warm < 36) {
+				MoveClip unused{};
+				const int i = s_warm++ % 18;
+				GetDualClip(ctx, req, i < 16 ? i / 8 : 1, i < 16 ? i % 8 : i == 16 ? 2 : 6, i >= 16, unused);
+			}
+			struct KeepLast
+			{
+				const RE::hkQsTransform* pose;
+				std::int32_t n;
+				~KeepLast() { s_last.assign(pose, pose + n); }
+			} keepLast{ pose, numBones };
+
+			DualMounted::DualStep step{};
+			const bool able = !req.isInAir && !req.poseBusy && !req.isSwimming && !req.isMounted && !req.dodgeActive;
+			const bool want = DualMounted::DualAttackStep(step) && able && armed;
+			if (!want && !s_on) {
+				g_dualLegsInStep.store(true);
+				return;
+			}
+			SkeletonInfo sk{};
+			RecoveryLegs legs[2];
+			const std::int16_t com = masks.comIdx, pel = masks.pelvisIdx;
+			const std::int16_t sp[3]{ masks.spineIdx[0], masks.spineIdx[1], masks.spineIdx[2] };
+			if (!GetSkeletonInfo(ctx, numBones, sk) || !sk.parents || !sk.refPose || sk.numRef < numBones || !GetRecoveryLegs(masks, numBones, legs) || std::ssize(masks.lowerBody) < numBones ||
+				std::ssize(masks.nonCamera1P) < numBones) return;
+			for (const std::int16_t b : { com, pel, sp[0], sp[1], sp[2] }) {
+				if (b <= 0 || b >= numBones || sk.parents[b] < 0) return;
+			}
+			const auto model = [&](const RE::hkQsTransform* from, std::int16_t bone, Xf& out) { return ModelTransform(from, numBones, sk.parents, bone, out); };
+			const auto isLower = [&](std::int32_t i) { return i == com || masks.lowerBody[i] != 0; };
+			const auto mix = [](RE::hkQsTransform& to, const RE::hkQsTransform& from, float w) {
+				to.rotation = SlerpQuat(to.rotation, from.rotation, w);
+				for (int k = 0; k < 3; ++k) {
+					auto& v = to.translation.quad.m128_f32[k];
+					v = std::lerp(v, from.translation.quad.m128_f32[k], w);
+				}
+			};
+			const auto lerp3 = [](const V3& a, const V3& b, float w) { return Add(a, Scale(Sub(b, a), w)); };
+			const auto rest = [&](std::int16_t bone) {
+				Xf x{};
+				model(sk.refPose, bone, x);
+				return x.q;
+			};
+			const Q4 restPel = rest(pel), restSp[3]{ rest(sp[0]), rest(sp[1]), rest(sp[2]) };
+			const auto wayOf = [](float angle) { return (static_cast<int>(std::lround(angle / (kPi / 4.0f))) % 8 + 8) % 8; };
+			const auto restOf = [](const Shown& s, float angle) { return std::clamp(WrapPi(angle - static_cast<float>(s.way) * kPi / 4.0f), -kPi / 4.0f, kPi / 4.0f); };
+			const auto load = [&](int gait, int way, bool side, Shown& out) {
+				out = {};
+				out.gait = gait;
+				out.way = way;
+				out.side = side;
+				if (!GetDualClip(ctx, req, gait, way, side, out.clip) || !FindMoveStride(ctx, out.clip.path, masks, sk, numBones, out.stride)) return false;
+				for (int q = 0; q < 2; ++q) {
+					out.low[q] = 1.0e6f;
+					for (const auto& p : out.stride.foot[q]) {
+						out.mean[q] = Add(out.mean[q], Scale(p, 1.0f / MoveStride::kPhases));
+						out.low[q] = std::min(out.low[q], p.z);
+					}
+				}
+				return true;
+			};
+
+			const auto sideAt = [&](int gait, int way, float speed) { return gait == 1 && (way == 2 || way == 6) && speed < (s_on && s_now.side ? 245.0f : 205.0f); };
+			const float pace = step.swing ? std::min(step.speed, step.full) : step.speed;
+
+			if (want && !s_on) {
+				Shown next{};
+				const int way = wayOf(step.angle);
+				if (!load(step.gait, way, sideAt(step.gait, way, pace), next)) {
+					if (GetConfig().logDiagnostics && s_logs.fetch_add(1) < 120) logger::info("Dual attack legs: no clip for gait {} way {} yet ({})", step.gait, way, next.clip.path);
+					return;
+				}
+				s_now = std::move(next);
+
+				const auto playedAt = std::chrono::steady_clock::time_point(std::chrono::steady_clock::duration(g_moveClipPhaseAt[step.gait].load()));
+				float off = 0.0f;
+				Shown game{};
+				const bool before = std::ssize(s_last) == numBones;
+				bool inStep = before && step.speed > 60.0f && now - playedAt < std::chrono::milliseconds(120) && load(step.gait, way, false, game);
+				if (inStep) {
+					const float phase = g_moveClipPhase[step.gait].load();
+					for (int q = 0; q < 2; ++q) {
+						Xf x{};
+						const V3 at = game.stride.foot[q][static_cast<int>(phase * MoveStride::kPhases) % MoveStride::kPhases];
+						if (!model(s_last.data(), legs[q].foot, x)) return;
+						off = std::max(off, Len(Sub(Rot(Yaw(restOf(game, step.angle)), x.t), at)));
+					}
+					inStep = off < 12.0f + 500.0f * std::min(dt, 0.04f);
+					s_phase = std::fmod(phase - game.stride.down[0] + 1.0f, 1.0f);
+				}
+				s_frozen = !inStep && before && step.speed > 60.0f;
+				if (!inStep) {
+					V3 at[2]{}, still[2]{};
+					for (int q = 0; q < 2; ++q) {
+						Xf x{};
+						if (!model(s_frozen ? s_last.data() : pose, legs[q].foot, x)) return;
+						at[q] = Rot(Yaw(restOf(s_now, step.angle)), x.t);
+					}
+					s_phase = std::fmod(MatchMoveStride(s_now.stride, at, still, off) - s_now.stride.down[0] + 1.0f, 1.0f);
+				}
+				if (s_frozen) s_from = s_last;
+				s_on = true;
+				s_spine = s_run = s_worst = 0.0f;
+				s_w = inStep ? 1.0f : 0.0f;
+				s_swap = 1.0f;
+				if (inStep && game.clip.path != s_now.clip.path) {
+					s_old = std::move(game);
+					s_swap = 0.0f;
+					s_swapLen = 0.30f;
+				}
+				s_in = -1.0f;
+				if (GetConfig().logDiagnostics && s_logs.fetch_add(1) < 120) {
+					logger::info("Dual attack legs: {} at {:.2f} of the stride, {} ({:.0f} u/s, {:.0f} deg off his facing, the clip's own {:.0f} u/s)", s_now.clip.path, s_phase,
+						std::format("{}, feet {:.0f} off", inStep ? "in step with his run" : s_frozen ? "out of the last pose" : "out of the swing", off), step.speed, step.angle / kDeg, s_now.stride.speed);
+				}
+			} else if (want) {
+				int way = s_now.way;
+				if (std::abs(WrapPi(step.angle - static_cast<float>(way) * kPi / 4.0f)) > 28.0f * kDeg) way = wayOf(step.angle);
+				const bool side = sideAt(step.gait, way, pace);
+				if ((way != s_now.way || step.gait != s_now.gait || side != s_now.side) && s_swap >= 1.0f) {
+					Shown next{};
+					if (load(step.gait, way, side, next)) {
+						if (next.clip.path != s_now.clip.path) {
+							s_swapLen = side != s_now.side ? 0.30f : 0.18f;
+							s_old = std::move(s_now);
+							s_swap = 0.0f;
+							if (GetConfig().logDiagnostics && s_logs.fetch_add(1) < 120) logger::info("Dual attack legs: {} takes over at {:.0f} u/s, {:.0f} deg off his facing", next.clip.path, step.speed, step.angle / kDeg);
+						}
+						s_now = std::move(next);
+					}
+				}
+			}
+
+			s_swap = std::min(1.0f, s_swap + dt / s_swapLen);
+			const auto stride = [&](const Shown& s, Legs& to) {
+				to.body.assign(pose, pose + numBones);
+				if (!SampleClipIntoPose(ctx, s.clip.path, std::fmod(s_phase + s.stride.down[0], 1.0f) * s.stride.length, 1.0f, &masks.nonCamera1P, to.body.data(), numBones)) return false;
+				const Q4 turn = Yaw(-restOf(s, step.angle));
+				const float ratio = std::clamp(step.speed / s.stride.speed, 0.0f, 3.0f), pacing = std::sqrt(ratio);
+				const float size = std::min(1.15f, pacing);
+				to.rate = size > 0.01f ? ratio / size : 0.0f;
+				for (int q = 0; q < 2; ++q) {
+					Xf hip{}, knee{}, foot{};
+					if (!model(to.body.data(), legs[q].thigh, hip) || !model(to.body.data(), legs[q].calf, knee) || !model(to.body.data(), legs[q].foot, foot)) return false;
+					V3 at = foot.t;
+					at.x = s.mean[q].x + (at.x - s.mean[q].x) * size;
+					at.y = s.mean[q].y + (at.y - s.mean[q].y) * size;
+					at.z = s.low[q] + (at.z - s.low[q]) * (0.4f + 0.6f * std::min(1.0f, size));
+					to.foot[q] = { Rot(turn, at), Rot(turn, KneePole(hip.t, knee.t, foot.t)), Norm(Mul(turn, foot.q)) };
+				}
+				Xf hips{}, parent{};
+				if (!model(to.body.data(), com, hips) || !model(to.body.data(), sk.parents[com], parent)) return false;
+				const V3 at = Rot(Conj(parent.q), Sub(Rot(turn, hips.t), parent.t));
+				auto& t = to.body[com].translation.quad.m128_f32;
+				t[0] = at.x;
+				t[1] = at.y;
+				t[2] = at.z;
+				StoreQ(to.body[com].rotation, Norm(Mul(Conj(parent.q), Mul(turn, hips.q))));
+				return true;
+			};
+			thread_local Legs tl_now, tl_old;
+			if (!stride(s_now, tl_now)) return;
+			auto& to = tl_now;
+			float length = s_now.stride.length;
+			if (s_swap < 1.0f && stride(s_old, tl_old)) {
+				const float back = 1.0f - Smooth01(s_swap);
+				for (std::int32_t i = 1; i < numBones; ++i) {
+					if (masks.nonCamera1P[i] && IsValidPoseTransform(to.body[i]) && IsValidPoseTransform(tl_old.body[i])) mix(to.body[i], tl_old.body[i], back);
+				}
+				for (int q = 0; q < 2; ++q) {
+					to.foot[q] = { lerp3(to.foot[q].at, tl_old.foot[q].at, back), lerp3(to.foot[q].pole, tl_old.foot[q].pole, back), Slerp(to.foot[q].turn, tl_old.foot[q].turn, back) };
+				}
+				to.rate = std::lerp(to.rate, tl_old.rate, back);
+				length = std::lerp(length, s_old.stride.length, back);
+			}
+
+			Xf chestNow{}, pelNow{}, pelRun{}, chestRun{}, spNow[2]{}, spRun[2]{};
+			if (!model(pose, sp[2], chestNow) || !model(pose, pel, pelNow) || !model(to.body.data(), pel, pelRun) || !model(to.body.data(), sp[2], chestRun)) return;
+			for (int j = 0; j < 2; ++j) {
+				if (!model(pose, sp[j], spNow[j]) || !model(to.body.data(), sp[j], spRun[j])) return;
+			}
+			const bool begins = s_in < 0.0f;
+			if (begins) {
+				s_in = 0.26f;
+				if (s_frozen) {
+					Xf was{};
+					const float turnBy = model(s_from.data(), pel, was) ? std::abs(VerticalTwist(was.q, pelRun.q)) : 0.0f;
+					s_in = 0.16f + 0.16f * std::clamp((turnBy - 30.0f * kDeg) / (60.0f * kDeg), 0.0f, 1.0f);
+				}
+				s_first = to.foot[0].at.z > to.foot[1].at.z ? 0 : 1;
+			}
+			if (!want && s_w >= 1.0f) s_first = to.foot[0].at.z > to.foot[1].at.z ? 0 : 1;
+			s_w = std::clamp(s_w + (want ? dt / s_in : -dt / (req.isInAir ? 0.10f : req.isAttacking && !step.swing ? 0.14f : 0.28f)), 0.0f, 1.0f);
+			if (s_w >= 1.0f || !want) s_frozen = false;
+			if (s_w <= 0.0f && !want) {
+				s_on = false;
+				return;
+			}
+			s_spine = std::min(1.0f, s_spine + dt / 0.16f);
+			s_run = std::clamp(s_run + ((want ? step.back : !req.isAttacking) ? dt / 0.34f : -dt / 0.12f), 0.0f, 1.0f);
+			const float w = Smooth01(s_w), run = Smooth01(s_run), over = run * w;
+			const float own = dt * to.rate / length;
+			bool inStep = true;
+			s_phase = std::fmod(s_phase + own, 1.0f);
+			if (!req.isAttacking) {
+				const auto at = std::chrono::steady_clock::time_point(std::chrono::steady_clock::duration(g_moveClipPhaseAt[s_now.gait].load()));
+				if (now - at < std::chrono::milliseconds(60)) {
+					const float gap = std::fmod(g_moveClipPhase[s_now.gait].load() - s_now.stride.down[0] - s_phase + 2.5f, 1.0f) - 0.5f;
+
+					s_phase = std::fmod(s_phase + std::clamp(gap * std::min(1.0f, dt / 0.12f), -0.35f * own, 0.35f * own) + 1.0f, 1.0f);
+					inStep = std::abs(gap) < 0.12f;
+				}
+			}
+			g_dualLegsInStep.store(inStep || !want);
+			if (want) {
+				g_runCoverPhase.store(std::fmod(s_phase + s_now.stride.down[0], 1.0f));
+				for (int q = 0; q < 2; ++q) g_runCoverDown[q].store(s_now.stride.down[q]);
+				g_runCoverAt.store(now.time_since_epoch().count());
+				g_dualLegsPhase.store(s_phase);
+				if (s_now.gait == 1) g_dualLegsRunAt.store(now.time_since_epoch().count());
+			}
+
+			Q4 chest = Slerp(chestNow.q, chestRun.q, over);
+			const float hipsRun = VerticalTwist(pelRun.q, restPel), hipsWish = SoftCap(0.8f * WrapPi(VerticalTwist(pelNow.q, restPel) - hipsRun), 42.0f * kDeg) * (1.0f - run);
+			s_hips = begins && !s_frozen && s_w < 0.5f ? hipsWish : begins ? 0.0f : s_hips + (hipsWish - s_hips) * (1.0f - std::exp(-dt / 0.05f));
+			const float left = WrapPi(VerticalTwist(chest, restSp[2]) - hipsRun - s_hips);
+			const float held = WrapPi(SoftCap(left, 62.0f * kDeg) - left) * (1.0f - run) * w;
+			chest = Norm(Mul(Yaw(held), chest));
+
+			thread_local std::vector<RE::hkQsTransform> tl_out, tl_base;
+			tl_base.assign(s_frozen ? s_from.data() : pose, (s_frozen ? s_from.data() : pose) + numBones);
+			tl_out.assign(pose, pose + numBones);
+			auto* out = tl_out.data();
+			Xf comRun{};
+			if (!model(to.body.data(), com, comRun)) return;
+			SetModelTurn(to.body.data(), numBones, sk, com, Norm(Mul(Yaw(s_hips), comRun.q)));
+			for (std::int32_t i = 1; i < numBones; ++i) {
+				if (!masks.nonCamera1P[i] || !IsValidPoseTransform(to.body[i]) || !IsValidPoseTransform(tl_base[i])) continue;
+				if (isLower(i)) {
+					out[i] = tl_base[i];
+					mix(out[i], to.body[i], w);
+				} else if (over > 0.0f) {
+					mix(out[i], to.body[i], over);
+				}
+			}
+			float shortBy = 0.0f;
+			for (int q = 0; q < 2; ++q) {
+				Xf hip{}, knee{}, foot{};
+				if (!model(tl_base.data(), legs[q].thigh, hip) || !model(tl_base.data(), legs[q].calf, knee) || !model(tl_base.data(), legs[q].foot, foot)) return;
+				const float x = std::clamp(s_w * 1.5f - (q == s_first ? 0.0f : 0.5f), 0.0f, 1.0f), share = Smooth01(x);
+				V3 goal = lerp3(foot.t, to.foot[q].at, share);
+				goal.z += std::min(7.0f, 0.25f * Len(Sub(foot.t, to.foot[q].at))) * 4.0f * x * (1.0f - x);
+				const V3 pole = lerp3(KneePole(hip.t, knee.t, foot.t), Rot(Yaw(0.45f * s_hips), to.foot[q].pole), share);
+				shortBy = std::max(shortBy, SolveTwoBone(out, numBones, sk, legs[q].thigh, legs[q].calf, legs[q].foot, goal, pole, Slerp(foot.q, Norm(Mul(Yaw(0.25f * s_hips), to.foot[q].turn)), share), 0.01f));
+			}
+			Xf hipsNow{};
+			if (!model(out, pel, hipsNow)) return;
+			const Q4 fromHips = Norm(Mul(hipsNow.q, Conj(restPel))), toChest = Norm(Mul(chest, Conj(restSp[2])));
+			const float shared = Smooth01(s_spine) * (1.0f - run) * w;
+			for (int j = 0; j < 2; ++j) {
+				SetModelTurn(out, numBones, sk, sp[j], Slerp(Slerp(spNow[j].q, spRun[j].q, over), Norm(Mul(Slerp(fromHips, toChest, static_cast<float>(j + 1) / 3.0f), restSp[j])), shared));
+			}
+			SetModelTurn(out, numBones, sk, sp[2], chest);
+			for (std::int32_t i = 1; i < numBones; ++i) {
+				if (masks.nonCamera1P[i] && !IsValidPoseTransform(out[i])) return;
+			}
+			std::copy(out + 1, out + numBones, pose + 1);
+
+			const float twist = std::abs(WrapPi(VerticalTwist(chest, restSp[2]) - VerticalTwist(hipsNow.q, restPel))) / kDeg;
+			if (w >= 1.0f && twist > s_worst + 12.0f) {
+				s_worst = twist;
+				if (GetConfig().logDiagnostics && s_logs.fetch_add(1) < 120) {
+					logger::info("Dual attack legs: chest {:.0f} deg off the hips (hips turned {:.0f}, chest held back {:.0f}), step rate {:.2f}, step length {:.2f}, foot short by {:.1f}", twist, s_hips / kDeg, held / kDeg,
+						to.rate, std::min(1.15f, std::sqrt(step.speed / s_now.stride.speed)), shortBy);
+				}
 			}
 		}
 
@@ -5317,21 +7084,68 @@ namespace VPC::PoseEngine
 			}
 		}
 
+		constexpr const char* kLeftGuardClip = "Animations\\Tor_BlockIdle.hkx";
+
+		void ApplyLeftSpellGuard(const RE::hkbContext& ctx, const ActorPoseRequest& req, const BoneMaskCache& masks, RE::hkQsTransform* pose, std::int32_t numBones)
+		{
+			using namespace ArmMath;
+			const float w = std::clamp(req.leftSpellGuardWeight, 0.0f, 1.0f);
+			if (w <= 0.001f || !req.isPlayer) return;
+			const int view = masks.isFirstPerson ? 1 : 0;
+			const std::int16_t clav = masks.arm.lClav, hand = masks.arm.lHand;
+			SkeletonInfo sk{};
+			if (clav <= 0 || clav >= numBones || hand <= 0 || hand >= numBones || !GetSkeletonInfo(ctx, numBones, sk) || !sk.parents || sk.parents[clav] < 0) return;
+			const std::int16_t chest = sk.parents[clav];
+			const auto* clip = ClipReplacer::FindLoadedAnimation(ctx, kLeftGuardClip);
+			const float dur = clip && clip->animation ? std::max(0.05f, clip->animation->duration) : 0.0f;
+			thread_local std::vector<RE::hkQsTransform> tl_clip;
+			tl_clip.assign(pose, pose + numBones);
+			const float at = dur > 0.0f ? std::fmod(std::chrono::duration<float>(std::chrono::steady_clock::now().time_since_epoch() % std::chrono::hours(1)).count(), dur) : 0.0f;
+			const bool sampled = dur > 0.0f && SampleClipIntoPose(ctx, kLeftGuardClip, at, 1.0f, nullptr, tl_clip.data(), numBones);
+			static std::atomic_int s_logged[2]{};
+			static std::atomic_bool s_was[2]{};
+			if (s_was[view].exchange(sampled) != sampled && GetConfig().logDiagnostics && s_logged[view].fetch_add(1) < 10) {
+				logger::info("Spell and weapon: left guard arm {} person, {} {}", view ? "first" : "third", kLeftGuardClip, sampled ? "on the arm" : "not loaded yet, queued");
+			}
+			Xf chestClip{}, chestNow{};
+			if (!sampled || !ModelTransform(tl_clip.data(), numBones, sk.parents, chest, chestClip) || !ModelTransform(pose, numBones, sk.parents, chest, chestNow)) return;
+			const float turn = std::clamp(VerticalTwist(chestClip.q, chestNow.q), -0.7f, 0.7f);
+			StoreQ(tl_clip[clav].rotation, Norm(Mul(Conj(chestNow.q), Mul(Yaw(turn), Mul(chestNow.q, LoadQ(tl_clip[clav].rotation))))));
+			const float tip = view ? 0.26f : 0.44f;
+
+			thread_local std::vector<RE::hkQsTransform> tl_to;
+			tl_to.assign(pose, pose + numBones);
+			const auto grip = [&](std::int32_t i) { return i < std::ssize(masks.leftHandGrip) && masks.leftHandGrip[i]; };
+			for (std::int32_t i = 1; i < numBones && i < std::ssize(masks.armBonesL); ++i) {
+				if (masks.armBonesL[i] && !grip(i) && IsValidPoseTransform(tl_clip[i])) tl_to[i] = tl_clip[i];
+			}
+			Xf fore{}, handNow{};
+			const std::int16_t up = sk.parents[hand];
+			if (up < 0 || !ModelTransform(tl_to.data(), numBones, sk.parents, up, fore) || !ModelTransform(tl_to.data(), numBones, sk.parents, hand, handNow)) return;
+			StoreQ(tl_to[hand].rotation, Norm(Mul(Conj(fore.q), Mul(AxisAngle({ 0.0f, -1.0f, 0.0f }, tip), handNow.q))));
+			for (std::int32_t i = 1; i < numBones && i < std::ssize(masks.armBonesL); ++i) {
+				if (!masks.armBonesL[i] || grip(i) || !IsValidPoseTransform(tl_to[i]) || !IsValidPoseTransform(pose[i])) continue;
+				pose[i].rotation = SlerpQuat(pose[i].rotation, tl_to[i].rotation, w);
+				for (int k = 0; k < 3; ++k) pose[i].translation.quad.m128_f32[k] = std::lerp(pose[i].translation.quad.m128_f32[k], tl_to[i].translation.quad.m128_f32[k], w);
+			}
+		}
+
 		void ApplySprintJumpArms(const RE::hkbContext& ctx, const ActorPoseRequest& req, const BoneMaskCache& masks,
 			RE::hkQsTransform* pose, std::int32_t numBones)
 		{
 			const auto& cfg = GetConfig();
 			const float w = std::clamp(req.jumpArmWeight, 0.0f, 1.0f);
 			if (!cfg.sprintJumpArms || !req.isPlayer || masks.isFirstPerson || w <= 0.001f) return;
-			auto part = [&](const char* clip, bool timed, const std::vector<std::uint8_t>& mask, const char* what) {
-				if (!clip) return;
+			auto part = [&](const char* clip, bool timed, const std::vector<std::uint8_t>& mask, const char* what, float cast) {
+				const float share = w * (1.0f - std::clamp(cast, 0.0f, 1.0f));
+				if (!clip || share <= 0.001f) return;
 				float t = 0.0f;
 				if (timed) {
 					const auto* b = ClipReplacer::FindLoadedAnimation(ctx, clip);
 					const float dur = b && b->animation ? std::max(0.05f, b->animation->duration) : 1.0f;
 					t = std::clamp(req.jumpArmTime, 0.0f, std::max(0.0f, dur - 0.01f));
 				}
-				const bool sampled = SampleClipIntoPose(ctx, clip, t, w, &mask, pose, numBones);
+				const bool sampled = SampleClipIntoPose(ctx, clip, t, share, &mask, pose, numBones);
 				if (cfg.logDiagnostics && FirstArmLog(std::string("jumparm|") + what + (sampled ? "|on|" : "|wait|") + clip)) {
 					logger::info("Jump arms in the air: {} from {} ({})", what, clip, sampled ? "sampled" : "not loaded yet, queued");
 				}
@@ -5342,8 +7156,93 @@ namespace VPC::PoseEngine
 				SampleClipIntoPose(ctx, req.jumpTorsoClip ? req.jumpTorsoClip : "", std::clamp(req.jumpArmTime, 0.0f, std::max(0.0f, dur - 0.01f)),
 					std::clamp(req.jumpTorsoWeight, 0.0f, 1.0f), &masks.jumpTorso, pose, numBones);
 			}
-			part(req.jumpArmClipR, req.jumpArmTimedR, masks.armBonesR, "right arm");
-			part(req.jumpArmClipL, req.jumpArmTimedL, masks.armBonesL, "left arm");
+			part(req.jumpArmClipR, req.jumpArmTimedR, masks.armBonesR, "right arm", req.castArmWeight[1]);
+			part(req.jumpArmClipL, req.jumpArmTimedL, masks.armBonesL, "left arm", req.castArmWeight[0]);
+		}
+
+		void ApplyAirCast(const RE::hkbContext& ctx, const ActorPoseRequest& req, const BoneMaskCache& masks, RE::hkQsTransform* pose, std::int32_t numBones)
+		{
+			struct Seen
+			{
+				float time{ 0.0f }, most[2]{}, turn{ 0.0f }, shift{ 0.0f }, side[2]{}, step{ 0.0f }, last{ 0.0f };
+				bool root{ false };
+				int frames{ 0 };
+			};
+			static Seen s_seen;
+			static std::chrono::steady_clock::time_point s_last{};
+			const auto now = std::chrono::steady_clock::now();
+			const float dt = std::clamp(std::chrono::duration<float>(now - s_last).count(), 0.0f, 0.1f);
+			s_last = now;
+			const auto& cfg = GetConfig();
+			const float jump = cfg.sprintJumpArms && !req.poseBusy && !masks.isFirstPerson ? std::clamp(req.jumpArmWeight, 0.0f, 1.0f) : 0.0f;
+			const float w[2]{ jump * std::clamp(req.castArmWeight[0], 0.0f, 1.0f), jump * std::clamp(req.castArmWeight[1], 0.0f, 1.0f) };
+			if (w[0] <= 0.001f && w[1] <= 0.001f) {
+				static int s_logs = 0;
+				if (s_seen.frames > 0 && cfg.logDiagnostics && s_logs++ < 150) {
+					logger::info("Cast in the air: {:.2f} s, cast on the arm left {:.2f} right {:.2f} ({}), chest turned {:.0f}, heading taken off {:.0f}, arm to the side left {:.0f} right {:.0f}; largest chest change in a frame {:.1f} deg",
+						s_seen.time, s_seen.most[0], s_seen.most[1], s_seen.root ? "root graph's pose" : "no root pose, the graph's arms as they are", s_seen.turn, s_seen.shift,
+						s_seen.side[0], s_seen.side[1], s_seen.step);
+				}
+				s_seen = {};
+				return;
+			}
+			SkeletonInfo sk{};
+			if (!GetSkeletonInfo(ctx, numBones, sk) || !sk.parents) return;
+			const CastAim::Bones bones = CastBones(masks, sk, numBones, req);
+			if (!bones.Valid()) return;
+			thread_local std::vector<RE::hkQsTransform> tl_root;
+			thread_local std::vector<StepCore::Bone> tl_ground, tl_now;
+			CastAim::AirResult r{};
+			bool done = GetRootPose(tl_root, numBones);
+			for (std::int32_t i = 1; done && i < numBones; ++i) {
+				const bool used = (i < std::ssize(masks.armBonesL) && masks.armBonesL[i]) || (i < std::ssize(masks.armBonesR) && masks.armBonesR[i]) || i == masks.comIdx ||
+					i == bones.spine[0] || i == bones.spine[1] || i == bones.spine[2];
+				if (used && (!IsValidPoseTransform(tl_root[i]) || !IsValidPoseTransform(pose[i]))) done = false;
+			}
+			if (done) {
+				ReadBones(tl_root.data(), numBones, tl_ground);
+				ReadBones(pose, numBones, tl_now);
+				done = CastAim::AirCast(tl_now.data(), tl_ground.data(), bones, w, r);
+			}
+			for (std::int32_t i = 1; done && i < numBones; ++i) {
+				const auto& q = tl_now[i].q;
+				const auto& t = tl_now[i].t;
+				if (!std::isfinite(q.x + q.y + q.z + q.w + t.x + t.y + t.z)) done = false;
+			}
+			if (done) {
+				const auto store = [&](std::int32_t i) {
+					const auto& q = tl_now[i].q;
+					const auto& t = tl_now[i].t;
+					auto& rot = pose[i].rotation.vec.quad.m128_f32;
+					auto& pos = pose[i].translation.quad.m128_f32;
+					rot[0] = q.x;
+					rot[1] = q.y;
+					rot[2] = q.z;
+					rot[3] = q.w;
+					pos[0] = t.x;
+					pos[1] = t.y;
+					pos[2] = t.z;
+				};
+				for (const int i : { bones.spine[0], bones.spine[1], bones.spine[2], bones.neck, bones.head }) store(i);
+				for (int s = 0; s < 2; ++s) {
+					const int top = bones.arm[s].clavicle;
+					for (std::int32_t i = top; w[s] > 0.0f && i < numBones; ++i) {
+						if (CastAim::Under(bones.rig, i, top)) store(i);
+					}
+				}
+			}
+			s_seen.time += dt;
+			if (s_seen.frames > 0) s_seen.step = std::max(s_seen.step, std::abs(r.turn - s_seen.last));
+			s_seen.last = r.turn;
+			s_seen.root = done;
+			++s_seen.frames;
+			if (std::abs(r.turn) > std::abs(s_seen.turn)) s_seen.turn = r.turn;
+			if (std::abs(r.shift) > std::abs(s_seen.shift)) s_seen.shift = r.shift;
+			for (int s = 0; s < 2; ++s) {
+				if (w[s] < s_seen.most[s] || w[s] <= 0.0f) continue;
+				s_seen.most[s] = w[s];
+				s_seen.side[s] = r.side[s];
+			}
 		}
 
 		using FnClipActivate = void (*)(RE::hkbClipGenerator*, const RE::hkbContext&);
@@ -5455,7 +7354,12 @@ namespace VPC::PoseEngine
 			auto* actor = mod && GetConfig().enabled ? HolderActor(GetAnimGraph(ctx)) : nullptr;
 			const bool player = actor && actor->IsPlayerRef();
 			auto* at = static_cast<std::uint8_t*>(mod);
-			if (const float speed = DualMounted::BlockLegSpeed(); player && speed >= 0.0f) *reinterpret_cast<float*>(at + 0x58) = speed;
+			float legs = player ? DualMounted::BlockLegSpeed() : -1.0f;
+			if (player && legs < 0.0f) {
+				ActorPoseRequest req{};
+				if (const float run = DualMounted::RunLegSpeed(); run >= 0.0f && TryGetSnapshot(actor->GetFormID(), req) && TwoWeapons(req)) legs = run;
+			}
+			if (legs >= 0.0f) *reinterpret_cast<float*>(at + 0x58) = legs;
 			g_origSpeedSamplerUpdate(mod, ctx, dt);
 			if (player) HoldSampledSpeed(at, *reinterpret_cast<float*>(at + 0x5C), ClipReplacer::IsFirstPersonProject(ctx));
 		}
@@ -5932,6 +7836,7 @@ namespace VPC::PoseEngine
 			blade[1] = rt >= 1 && rt <= 6;
 			shaft = rt == 5 || rt == 6;
 			if ((left1H && right1H) || (!left && !right)) return 0;
+			if (right1H && left && left->Is(RE::FormType::Spell)) return 2;
 			if (rt == 5 || rt == 6) return 2;
 			if (left || rt == 7 || rt == 9) return 1;
 			return 2;
@@ -6293,7 +8198,8 @@ namespace VPC::PoseEngine
 				return now - std::chrono::steady_clock::duration(stamp) <= std::chrono::milliseconds(ms);
 			};
 			const bool ownLegs = fresh(g_holdSprintPhaseAt.load(), 150), bowRun = !ownLegs && fresh(g_bowRunPhaseAt.load(), 60);
-			if (!ownLegs && !bowRun) return false;
+			const bool dualRun = !ownLegs && !bowRun && fresh(g_dualLegsRunAt.load(), 100);
+			if (!ownLegs && !bowRun && !dualRun) return false;
 			std::string lower = clip->animationName.c_str();
 			std::transform(lower.begin(), lower.end(), lower.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
 			const auto endsWith = [&](std::string_view tail) { return lower.size() >= tail.size() && lower.compare(lower.size() - tail.size(), tail.size(), tail) == 0; };
@@ -6305,7 +8211,7 @@ namespace VPC::PoseEngine
 			const float dur = b && b->animation ? b->animation->duration : 0.6f;
 			if (std::fabs(dur - 0.6f) > 0.05f) return false;
 			if (bowRun && (!endsWith("bow_sprint.hkx") || ClipReplacer::IsFirstPersonProject(ctx))) return false;
-			phaseOut = std::fmod((bowRun ? g_bowRunPhase.load() : g_holdSprintPhase.load()) + offset, 1.0f);
+			phaseOut = std::fmod((bowRun ? g_bowRunPhase.load() : dualRun ? g_dualLegsPhase.load() + 0.056f : g_holdSprintPhase.load()) + offset, 1.0f);
 			savedStart = clip->startTime;
 			clip->startTime = phaseOut * dur;
 			return true;
@@ -6327,6 +8233,22 @@ namespace VPC::PoseEngine
 			return true;
 		}
 
+		bool ApplyBashPhaseMatch(RE::hkbClipGenerator* clip, const RE::hkbContext& ctx, RE::Actor* actor, float& savedStart, float& phaseOut)
+		{
+			if (!clip || !actor || !actor->IsPlayerRef() || !clip->animationName.c_str() || !GetConfig().enabled) return false;
+			if (g_bashStrideAt.load() == 0 || SinceStamp(g_bashStrideAt) > std::chrono::milliseconds(100)) return false;
+			std::string lower = clip->animationName.c_str();
+			std::transform(lower.begin(), lower.end(), lower.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+			int kind = 0, gait = 0;
+			if ((MoveClipWay(lower, gait) < 0 && BowMoveClipWay(lower, kind, gait) < 0) || ClipReplacer::IsFirstPersonProject(ctx)) return false;
+			const auto* b = ClipReplacer::FindLoadedAnimation(ctx, clip->animationName.c_str());
+			if (!b || !b->animation || b->animation->duration < 0.3f || b->animation->duration > 3.0f) return false;
+			phaseOut = Phase01(g_bashStridePhase.load() + g_bashStrideDown[gait][0].load());
+			savedStart = clip->startTime;
+			clip->startTime = phaseOut * b->animation->duration;
+			return true;
+		}
+
 		bool ApplyBowRedrawStart(RE::hkbClipGenerator* clip, RE::Actor* actor, float& savedStart)
 		{
 			if (!clip || !clip->animationName.c_str() || clip->startTime > 0.01f || SinceStamp(g_bowRedrawAt) > std::chrono::milliseconds(1500) || g_bowRedrawFrom.load() < 0.02f) return false;
@@ -6342,6 +8264,7 @@ namespace VPC::PoseEngine
 		void HookedClipActivate(RE::hkbClipGenerator* clip, const RE::hkbContext& ctx)
 		{
 			FrameCost::Scope fc(FrameCost::kClipActivate);
+			ForgetBashAndBowClips(clip);
 			auto* ag = GetAnimGraph(ctx);
 			auto* actor = HolderActor(ag);
 			ApplyRollWindupSpeed(clip, actor);
@@ -6352,7 +8275,8 @@ namespace VPC::PoseEngine
 			if (clip && !swimSwapped) clip->animationBindingIndex = ClipReplacer::DrawnSprintBinding(clip, ctx, actor, clip->animationBindingIndex);
 			float savedStart = 0.0f, matchPhase = 0.0f;
 			const bool sprintMatched = ApplySprintPhaseMatch(clip, ctx, actor, savedStart, matchPhase);
-			const bool phaseMatched = sprintMatched || ApplyRunPhaseMatch(clip, ctx, actor, savedStart, matchPhase);
+			const bool runMatched = sprintMatched || ApplyRunPhaseMatch(clip, ctx, actor, savedStart, matchPhase);
+			const bool phaseMatched = runMatched || ApplyBashPhaseMatch(clip, ctx, actor, savedStart, matchPhase);
 			float savedDraw = 0.0f;
 			const bool redraw = !phaseMatched && ApplyBowRedrawStart(clip, actor, savedDraw);
 			fc.Exclude([&] { CallClipActivate(clip, ctx); });
@@ -6367,7 +8291,10 @@ namespace VPC::PoseEngine
 				if (GetConfig().logDiagnostics) {
 					static std::atomic_int s_logged{ 0 };
 					static std::atomic_int s_runLogged{ 0 };
-					if (!sprintMatched) {
+					if (!runMatched) {
+						static std::atomic_int s_bashLogged{ 0 };
+						if (s_bashLogged.fetch_add(1) < 60) logger::info("Bash on the move: the game's {} started at {:.2f} of its stride (local time now {:.3f} s)", clip->animationName.c_str(), matchPhase, started);
+					} else if (!sprintMatched) {
 						if (s_runLogged.fetch_add(1) < 40) logger::info("Run after a power attack: the game's {} started at {:.2f} of its stride (local time now {:.3f} s)", clip->animationName.c_str(), matchPhase, started);
 					} else if (s_logged.fetch_add(1) < 40) {
 						logger::info("Sprint hand-over: {} started at {:.2f} of its cycle (VPC's legs at {:.2f}, bow run at {:.2f}; local time now {:.3f} s)",
@@ -6394,14 +8321,16 @@ namespace VPC::PoseEngine
 			if (lower.ends_with("bow_runforward.hkx") && !ClipReplacer::IsFirstPersonProject(ctx)) g_bowRunClip.store(clip);
 			NoteRunClipStart(clip, ctx, lower);
 			NoteMoveClip(clip, ctx, lower, actor->GetFormID());
+			NoteBashAndBowClips(clip, ctx, lower);
 
-			if (lower.ends_with("_runforward.hkx") && lower.find("bow") == std::string::npos && !ClipReplacer::IsFirstPersonProject(ctx)) {
+			if (lower.ends_with("_runforward.hkx") && !ClipReplacer::IsFirstPersonProject(ctx)) {
 				const auto* bound = clip->binding ? clip->binding : (clip->animationControl ? clip->animationControl->binding : nullptr);
 				if (bound && bound->animation && bound->animation->duration > 0.4f && bound->animation->duration < 1.1f) {
 					std::string path = ClipReplacer::GetBoundAnimationName(ctx, clip->animationBindingIndex);
 					{
 						std::lock_guard lk(g_runPathMutex);
 						g_runPath = path.empty() ? orig : path;
+						g_runHands = RunHands(lower);
 					}
 					g_runLength.store(bound->animation->duration);
 					g_runPhase.store(std::fmod(std::max(0.0f, clip->localTime) / bound->animation->duration, 1.0f));
@@ -6624,9 +8553,7 @@ namespace VPC::PoseEngine
 				}
 			}
 
-			if (attackClip && !chargeClip && GetConfig().waterAttackSlow && req.submergeLevel > 0.25f) {
-				clipDt *= 1.0f - std::clamp(GetConfig().waterAttackSpeedReduction, 0.0f, 80.0f) / 100.0f * std::clamp((req.submergeLevel - 0.25f) / 0.30f, 0.0f, 1.0f);
-			}
+			if (attackClip && !chargeClip) clipDt *= WaterAttackSpeed(req.submergeLevel);
 			if (attackClip && Blocking::IsAttackCancelBraking()) {
 				clipDt = dt * 0.15f;
 			} else if (chargeClip) {
@@ -6641,7 +8568,9 @@ namespace VPC::PoseEngine
 					clipDt = dt * std::clamp(GetConfig().powerChargeSpeed, 1.0f, 3.0f);
 				}
 			}
+			KeepBashTime(clip);
 			fc.Exclude([&] { g_origClipUpdate(clip, ctx, clipDt); });
+			TrackBashAndBowClips(clip);
 			if (clip && clip == g_bowDrawClip.load(std::memory_order_relaxed)) {
 				g_bowDrawTime.store(clip->localTime);
 				g_bowDrawAt.store(std::chrono::steady_clock::now().time_since_epoch().count());
@@ -6701,6 +8630,7 @@ namespace VPC::PoseEngine
 			if (clip == g_bowDrawClip.load(std::memory_order_relaxed)) g_bowDrawClip.store(nullptr);
 			if (clip == g_bowRunClip.load(std::memory_order_relaxed)) g_bowRunClip.store(nullptr);
 			if (clip == g_bashClips.playing.load(std::memory_order_relaxed)) g_bashClips.playing.store(nullptr);
+			ForgetBashAndBowClips(clip);
 			for (auto& r : g_moveClipPlaying) {
 				if (clip == r.load(std::memory_order_relaxed)) r.store(nullptr, std::memory_order_relaxed);
 			}
@@ -6730,6 +8660,36 @@ namespace VPC::PoseEngine
 		std::atomic<float> g_leftFistTime{ 0.0f }, g_leftFistSpeed{ 1.0f };
 		std::atomic<std::int64_t> g_leftFistAt{ 0 };
 		std::atomic_bool g_leftFistFP{ false };
+		struct LeftSwing
+		{
+			std::atomic<float> time{ 0.0f }, speed{ 1.0f };
+			std::atomic<std::int64_t> at{ 0 };
+		};
+
+		LeftSwing g_leftSwing[2];
+
+		void NoteLeftSwingClip(const RE::hkbClipGenerator* clip, RE::BShkbAnimationGraph* ag)
+		{
+			static constexpr std::string_view kTail = "jlha_lh_attackpowerfwd.hkx";
+			const char* name = clip->animationName.c_str();
+			if (!name || clip->cropEndAmountLocalTime > 0.0f || clip->cropStartAmountLocalTime > 0.0f) return;
+			const std::size_t len = std::strlen(name);
+			if (len < kTail.size() || _strnicmp(name + len - kTail.size(), kTail.data(), kTail.size()) != 0) return;
+			const RE::hkaAnimationBinding* bound = clip->binding;
+			if (!bound && clip->animationControl) bound = clip->animationControl->binding;
+			if (!bound || !bound->animation || std::abs(bound->animation->duration - 1.5f) > 0.02f) return;
+			const char* project = ag ? ag->projectName.c_str() : nullptr;
+			const bool first = project && LowerStr(project).find("firstperson") != std::string::npos;
+			auto& swing = g_leftSwing[first ? 1 : 0];
+			swing.time.store(clip->localTime);
+			swing.speed.store(clip->playbackSpeed);
+			const auto now = std::chrono::steady_clock::now().time_since_epoch().count();
+			const auto last = swing.at.exchange(now);
+			static std::atomic_int s_logs{ 0 };
+			if (GetConfig().logDiagnostics && std::chrono::steady_clock::duration(now - last) > std::chrono::milliseconds(200) && s_logs.fetch_add(1) < 40) {
+				logger::info("Left weapon power attack: travel matched to the right-hand swing from {:.2f} s of the {}-person clip", clip->localTime, first ? "first" : "third");
+			}
+		}
 
 		void NoteLeftFistClip(const RE::hkbClipGenerator* clip, RE::BShkbAnimationGraph* ag)
 		{
@@ -6753,6 +8713,7 @@ namespace VPC::PoseEngine
 			float timeOffset)
 		{
 			FrameCost::Scope fc(FrameCost::kClipGenerate);
+			KeepBashTime(clip);
 			fc.Exclude([&] { g_origClipGenerate(clip, ctx, activeChildren, output, timeOffset); });
 
 			const auto& cfg = GetConfig();
@@ -6764,6 +8725,7 @@ namespace VPC::PoseEngine
 			if (actor->IsPlayerRef()) NoteLeftFistClip(clip, ag);
 			ActorPoseRequest req{};
 			if (!TryGetSnapshot(actor->GetFormID(), req)) return;
+			if (req.isPlayer && TwoWeapons(req)) NoteLeftSwingClip(clip, ag);
 
 			RE::hkQsTransform* pose = nullptr;
 			std::int32_t numBones = 0;
@@ -6914,7 +8876,7 @@ namespace VPC::PoseEngine
 				}
 			}
 
-			if (req.isPlayer) ApplyDodgePose(ctx, req, *masks, pose, numBones);
+			if (req.isPlayer && (masks->isFirstPerson || !IsAdditivePose(output))) ApplyDodgePose(ctx, req, *masks, pose, numBones);
 		}
 
 		void HookedGraphUpdate(RE::hkbBehaviorGraph* graph, const RE::hkbContext& ctx, float dt)
@@ -6952,7 +8914,7 @@ namespace VPC::PoseEngine
 			const auto masks = GetOrBuildMasks(ag);
 			if (!masks || !masks->initialized) return;
 
-			ApplyDodgePose(ctx, req, *masks, pose, numBones);
+			if (masks->isFirstPerson || !IsAdditivePose(output)) ApplyDodgePose(ctx, req, *masks, pose, numBones);
 
 			const bool rootGraph = graph == ctx.character->behaviorGraph.get();
 			if (req.isPlayer && !masks->isFirstPerson && cfg.logDiagnostics) {
@@ -7176,9 +9138,11 @@ namespace VPC::PoseEngine
 				RE::hkQsTransform* pose1P = nullptr;
 				std::int32_t numBones1P = 0;
 				if (!GetTrack2Pose(output, pose1P, numBones1P)) return;
+				ApplyHoldRaise(*masks, pose1P, numBones1P);
 				ApplyBowLower(ctx, req, *masks, pose1P, numBones1P);
 				if (!req.poseBusy) ApplyFastGuard(ctx, *masks, false, false, pose1P, numBones1P);
 				ApplyGuardHold(req, *masks, false, pose1P, numBones1P);
+				ApplyLeftSpellGuard(ctx, req, *masks, pose1P, numBones1P);
 				ApplyBlockJolt(ctx, *masks, pose1P, numBones1P);
 				if (req.swimWeaponVisible) ShowWeaponFloatSlots(output);
 
@@ -7213,7 +9177,7 @@ namespace VPC::PoseEngine
 
 				if (req.swimGripWeight > 0.001f && !req.dodgeActive) {
 					bool sampled = false;
-					for (const char* src : { "Animations\\DW1HM1HMIdle.hkx", "Animations\\1hm_idle.hkx" }) {
+					for (const char* src : { req.gripBow ? "Animations\\Bow_IdleHeld.hkx" : "Animations\\DW1HM1HMIdle.hkx", "Animations\\1hm_idle.hkx" }) {
 						bool r = !req.gripRight, l = !req.gripLeft;
 						if (req.gripRight) r = SampleClipIntoPose(ctx, src, 0.0f, req.swimGripWeight, &masks->rightHandGrip, pose1P, numBones1P);
 						if (req.gripLeft) l = SampleClipIntoPose(ctx, src, 0.0f, req.swimGripWeight, &masks->leftHandGrip, pose1P, numBones1P);
@@ -7265,6 +9229,7 @@ namespace VPC::PoseEngine
 			ApplySteadyAirTorso(ctx, req, *masks, pose, numBones);
 			ApplyJumpHeadAhead(ctx, req, *masks, pose, numBones);
 			ApplyFistJumpGuard(ctx, req, *masks, pose, numBones);
+			ApplyAirCast(ctx, req, *masks, pose, numBones);
 			const float blockLegs = DualMounted::BlockLegSpeed();
 			const bool blockWalk = req.isMoving && (blockLegs < 0.0f || blockLegs > 1.0f);
 			StepShieldBash(req);
@@ -7276,6 +9241,8 @@ namespace VPC::PoseEngine
 			LookAtChest(ctx, *masks, pose, numBones, 2);
 			ApplyHoldSprintLegs(ctx, req, *masks, pose, numBones);
 			ApplyRunAfterSwing(ctx, req, *masks, pose, numBones);
+			ApplyBashStride(ctx, req, *masks, pose, numBones);
+			ApplyDualAttackLegs(ctx, req, *masks, pose, numBones);
 			ApplyShieldBash(ctx, *masks, pose, numBones);
 			ApplySneakAttackLegs(ctx, req, *masks, pose, numBones);
 			ApplyHoldRaise(*masks, pose, numBones);
@@ -7283,15 +9250,17 @@ namespace VPC::PoseEngine
 			{
 				if (!req.poseBusy) ApplyFastGuard(ctx, *masks, blockWalk, !req.isInAir && !req.dodgeActive && !req.isSwimming && !req.isMounted, pose, numBones);
 			}
+			ApplyLeftSpellGuard(ctx, req, *masks, pose, numBones);
 			ApplyBlockTorsoKick(ctx, *masks, g_stand, pose, numBones);
 			ApplyBlockJolt(ctx, *masks, pose, numBones);
 
 			if (cfg.mountedCasting && req.isMounted && req.isCastingMounted && !req.poseBusy) {
 				SampleClipIntoPose(ctx, "Animations\\mt_idle.hkx", 0.0f, 0.85f, &masks->leftArm, pose, numBones);
+				const float pitch = MountedAimPitch(req) / 3.0f;
 				for (int i = 0; i < 3; ++i) {
 					const auto idx = masks->spineIdx[i];
 					if (idx > 0 && idx < numBones) {
-						pose[idx].rotation = MulQuat(pose[idx].rotation, QuatFromEulerXZY(req.aimPitchRad * 0.30f, 0.0f, 0.0f));
+						pose[idx].rotation = MulQuat(pose[idx].rotation, QuatFromEulerXZY(pitch, 0.0f, 0.0f));
 					}
 				}
 			}
@@ -7320,7 +9289,8 @@ namespace VPC::PoseEngine
 					sampledR = SampleClipIntoPose(ctx, "Animations\\1hm_idle.hkx", 0.0f, req.swimGripWeight, &masks->rightHandGrip, pose, numBones);
 				}
 				if (req.gripLeft) {
-					sampledL = SampleClipIntoPose(ctx, "Animations\\1hm_idle.hkx", 0.0f, req.swimGripWeight, &masks->leftHandGrip, pose, numBones);
+					sampledL = req.gripBow && SampleClipIntoPose(ctx, "Animations\\Bow_IdleHeld.hkx", 0.0f, req.swimGripWeight, &masks->leftHandGrip, pose, numBones);
+					if (!sampledL) sampledL = SampleClipIntoPose(ctx, "Animations\\1hm_idle.hkx", 0.0f, req.swimGripWeight, &masks->leftHandGrip, pose, numBones);
 				}
 				if (cfg.logDiagnostics) {
 					static std::atomic_bool s_gripLogged{ false };
@@ -7348,14 +9318,19 @@ namespace VPC::PoseEngine
 			}
 			ApplySwimTilt(ctx, req, *masks, pose, numBones);
 			ApplyTorchArmSteady(ctx, req, *masks, pose, numBones);
+			ApplyCastAhead(ctx, req, *masks, pose, numBones);
+			ApplyCastArmAim(ctx, req, *masks, pose, numBones);
 
 			ApplySwimLookFade(req, *masks, pose, numBones);
 			ApplyBowSprintCrossFade(ctx, *masks, pose, numBones);
-			ApplyLandingFade(req, *masks, pose, numBones);
-			ApplyLandingDip(ctx, req, *masks, pose, numBones);
+			ApplyLandingFade(ctx, req, *masks, pose, numBones);
 			ApplySteadyGuard(ctx, req, *masks, pose, numBones);
 			LookAtChest(ctx, *masks, pose, numBones, 3);
 			ApplyPlayerStep(ctx, actor, req, *masks, pose, numBones);
+			ApplyJumpSteady(ctx, actor, req, *masks, pose, numBones);
+
+			ApplyLandingDip(ctx, req, *masks, pose, numBones);
+			TraceLanding(ctx, req, *masks, pose, numBones);
 			TraceBash(ctx, req, *masks, pose, numBones);
 			TracePose(ctx, req, *masks, pose, numBones);
 		}
@@ -7419,6 +9394,7 @@ namespace VPC::PoseEngine
 		if (!g_holdRaise.source.empty() && std::chrono::steady_clock::now() - g_holdRaise.start < std::chrono::milliseconds(100)) return;
 		++g_holdRaise.token;
 		g_holdRaise.cancel = false;
+		g_holdRaise.lower = false;
 		g_holdRaise.duration = std::clamp(duration, 0.05f, 2.0f);
 		g_holdRaise.legDuration = std::min(0.25f, g_holdRaise.duration);
 	}
@@ -7432,9 +9408,53 @@ namespace VPC::PoseEngine
 		return true;
 	}
 
+	bool GetBashStride(float& phase, float& left, float& right)
+	{
+		if (g_bashStrideAt.load() == 0 || SinceStamp(g_bashStrideAt) > std::chrono::milliseconds(80)) return false;
+		left = g_bashStrideDown[0][0].load();
+		right = g_bashStrideDown[0][1].load();
+		phase = Phase01(g_bashStridePhase.load() + left);
+		return true;
+	}
+
+	bool BashRuns()
+	{
+		for (const auto& b : g_bashNow) {
+			if (b.at.load() != 0 && !b.charge.load() && SinceStamp(b.at) < std::chrono::milliseconds(100) && (b.length.load() <= 0.0f || b.time.load() < b.length.load() - 0.02f)) return true;
+		}
+		return false;
+	}
+
+	bool BashWindsUp()
+	{
+		for (const auto& b : g_bashNow) {
+			if (b.clip.load() && b.windUp.load() && b.at.load() != 0 && SinceStamp(b.at) < std::chrono::milliseconds(100)) return true;
+		}
+		return false;
+	}
+
+	bool ShieldChargeRuns()
+	{
+		for (const auto& b : g_bashNow) {
+			if (b.at.load() != 0 && b.charge.load() && SinceStamp(b.at) < std::chrono::milliseconds(200)) return true;
+		}
+		return false;
+	}
+
+	std::uint32_t BashStarts()
+	{
+		return g_bashNowStarts.load();
+	}
+
 	std::int64_t SwingBackAt()
 	{
 		return g_swingBackAt.load();
+	}
+
+	float SwingTwist()
+	{
+		const auto at = std::chrono::steady_clock::time_point(std::chrono::steady_clock::duration(g_swingTwistAt.load()));
+		return std::chrono::steady_clock::now() - at < std::chrono::milliseconds(100) ? g_swingTwist.load() : 180.0f;
 	}
 
 	bool GuardClipPose(std::array<std::array<float, 4>, 8>& out)
@@ -7502,6 +9522,18 @@ namespace VPC::PoseEngine
 		g_holdRaise.applied = g_holdRaise.token;
 	}
 
+	void RequestHoldLower(float duration)
+	{
+		std::lock_guard lk(g_holdRaiseMutex);
+		for (auto* s : { &g_holdRaise, &g_holdLower1P }) {
+			++s->token;
+			s->cancel = false;
+			s->lower = true;
+			s->duration = std::clamp(duration, 0.05f, 2.0f);
+			s->legDuration = std::min(0.25f, s->duration);
+		}
+	}
+
 	void CancelHoldRaise(RE::FormID)
 	{
 		std::lock_guard lk(g_holdRaiseMutex);
@@ -7534,6 +9566,7 @@ namespace VPC::PoseEngine
 	void ResetState()
 	{
 		g_weaponBashReset.store(true);
+		for (auto& b : g_bashNow) b.clip.store(nullptr);
 		{
 			std::lock_guard lk(g_bowArmMeanMutex);
 			g_bowArmMeans.clear();
@@ -7587,6 +9620,23 @@ namespace VPC::PoseEngine
 		return true;
 	}
 
+	bool GetLeftWeaponPowerClip(float& outTime, float& outSpeed, bool& outFirstPerson)
+	{
+		const auto* cam = RE::PlayerCamera::GetSingleton();
+		const bool first = cam && cam->IsInFirstPerson();
+		const auto& swing = g_leftSwing[first ? 1 : 0];
+		if (SinceStamp(swing.at) > std::chrono::milliseconds(60)) return false;
+		outTime = swing.time.load();
+		outSpeed = swing.speed.load();
+		outFirstPerson = first;
+		return true;
+	}
+
+	bool RunCoverInStep()
+	{
+		return g_runCoverInStep.load() && g_dualLegsInStep.load();
+	}
+
 	bool GetHoldSprintPhase(float& outPhase)
 	{
 		const auto at = std::chrono::steady_clock::time_point(std::chrono::steady_clock::duration(g_holdSprintPhaseAt.load()));
@@ -7599,6 +9649,19 @@ namespace VPC::PoseEngine
 	{
 		std::unique_lock lk(g_snapMutex);
 		g_snapshots[req.formID] = req;
+	}
+
+	float WaterAttackSpeed(float submergeLevel)
+	{
+		const auto& cfg = GetConfig();
+		if (!cfg.waterAttackSlow || submergeLevel <= 0.25f) return 1.0f;
+		return 1.0f - std::clamp(cfg.waterAttackSpeedReduction, 0.0f, 80.0f) / 100.0f * std::clamp((submergeLevel - 0.25f) / 0.30f, 0.0f, 1.0f);
+	}
+
+	float PlayerWaterAttackSpeed()
+	{
+		ActorPoseRequest req{};
+		return TryGetSnapshot(0x14, req) ? WaterAttackSpeed(req.submergeLevel) : 1.0f;
 	}
 
 	bool TryGetSnapshot(RE::FormID formID, ActorPoseRequest& out)
@@ -7688,6 +9751,8 @@ namespace VPC::PoseEngine
 	namespace
 	{
 		std::atomic<float> g_playerLandDue{ 1.0e6f };
+		float s_plan[3]{};
+		bool g_groundPoseAsked{ false };
 
 		void PlanLanding(RE::PlayerCharacter* pc, ActorPoseRequest& req, float dt)
 		{
@@ -7702,17 +9767,42 @@ namespace VPC::PoseEngine
 			const float step = std::clamp(dt, 0.0f, 0.1f);
 
 			const auto impactOf = [](const RE::NiPoint3& v, const RE::NiPoint3& n) {
-				return std::clamp(std::max((-v.z - 60.0f) / 262.0f, std::min(0.5f, (-(v.x * n.x + v.y * n.y + v.z * n.z) - 60.0f) / 262.0f)), 0.0f, 1.0f);
+				const float tilt = std::acos(std::clamp(n.z, -1.0f, 1.0f)) * 57.3f;
+				const float into = -v.z - (v.x * n.x + v.y * n.y) / std::max(0.3f, n.z);
+				const float fall = std::lerp(-v.z, std::min(-v.z, into), Smooth01((tilt - 18.0f) / 12.0f));
+				return std::clamp(std::max((fall - 60.0f) / 262.0f, std::min(0.5f, (-(v.x * n.x + v.y * n.y + v.z * n.z) - 60.0f) / 262.0f)), 0.0f, 1.0f);
 			};
 
 			static float s_fallAt = 10.0f, s_fall = 0.0f;
+			static float s_seen = 0.0f, s_seenFor = 0.0f, s_eta = -1.0f;
 			s_fallAt += step;
 			const bool body = cfg.enabled && cfg.jumpOverhaulEnabled && cfg.landingFix && req.playableRace && !req.isMounted && !req.isSwimming && !req.dodgeActive && !req.poseBusy;
 			float want = 0.0f;
+
+			static float s_keptImpact = 1.0f, s_keptAge = 10.0f, s_keptSink = 0.0f;
+			static bool s_keptSoft = false, s_keptRunOn = false;
+
+			static float s_touch = 0.0f, s_slide = 0.0f, s_gap = 0.0f, s_tilt = 0.0f;
+			static int s_support = 0;
+			bool touching = false, hold = false;
+			static bool run = false, s_newJump = false;
+			float pushX = 0.0f, pushY = 0.0f;
+			const bool moves = req.isMoving || DualMounted::GetRawMoveInput(pushX, pushY);
+			req.landMoves = moves;
+			static int s_losses = 0;
+			const bool jumped = Movement::SecondsSinceJumpAsked() < (req.isInAir && !s_wasAir ? 0.0f : s_air) + 0.30f;
+
+			const auto stepsDown = [&](float air, float up) { return s_stride && !s_runOn && !jumped && air < 0.5f && up > -420.0f; };
+			if (req.isInAir && !s_wasAir) {
+				s_eta = -1.0f;
+				s_keptImpact = s_impact;
+				s_keptAge = s_age;
+				s_keptSink = s_sink;
+				s_keptSoft = s_soft;
+				s_keptRunOn = s_runOn;
+			}
 			if (req.isInAir) {
 				s_air = s_wasAir ? s_air + step : 0.0f;
-				s_soft = false;
-				s_age = 10.0f;
 				auto* ctl = pc->GetCharController();
 				if (ctl) {
 					RE::hkVector4 v{};
@@ -7724,6 +9814,19 @@ namespace VPC::PoseEngine
 						s_fallAt = 0.0f;
 					}
 				}
+				if (!s_wasAir) {
+					float up = s_v.z, ground = 0.0f;
+					if (RE::NiPoint3 n{ 0.0f, 0.0f, 1.0f }; Water::PlayerGroundHit(pc->GetPosition(), 45.0f, 60.0f, ground, n)) {
+						const float along = std::hypot(s_v.x, s_v.y);
+						up += std::clamp((s_v.x * n.x + s_v.y * n.y) / std::max(0.3f, n.z), -along, along);
+					}
+					s_newJump = Movement::SecondsSinceJumpAsked() < s_keptAge + 0.05f || up > 200.0f;
+					if (!s_newJump) ++s_losses;
+				}
+
+				hold = body && s_keptSoft && s_air < 0.15f && s_keptAge < 0.8f && !s_newJump;
+				s_soft = hold;
+				s_age = hold ? s_keptAge + s_air : 10.0f;
 				{
 					const float face = pc->GetAngleZ(), along = std::hypot(s_v.x, s_v.y);
 					const auto* st = pc->AsActorState();
@@ -7731,29 +9834,102 @@ namespace VPC::PoseEngine
 					const bool ahead = along > 200.0f && s_v.x * std::sin(face) + s_v.y * std::cos(face) > 0.8f * along;
 					const bool melee = req.isBlocking || (atk != RE::ATTACK_STATE_ENUM::kNone && atk < RE::ATTACK_STATE_ENUM::kBowDraw);
 					s_runOn = body && ahead && melee && Movement::IsSprintHeld();
-					s_stride = body && ahead && (s_runOn || (!melee && !req.isAttacking));
+
+					s_stride = body && !(st && st->IsSneaking()) && (ahead || (s_stride && along <= 200.0f)) && (s_runOn || (!melee && !req.isAttacking));
 				}
+				const float landInBefore = s_landIn;
 				s_landIn = kReach;
-				if (ctl && body && req.inJumpState && s_air > 0.04f) {
+				if (ctl && body && (req.inJumpState || s_air > 0.12f) && s_air > 0.04f) {
 					const auto at = pc->GetPosition();
 					float before = 60.0f;
+
+					constexpr float kRadius = 16.0f;
+					const float along = std::hypot(s_v.x, s_v.y), face = pc->GetAngleZ();
+					const bool front = along > 60.0f || req.isMoving;
+					const float dx = along > 60.0f ? s_v.x / along : std::sin(face), dy = along > 60.0f ? s_v.y / along : std::cos(face);
+
+					const auto edgeOf = [&](const RE::NiPoint3& feet, float& gap, RE::NiPoint3& n) {
+						if (!front || gap <= 0.0f) return;
+						float edge = 0.0f;
+						RE::NiPoint3 side{ 0.0f, 0.0f, 1.0f };
+						if (Water::PlayerGroundHit({ feet.x + dx * kRadius, feet.y + dy * kRadius, feet.z }, 45.0f, 60.0f, edge, side) && side.z > 0.6f && feet.z - edge < gap - 6.0f) {
+							gap = feet.z - edge;
+							n = side;
+						}
+					};
+					const auto feetAt = [&](float t) { return RE::NiPoint3{ at.x + s_v.x * t, at.y + s_v.y * t, at.z + s_v.z * t - 0.5f * kGravity * t * t }; };
+					const auto gapAt = [&](const RE::NiPoint3& feet, RE::NiPoint3& n) {
+						float ground = 0.0f;
+						n = { 0.0f, 0.0f, 1.0f };
+						const float gap = Water::PlayerGroundHit(feet, 45.0f, 60.0f, ground, n) ? feet.z - ground : 60.0f;
+						return gap - (n.z < 0.95f ? kRadius * (1.0f / std::max(0.5f, n.z) - 1.0f) : 0.0f);
+					};
 					for (int i = 0; i <= kSteps; ++i) {
 						const float t = static_cast<float>(i) * kStep;
-						const RE::NiPoint3 feet{ at.x + s_v.x * t, at.y + s_v.y * t, at.z + s_v.z * t - 0.5f * kGravity * t * t };
-						float ground = 0.0f;
-						RE::NiPoint3 n{ 0.0f, 0.0f, 1.0f };
-						const float gap = Water::PlayerGroundHit(feet, 45.0f, 60.0f, ground, n) ? feet.z - ground : 60.0f;
+						const RE::NiPoint3 feet = feetAt(t);
+						RE::NiPoint3 n{};
+						float gap = gapAt(feet, n);
+						if (i == 0) {
+							s_gap = gap;
+							s_tilt = std::acos(std::clamp(n.z, -1.0f, 1.0f)) * 57.3f;
+							const float off = s_v.x * n.x + s_v.y * n.y + s_v.z * n.z;
+							touching = s_air > 0.12f && gap < 6.0f && std::abs(off) < 100.0f;
+							run = req.inJumpState && s_stride && s_tilt < 46.0f;
+							if (!req.inJumpState) {
+								touching = touching && s_tilt >= 46.0f;
+								break;
+							}
+						}
+						edgeOf(feet, gap, n);
 						if (gap <= 0.0f) {
-							const float rem = i == 0 ? 0.0f : t - kStep + kStep * before / std::max(0.01f, before - gap);
+							float rem = 0.0f;
+							if (i > 0) {
+								float lo = t - kStep, hi = t, over = before, under = gap;
+								for (int k = 0; k < 4 && over > 0.0f; ++k) {
+									const float mid = 0.5f * (lo + hi);
+									const RE::NiPoint3 there = feetAt(mid);
+									RE::NiPoint3 m{};
+									float g = gapAt(there, m);
+									edgeOf(there, g, m);
+									if (g > 0.0f) {
+										lo = mid;
+										over = g;
+									} else {
+										hi = mid;
+										under = g;
+										n = m;
+									}
+								}
+								rem = lo + (hi - lo) * over / std::max(0.01f, over - under);
+							}
 							const RE::NiPoint3 v{ s_v.x, s_v.y, s_v.z - kGravity * rem };
-							const float x = std::clamp(1.0f - rem / kReach, 0.0f, 1.0f);
-							want = x * x * (3.0f - 2.0f * x) * (s_runOn ? 1.0f : 1.0f - LandHard(impactOf(v, n)));
-							s_landIn = rem;
+
+							if ((i == 0 || before <= 0.0f) && v.x * n.x + v.y * n.y + v.z * n.z >= 0.0f) {
+								before = 0.0f;
+								continue;
+							}
+
+							const float due = s_eta - step;
+
+							s_eta = s_eta < 0.0f ? rem + 0.035f : std::max(0.0f, due + std::clamp(rem + 0.035f - due, -2.0f * step, step));
+							const float x = std::clamp(1.0f - s_eta / kReach, 0.0f, 1.0f);
+
+							want = (moves && !s_runOn ? x * x : x * x * (3.0f - 2.0f * x)) * (s_runOn || stepsDown(s_air + rem, v.z) ? 1.0f : 1.0f - LandHard(impactOf(v, n)));
+							s_landIn = s_eta;
 							break;
 						}
 						before = gap;
 					}
+					if (touching && req.inJumpState) want = 1.0f;
 				}
+
+				s_plan[0] = want;
+				if (!s_wasAir) s_seen = s_seenFor = 0.0f;
+				s_seenFor = want >= 0.7f * s_seen ? 0.0f : s_seenFor + step;
+				if (s_landIn >= kReach) s_eta = s_seenFor < 0.10f && s_eta >= 0.0f ? std::max(0.0f, s_eta - step) : -1.0f;
+				s_seen = std::max(want, s_seen - step * (s_seenFor < 0.10f ? 0.5f : 7.0f));
+				if (want < 0.7f * s_seen && s_seenFor < 0.10f) s_landIn = std::max(0.0f, landInBefore - step);
+				want = hold ? 0.0f : s_seen;
 			} else if (s_wasAir) {
 				float ground = 0.0f;
 				RE::NiPoint3 n{ 0.0f, 0.0f, 1.0f };
@@ -7761,42 +9937,231 @@ namespace VPC::PoseEngine
 				if (s_fallAt <= 0.10f) s_v.z = std::min(s_v.z, s_fall);
 				s_impact = impactOf(s_v, n);
 				const auto* cam = RE::PlayerCamera::GetSingleton();
-				const bool real = body && req.inJumpState && s_air > 0.12f && !(cam && cam->IsInFirstPerson());
+
+				const bool again = s_air <= 0.15f && !s_newJump && s_keptAge < 0.8f;
+				const bool real = body && req.inJumpState && !again && !(cam && cam->IsInFirstPerson());
 				s_runOn = s_runOn && real;
+				const bool down = real && s_impact > 0.9f && stepsDown(s_air, s_v.z);
+
+				const bool runsOn = real && s_impact > 0.9f && !s_runOn && moves && std::hypot(s_v.x, s_v.y) > 60.0f && s_v.z > -800.0f && !req.isAttacking && !req.isBlocking;
+				if (down || runsOn) s_impact = 0.9f;
 				s_soft = real && s_impact < 0.99f && !(req.isAttacking && !req.isBlocking) && !s_runOn;
 				s_age = 0.0f;
 				const float along = std::hypot(s_v.x, s_v.y);
-				s_sink = s_v.z + std::clamp((s_v.x * n.x + s_v.y * n.y) / std::max(0.3f, n.z), -along, along);
-				if (real) ++s_token;
+				float rise = std::clamp((s_v.x * n.x + s_v.y * n.y) / std::max(0.3f, n.z), -along, along);
+
+				if (rise < 0.0f) rise *= 1.0f - Smooth01((std::acos(std::clamp(n.z, -1.0f, 1.0f)) * 57.3f - 30.0f) / 16.0f);
+				s_sink = s_v.z + rise;
+				if (real) {
+					++s_token;
+					s_losses = 0;
+				}
+				if (again) {
+					s_impact = s_keptImpact;
+					s_sink = s_keptSink;
+					s_soft = s_keptSoft && body;
+					s_runOn = s_keptRunOn && body;
+					s_age = s_keptAge + s_air;
+				}
 				static int s_logs = 0;
 				if (cfg.logDiagnostics && req.inJumpState && s_logs++ < 100) {
-					logger::info("Landing: impact {:.2f} ({} landing), {:.2f} s in the air, speed {:.0f} along {:.0f} up, ground tilted {:.0f} degrees, legs reached {:.2f}, into the ground {:.0f}, on the run {}", s_impact,
-						s_runOn ? "running" : s_soft ? "soft" : "full", s_air, std::hypot(s_v.x, s_v.y), s_v.z, std::acos(std::clamp(n.z, -1.0f, 1.0f)) * 57.3f, s_reach, -s_sink, s_stride);
+					logger::info("Landing: impact {:.2f} ({} landing), {:.2f} s in the air, speed {:.0f} along {:.0f} up, ground tilted {:.0f} degrees, legs reached {:.2f}, into the ground {:.0f}, on the run {}{}", s_impact,
+						s_runOn ? "running" : s_soft ? "soft" : "full", s_air, std::hypot(s_v.x, s_v.y), s_v.z, std::acos(std::clamp(n.z, -1.0f, 1.0f)) * 57.3f, s_reach, -s_sink, s_stride,
+						again ? " (the last landing goes on)" : jumped && s_air <= 0.12f ? " (the jump was over before it began)" : down ? " (a step down on the run)" : runsOn ? " (hard, and he runs on)" : "");
 				}
 			} else {
 				s_age = std::min(10.0f, s_age + step);
 				if (s_age > 1.2f || !body) s_soft = false;
+				const auto* cam = RE::PlayerCamera::GetSingleton();
+				if (g_groundPoseAsked && body && !(cam && cam->IsInFirstPerson())) {
+					s_soft = true;
+					s_runOn = s_stride = false;
+					s_impact = s_sink = s_age = 0.0f;
+					++s_token;
+				}
 			}
+			g_groundPoseAsked = false;
+			if (touching) {
+				if (auto* ctl = pc->GetCharController()) s_support = static_cast<int>(ctl->surfaceInfo.supportedState.get());
+				s_touch += step;
+			} else if (s_touch > 0.0f) {
+				static int s_logs = 0;
+				if (cfg.logDiagnostics && s_touch > 0.05f && s_logs++ < 60) {
+					logger::info("On the ground while the game says in the air: {:.2f} s, support state {}, ground tilted {:.0f} degrees, {:.0f} below, speed {:.0f} along {:.0f} up, jump state {}, both feet down {:.2f}",
+						s_touch, s_support, s_tilt, s_gap, std::hypot(s_v.x, s_v.y), s_v.z, req.inJumpState, s_slide);
+				}
+				s_touch = 0.0f;
+			}
+			s_slide = req.isInAir && body ? std::clamp(s_slide + (s_touch > 0.05f ? step / 0.12f : -step / 0.12f), 0.0f, 1.0f) : 0.0f;
+			req.landSlide = Smooth01(s_slide);
+			req.landSlideRun = run && req.isInAir;
 			s_wasAir = req.isInAir;
 			s_reach = req.isInAir && body ? std::clamp(s_reach + std::clamp(want - s_reach, -step / 0.15f, step / 0.10f), 0.0f, 1.0f) : 0.0f;
-			req.landReach = s_reach;
+			req.landReach = s_plan[1] = s_reach;
+			s_plan[2] = s_landIn;
 			req.landImpact = s_impact;
 			req.landAge = s_age;
 			req.softLanding = s_soft;
 			req.softLandToken = s_token;
 			req.landStride = s_stride;
 			req.landRunOn = s_runOn;
+			req.landSprint = s_stride && !s_runOn && Movement::IsSprintHeld() && std::hypot(s_v.x, s_v.y) > 420.0f;
 			req.landIn = s_landIn;
 			req.landSink = s_sink;
+			req.landHold = hold;
+			req.landLosses = s_losses;
+			req.landSpeed = 0.0f;
+			if (auto* ctl = !req.isInAir && s_age < 1.2f ? pc->GetCharController() : nullptr; ctl && cfg.logDiagnostics) {
+				RE::hkVector4 v{};
+				ctl->GetLinearVelocityImpl(v);
+				req.landSpeed = std::hypot(v.quad.m128_f32[0], v.quad.m128_f32[1]) / RE::bhkWorld::GetWorldScale();
+			}
 			if (!req.isInAir && s_age > 1.2f) s_runOn = false;
 
 			g_playerLandDue.store(s_runOn && !req.isInAir ? 0.0f : s_soft ? (LandHard(s_impact) > 0.0f ? s_impact - 0.5f : 0.0f) : 1.0e6f);
 		}
 	}
 
+	const float* LandPlan()
+	{
+		return s_plan;
+	}
+
+	void RequestGroundPose()
+	{
+		g_groundPoseAsked = true;
+	}
+
 	float PlayerLandDue()
 	{
 		return g_playerLandDue.load();
+	}
+
+	namespace
+	{
+		void WatchCasting(RE::PlayerCharacter* pc, ActorPoseRequest& req, float dt)
+		{
+			struct Hand
+			{
+				bool on{ false }, aimed{ false }, graph{ false }, missile{ false };
+				float idle{ 0.0f };
+			};
+			static Hand s_hand[2];
+			static float s_show[2]{};
+			static int s_logged{ 0 };
+			static std::uint8_t s_lastHands{ 0 };
+			static float s_yaw{ 0.0f }, s_turnFor{ 0.0f }, s_turnHold{ 0.0f };
+			const auto& cfg = GetConfig();
+			req.castHands = 0;
+			req.castDual = false;
+			req.castAside = 0.0f;
+			req.castLook = req.castShows = req.castMoves = req.castTurns = false;
+			req.castHeadFree = true;
+			req.castQuick = req.dodgeActive || req.isSwimming;
+			req.castGraphPitch = 0.0f;
+			req.castArmWeight[0] = req.castArmWeight[1] = 0.0f;
+			if (!cfg.enabled || !req.isWeaponDrawn || !req.playableRace || req.poseBusy) {
+				for (int s = 0; s < 2; ++s) {
+					s_hand[s] = {};
+					s_show[s] = 0.0f;
+				}
+				s_lastHands = 0;
+				return;
+			}
+			bool graph[2]{}, dual = false;
+			pc->GetGraphVariableBool("IsCastingLeft", graph[0]);
+			pc->GetGraphVariableBool("IsCastingRight", graph[1]);
+			pc->GetGraphVariableBool("IsCastingDual", dual);
+			constexpr RE::MagicSystem::CastingSource kSource[2]{ RE::MagicSystem::CastingSource::kLeftHand, RE::MagicSystem::CastingSource::kRightHand };
+			const RE::MagicItem* spell[2]{};
+			for (int s = 0; s < 2; ++s) {
+				auto& h = s_hand[s];
+				auto* caster = pc->GetMagicCaster(kSource[s]);
+				const bool active = caster && caster->currentSpell && caster->state != RE::MagicCaster::State::kNone;
+				const bool shown = graph[s] || dual;
+				if (active) {
+					spell[s] = caster->currentSpell;
+
+					bool ward = false;
+					h.missile = false;
+					for (const auto* effect : spell[s]->effects) {
+						if (!effect || !effect->baseEffect) continue;
+						const auto& data = effect->baseEffect->data;
+						ward = ward || data.primaryAV == RE::ActorValue::kWardPower;
+						h.missile = h.missile || (data.projectileBase && data.projectileBase->IsMissile());
+					}
+					h.on = true;
+					h.aimed = ward || spell[s]->GetDelivery() != RE::MagicSystem::Delivery::kSelf;
+					h.graph = shown;
+					h.idle = 0.0f;
+				} else if (h.on) {
+					h.idle += dt;
+					h.graph = h.graph || shown;
+					if (h.graph ? !shown || h.idle > 1.5f : h.idle > 0.4f) h = {};
+				}
+			}
+
+			for (int s = 0; s < 2; ++s) {
+				const bool show = s_hand[s].on || (dual && s_hand[1 - s].on);
+				s_show[s] = std::clamp(s_show[s] + (show ? dt / 0.12f : -dt / 0.25f), 0.0f, 1.0f);
+				req.castArmWeight[s] = s_show[s] * s_show[s] * (3.0f - 2.0f * s_show[s]);
+			}
+
+			const float yaw = pc->GetAngleZ(), rate = std::abs(StepCore::WrapPi(yaw - s_yaw)) / std::max(dt, 0.001f);
+			s_yaw = yaw;
+			s_turnFor = rate > 0.5f && rate < 20.0f ? s_turnFor + dt : 0.0f;
+			s_turnHold = s_turnFor > 0.12f ? 0.30f : std::max(0.0f, s_turnHold - dt);
+
+			auto* cam = RE::PlayerCamera::GetSingleton();
+			if (!cfg.castArmAim || cfg.castArmAimStrength < 1.0f || req.isSwimming || req.dodgeActive || (cam && cam->IsInFirstPerson())) {
+				s_lastHands = 0;
+				return;
+			}
+			req.castShows = req.castArmWeight[0] > 0.001f || req.castArmWeight[1] > 0.001f;
+			const auto* state = pc->AsActorState();
+			req.castMoves = req.isMoving || (s_turnHold > 0.0f && !(state && state->IsSneaking()));
+			req.castTurns = !req.isMounted && !req.isAttacking && !req.isBlocking && req.leftSpellGuardWeight <= 0.001f;
+			const bool left = s_hand[0].aimed && !req.isMounted, right = s_hand[1].aimed;
+
+			bool npc = false, tracked = false;
+			pc->GetGraphVariableBool("IsNPC", npc);
+			pc->GetGraphVariableBool("bHeadTracking", tracked);
+			req.castHeadFree = !(npc && tracked);
+			req.castDual = dual && (s_hand[0].aimed || right) && !req.isMounted;
+			req.castHands = req.castDual ? 3 : static_cast<std::uint8_t>((left ? 1 : 0) | (right ? 2 : 0));
+			if (!req.castHands) {
+				s_lastHands = 0;
+				return;
+			}
+
+			const float aim = -pc->GetAimAngle() / CastAim::kDeg;
+			req.castAim = std::isfinite(aim) ? std::clamp(aim, -90.0f, 90.0f) : 0.0f;
+			RE::NiPoint3 point{};
+			bool locked = false;
+			if ((!left || s_hand[0].missile) && (!right || s_hand[1].missile) && TDMBuiltin::SpellGuidancePoint(point)) {
+				const auto from = pc->GetPosition();
+				const float flat = std::hypot(point.x - from.x, point.y - from.y);
+				const float up = std::atan2(point.z - (from.z + 105.0f), std::max(60.0f, flat)) / CastAim::kDeg;
+				if (std::isfinite(up)) {
+					req.castAim = up;
+					locked = true;
+					const float aside = -StepCore::WrapPi(std::atan2(point.x - from.x, point.y - from.y) - pc->GetAngleZ()) / CastAim::kDeg;
+					if (flat > 60.0f && std::abs(aside) < 90.0f) req.castAside = aside;
+				}
+			}
+			bool aimed = false;
+			if (npc && pc->GetGraphVariableBool("bAimActive", aimed) && aimed) req.castGraphPitch = aim;
+			req.castLook = !req.isMounted && req.castHeadFree;
+			if (req.castHands != s_lastHands && cfg.logDiagnostics && s_logged < 200) {
+				++s_logged;
+				const auto* shown = spell[1] ? spell[1] : spell[0];
+				logger::info("Cast arm: {}{}, {}, aim {:.0f} deg up ({}), graph casting left {} right {} dual {}, spine pitched by the graph {:.0f} deg, hands {}/{}{}",
+					req.castDual ? "both on one spell" : req.castHands == 3 ? "both" : right ? "right" : "left", req.isMounted ? ", riding" : "",
+					shown && shown->GetName() ? shown->GetName() : "release", req.castAim, locked ? "locked target" : "crosshair", graph[0], graph[1], dual,
+					req.castGraphPitch, req.leftHandType, req.rightHandType, req.isInAir ? ", in the air" : "");
+			}
+			s_lastHands = req.castHands;
+		}
 	}
 
 	void PublishMainThreadSnapshot(float dt)
@@ -7892,6 +10257,11 @@ namespace VPC::PoseEngine
 		req.rightHandType = handType(pc->GetEquippedObject(false));
 		req.leftHandType = handType(pc->GetEquippedObject(true));
 		{
+			const auto* held = pc->GetEquippedObject(false);
+			const auto* weapon = held ? held->As<RE::TESObjectWEAP>() : nullptr;
+			g_handsNow.store(!req.weaponOut || !weapon ? 0 : weapon->IsCrossbow() ? 2 : weapon->IsBow() ? 1 : 0);
+		}
+		{
 			auto weapType = [](RE::TESForm* f) -> int {
 				const auto* w = f ? f->As<RE::TESObjectWEAP>() : nullptr;
 				return w ? static_cast<int>(w->GetWeaponType()) : -1;
@@ -7901,6 +10271,7 @@ namespace VPC::PoseEngine
 			const int rT = weapType(rObj);
 			const int lT = weapType(lObj);
 			const bool bow = rT == 7 || lT == 7;
+			req.gripBow = bow;
 			req.gripRight = !bow && rT >= 1 && rT <= 9;
 			req.gripLeft = bow || (lT >= 1 && lT <= 4) || lT == 8 ||
 				(lObj && (lObj->Is(RE::FormType::Armor) || lObj->Is(RE::FormType::Light)));
@@ -7918,10 +10289,7 @@ namespace VPC::PoseEngine
 				((isSpell(r) && isEmpty(l)) || (isEmpty(r) && isSpell(l)));
 		}
 		req.isMounted = pc->IsOnMount();
-		{
-			auto* race = pc->GetRace();
-			req.playableRace = race && race->data.flags.any(RE::RACE_DATA::Flag::kPlayable);
-		}
+		req.playableRace = HasHumanBody(pc);
 		req.isInAir = Offsets::InMidair(pc);
 		{
 			auto* stB = pc->AsActorState();
@@ -7929,9 +10297,10 @@ namespace VPC::PoseEngine
 			pc->GetGraphVariableBool("SkyParkourOngoing", skyParkour);
 			bool animDriven = false;
 			pc->GetGraphVariableBool("bAnimationDriven", animDriven);
-			req.poseBusy = pc->IsInKillMove() || animDriven || skyParkour || pc->IsDead() ||
+			req.poseTaken = pc->IsInKillMove() || skyParkour || pc->IsDead() ||
 				(stB && (stB->GetSitSleepState() != RE::SIT_SLEEP_STATE::kNormal || stB->GetKnockState() != RE::KNOCK_STATE_ENUM::kNormal ||
 					stB->GetLifeState() != RE::ACTOR_LIFE_STATE::kAlive || stB->IsFlying()));
+			req.poseBusy = req.poseTaken || animDriven;
 		}
 		const bool holding = DualMounted::IsHoldingAttack();
 		req.isAttacking = holding || (st && st->GetAttackState() != RE::ATTACK_STATE_ENUM::kNone);
@@ -8112,14 +10481,17 @@ namespace VPC::PoseEngine
 		}
 		req.timeInAir = airTimer;
 		req.timeSinceLand = landTimer;
+		WatchCasting(pc, req, dt);
+		static float airPoseRamp = 0.0f;
+		static bool airFromJump = false;
+		static bool airPoseHeld = false;
 		{
-			static float airPoseRamp = 0.0f;
 			static float airPoseTime = 0.0f;
 			static float fallClock = 0.0f;
-			static bool airFromJump = false;
 			const float step = std::clamp(dt, 0.0f, 0.1f);
 			bool inJumpState = false;
 			pc->GetGraphVariableBool("bInJumpState", inJumpState);
+			if (!req.isInAir) airPoseHeld = false;
 			if (req.dodgeActive || req.poseBusy) {
 				airPoseRamp = 0.0f;
 				fallClock = 0.0f;
@@ -8127,8 +10499,8 @@ namespace VPC::PoseEngine
 			} else if (req.isInAir) {
 				airPoseTime = airTimer;
 				if (inJumpState) {
-					airPoseRamp = 1.0f;
-					airFromJump = true;
+					airPoseRamp = airPoseHeld ? std::min(1.0f, airPoseRamp + step / 0.12f) : 1.0f;
+					airFromJump = !airPoseHeld;
 				} else {
 					fallClock += step;
 					float vz = 0.0f;
@@ -8139,14 +10511,15 @@ namespace VPC::PoseEngine
 					}
 
 					static bool farFromGround = false;
-					if (airPoseRamp <= 0.0f && fallClock < 0.10f && vz < -120.0f) {
+
+					static bool rampedThisPhase = false;
+					if (fallClock <= step) rampedThisPhase = farFromGround = false;
+
+					if (!rampedThisPhase && fallClock < 0.25f && (vz < -120.0f || fallClock >= 0.10f)) {
 						const float g = Water::PlayerGroundDistance(200.0f);
 						farFromGround = g < 0.0f || g > 40.0f;
 					}
-
-					static bool rampedThisPhase = false;
-					if (fallClock <= step) rampedThisPhase = false;
-					if (fallClock >= 0.10f || (vz < -120.0f && farFromGround) || rampedThisPhase) {
+					if (fallClock >= 0.25f || ((vz < -120.0f || fallClock >= 0.10f) && farFromGround) || rampedThisPhase) {
 						airPoseRamp = std::min(1.0f, airPoseRamp + step / 0.12f);
 						rampedThisPhase = true;
 					}
@@ -8178,6 +10551,11 @@ namespace VPC::PoseEngine
 			bowArmRamp = std::clamp(bowArmRamp + (bowArmWant ? step : -step) / 0.15f, 0.0f, 1.0f);
 			req.bowRunArmWeight = bowArmRamp * bowArmRamp * (3.0f - 2.0f * bowArmRamp);
 			req.shieldArmWeight = shieldRamp * shieldRamp * (3.0f - 2.0f * shieldRamp);
+			static float spellGuardRamp = 0.0f;
+			const bool spellGuardWant = DualMounted::IsLeftSpellGuard() && req.isWeaponDrawn && !req.isMounted && !req.isSwimming && !req.dodgeActive &&
+				!req.poseBusy && !(st && st->IsStaggered());
+			spellGuardRamp = std::clamp(spellGuardRamp + (spellGuardWant ? step / 0.16f : -step / 0.22f), 0.0f, 1.0f);
+			req.leftSpellGuardWeight = spellGuardRamp * spellGuardRamp * (3.0f - 2.0f * spellGuardRamp);
 
 			static float jumpArmRamp = 0.0f;
 			static float jumpArmTime = 0.0f;
@@ -8204,7 +10582,7 @@ namespace VPC::PoseEngine
 			const bool bowLanding = !req.isInAir && inJumpStateArms && req.rightHandType == 7 && req.timeSinceLand < 0.40f;
 			const bool jumpArmWant = cfg.sprintJumpArms && (jumping || falling || bowLanding) && req.playableRace &&
 				req.isWeaponDrawn && (plan.r || plan.l) && !req.isMounted && !req.isSwimming && !req.dodgeActive &&
-				!req.isAttacking && !req.isBlocking && !req.poseBusy && !Movement::IsShouting();
+				!req.isAttacking && !req.isBlocking && !BashRuns() && !req.poseBusy && !Movement::IsShouting();
 
 			static float jumpTorsoRamp = 0.0f;
 			const bool jumpTorsoWant = jumpArmWant && req.isInAir;
@@ -8239,7 +10617,7 @@ namespace VPC::PoseEngine
 					++jumpArmLogged;
 					if (jumpArmWant) {
 						logger::info("Jump upper body: on (R={} L={}: right {}, left {})", req.rightHandType, req.leftHandType,
-							plan.r ? plan.r : "graph", plan.l ? plan.l : "graph");
+							req.castArmWeight[1] > 0.5f ? "casts" : plan.r ? plan.r : "graph", req.castArmWeight[0] > 0.5f ? "casts" : plan.l ? plan.l : "graph");
 					} else {
 						logger::info("Jump upper body: off after {:.2f} s (air={} attacking={} blocking={} drawn={} dodge={})", jumpArmTime,
 							req.isInAir, req.isAttacking, req.isBlocking, req.isWeaponDrawn, req.dodgeActive);
@@ -8249,11 +10627,12 @@ namespace VPC::PoseEngine
 			}
 			req.jumpArmWeight = jumpArmRamp * jumpArmRamp * (3.0f - 2.0f * jumpArmRamp);
 			req.jumpArmTime = jumpArmTime;
+			static float steadyRamp = 0.0f;
 			{
-				static float steadyRamp = 0.0f;
 				bool inJumpState = false;
 				pc->GetGraphVariableBool("bInJumpState", inJumpState);
-				bool casting = Movement::IsShouting();
+
+				bool casting = Movement::IsShouting() || req.castArmWeight[0] > 0.5f || req.castArmWeight[1] > 0.5f;
 				for (auto src : { RE::MagicSystem::CastingSource::kLeftHand, RE::MagicSystem::CastingSource::kRightHand }) {
 					if (auto* mc = pc->GetMagicCaster(src); mc && mc->state != RE::MagicCaster::State::kNone) casting = true;
 				}
@@ -8273,7 +10652,7 @@ namespace VPC::PoseEngine
 				wasInAir = req.isInAir;
 
 				const bool steadyWant = cfg.steadyAirTorso && req.isInAir && req.playableRace && !req.dodgeActive && !req.isMounted &&
-					!req.isSwimming && !req.isAttacking && !req.isBlocking && !casting && !req.poseBusy &&
+					!req.isSwimming && !req.isAttacking && !req.isBlocking && !BashRuns() && !casting && !req.poseBusy &&
 					((inJumpState && realJump) ? req.timeInAir >= 0.40f : req.airPoseWeight > 0.5f);
 				const float outTime = req.isInAir ? 0.20f : 0.06f;
 				steadyRamp = req.poseBusy ? 0.0f : std::clamp(steadyRamp + (steadyWant ? step / 0.25f : -step / outTime), 0.0f, 1.0f);
@@ -8292,6 +10671,14 @@ namespace VPC::PoseEngine
 			req.inJumpState = inJumpStateArms;
 			if (!pc->GetGraphVariableFloat("fJumpUpperBodyBlend", req.jumpUpperBlend)) req.jumpUpperBlend = 0.0f;
 			PlanLanding(pc, req, dt);
+			if (req.landHold) {
+				airPoseRamp = req.airPoseWeight = 0.0f;
+				airFromJump = false;
+				airPoseHeld = true;
+			}
+
+			req.landWhole = req.softLanding && (!req.isInAir || req.landHold) && LandHard(req.landImpact) <= 0.0f && !req.isAttacking && !req.isBlocking && !BashRuns();
+			if (req.landWhole) steadyRamp = jumpTorsoRamp = jumpArmRamp = req.steadyAirWeight = req.jumpTorsoWeight = req.jumpArmWeight = 0.0f;
 			req.jumpTorsoClip = jumpArmPlan.torso;
 			req.jumpArmFists = jumpArmPlan.fists;
 			req.jumpArmClipR = jumpArmPlan.r;
@@ -8315,9 +10702,10 @@ namespace VPC::PoseEngine
 			req.swimLegWeight = legRamp * legRamp * (3.0f - 2.0f * legRamp);
 
 			static float gripRamp = 0.0f;
+			const bool bowLowers = req.gripBow && BowLowerPlaying();
 			const bool gripWant = cfg.enabled && cfg.underwaterCombat && cfg.drawnSwimAsSheathed && req.isSwimming &&
 				req.playableRace && !req.isMounted && ws == RE::WEAPON_STATE::kDrawn && !req.isAttacking && !req.dodgeActive &&
-				(req.gripRight || req.gripLeft);
+				(req.gripRight || req.gripLeft) && !bowLowers;
 			gripRamp = std::clamp(gripRamp + (gripWant ? step : -step) / 0.15f, 0.0f, 1.0f);
 			req.swimGripWeight = gripRamp * gripRamp * (3.0f - 2.0f * gripRamp);
 			req.swimWeaponVisible = cfg.enabled && cfg.underwaterCombat && req.isSwimming && req.playableRace && !req.isMounted &&
@@ -8330,7 +10718,7 @@ namespace VPC::PoseEngine
 			static std::uint8_t swim1PPrev = 0;
 			const bool spellOut = ws == RE::WEAPON_STATE::kDrawn && (req.rightHandType == 9 || req.leftHandType == 9);
 			const bool swim1PWant = cfg.enabled && cfg.firstPersonSwimArms && !GetExternalMods().hasSvimex && inWater &&
-				!req.isMounted && !req.isAttacking && !req.isBlocking && !req.dodgeActive && !spellOut &&
+				!req.isMounted && !req.isAttacking && !req.isBlocking && !req.dodgeActive && !spellOut && !bowLowers &&
 				(ws == RE::WEAPON_STATE::kSheathed || ws == RE::WEAPON_STATE::kDrawn);
 			const std::uint8_t swim1PNow = !req.isMoving ? 0 : (req.isSprinting ? 2 : 1);
 			if (swim1PNow != swim1PSlot) {

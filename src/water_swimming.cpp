@@ -2,6 +2,7 @@
 // Copyright (C) 2026 Saruzoru
 
 #include "water_swimming.h"
+#include "human_body.h"
 
 #include "blocking_combat.h"
 #include "config.h"
@@ -227,12 +228,6 @@ namespace VPC::Water
 			}
 		}
 
-		bool IsPlayableRace(RE::Actor* a_actor)
-		{
-			auto* race = a_actor->GetRace();
-			return race && race->data.flags.any(RE::RACE_DATA::Flag::kPlayable);
-		}
-
 		bool CanEnterSwim(RE::PlayerCharacter* a_player)
 		{
 			auto* st = a_player->AsActorState();
@@ -241,7 +236,7 @@ namespace VPC::Water
 			if (st->GetSitSleepState() != RE::SIT_SLEEP_STATE::kNormal) return false;
 			if (st->GetKnockState() != RE::KNOCK_STATE_ENUM::kNormal) return false;
 			if (a_player->IsOnMount() || a_player->IsInKillMove()) return false;
-			return IsPlayableRace(a_player);
+			return HasHumanBody(a_player);
 		}
 
 		void OnSneakPressedInWater()
@@ -534,20 +529,6 @@ namespace VPC::Water
 			}
 		}
 
-		bool MoveAllNodeChildren(RE::NiNode* src, RE::NiNode* dst)
-		{
-			if (!src || !dst || src == dst) return false;
-			std::vector<RE::NiPointer<RE::NiAVObject>> toMove;
-			for (auto& ch : src->GetChildren()) {
-				if (ch) toMove.push_back(ch);
-			}
-			if (toMove.empty()) return false;
-			for (auto& ch : toMove) {
-				dst->AttachChild(ch.get(), true);
-			}
-			return true;
-		}
-
 		bool IsInSubtree(const RE::NiAVObject* obj, const RE::NiNode* ancestor)
 		{
 			if (!obj || !ancestor) return false;
@@ -557,6 +538,83 @@ namespace VPC::Water
 			return false;
 		}
 
+		bool IsHandSlot(unsigned slot, bool leftHand)
+		{
+			return leftHand ? slot < RE::BIPED_OBJECTS::kEditorTotal : slot >= RE::BIPED_OBJECTS::kEditorTotal;
+		}
+
+		RE::NiPointer<RE::NiAVObject> FindHandClone(RE::BipedAnim* biped, const RE::TESForm* item, bool leftHand)
+		{
+			if (!biped || !item) return nullptr;
+			for (unsigned slot = 0; slot < RE::BIPED_OBJECTS::kTotal; ++slot) {
+				auto& part = biped->objects[slot];
+				if (part.item == item && part.partClone && IsHandSlot(slot, leftHand)) return part.partClone;
+			}
+			return nullptr;
+		}
+
+		RE::NiNode* FindNode(RE::NiNode* root, const RE::BSFixedString& name)
+		{
+			auto* obj = root ? root->GetObjectByName(name) : nullptr;
+			return obj ? obj->AsNode() : nullptr;
+		}
+
+		RE::NiNode* PlayerRootNode(RE::PlayerCharacter* pc, bool firstPerson)
+		{
+			RE::NiAVObject* obj = pc->Get3D1(firstPerson);
+			const auto& biped = pc->GetBiped(firstPerson);
+			if (!obj && biped) obj = biped->root;
+			return obj ? obj->AsNode() : nullptr;
+		}
+
+		bool IsScabbard(const RE::NiAVObject* obj)
+		{
+			static const auto& s_scb = *new RE::BSFixedString("Scb");
+			return obj && obj->name == s_scb;
+		}
+
+		bool ReturnScabbard(RE::NiNode* weaponNode, RE::NiNode* sheathNode, RE::NiAVObject* weaponClone, bool firstPerson)
+		{
+			if (!weaponNode || !weaponClone || (!firstPerson && !sheathNode)) return false;
+			std::vector<RE::NiPointer<RE::NiAVObject>> stray;
+			for (auto& ch : weaponNode->GetChildren()) {
+				if (ch && ch.get() != weaponClone && IsScabbard(ch.get())) stray.push_back(ch);
+			}
+			if (stray.empty()) return false;
+			const RE::NiPointer<RE::NiAVObject> weapon{ weaponClone };
+			const bool out = !firstPerson && weapon->parent == weaponNode;
+			if (!firstPerson && !out && weapon->parent != sheathNode) return false;
+			if (out) sheathNode->AttachChild(weapon.get(), true);
+			for (auto& scabbard : stray) {
+				bool have = firstPerson;
+				if (!firstPerson) {
+					for (auto& ch : sheathNode->GetChildren()) {
+						if (IsScabbard(ch.get())) have = true;
+					}
+				}
+				if (have) weaponNode->DetachChild(scabbard.get());
+				else sheathNode->AttachChild(scabbard.get(), true);
+			}
+			if (out) weaponNode->AttachChild(weapon.get(), true);
+			RE::NiUpdateData ud{};
+			weaponNode->Update(ud);
+			if (sheathNode) sheathNode->Update(ud);
+			if (GetConfig().logDiagnostics) {
+				static std::atomic_int s_lines{ 0 };
+				if (s_lines.fetch_add(1) < 40) {
+					logger::info("Swim weapon: scabbard found in the {} hand, {} (weapon {}, sheath node {})", firstPerson ? "first-person" : "third-person",
+						firstPerson ? "removed" : "put back on the sheath node", out ? "stays in the hand" : "in its sheath",
+						sheathNode ? sheathNode->name.c_str() : "none");
+				}
+			}
+			return true;
+		}
+
+		RE::NiNode* DrawnWeaponNode(const RE::TESObjectWEAP* weap, RE::NiNode* weaponNode, RE::NiNode* shieldNode)
+		{
+			return weap && weap->IsBow() ? shieldNode : weaponNode;
+		}
+
 		void SyncSwimWeaponNodes(RE::PlayerCharacter* pc, RE::TESForm* right, RE::TESForm* left, bool wantInHands)
 		{
 			if (!pc) return;
@@ -564,54 +622,48 @@ namespace VPC::Water
 			if (!names) return;
 			auto* rightWeap = right ? right->As<RE::TESObjectWEAP>() : nullptr;
 			auto* leftWeap = left ? left->As<RE::TESObjectWEAP>() : nullptr;
+
+			if (leftWeap && (leftWeap->IsBow() || leftWeap->IsCrossbow())) leftWeap = nullptr;
 			auto* leftShield = (left && left->As<RE::TESObjectARMO>() && left->As<RE::TESObjectARMO>()->IsShield())
 				? left->As<RE::TESObjectARMO>()
 				: nullptr;
 			const char* rightSheathName = GetRightHandSheathNodeName(rightWeap);
 
 			for (const bool firstPerson : { false, true }) {
-				RE::NiAVObject* rootObj = pc->Get3D1(firstPerson);
-				const auto biped = pc->GetBiped(firstPerson);
-				if (!rootObj && biped && biped->root) {
-					rootObj = biped->root;
-				}
-				auto* root = rootObj ? rootObj->AsNode() : nullptr;
+				auto* root = PlayerRootNode(pc, firstPerson);
 				if (!root) continue;
-
-				auto* weapObj = root->GetObjectByName(names->weapon);
-				auto* weaponNode = weapObj ? weapObj->AsNode() : nullptr;
-				auto* shldObj = root->GetObjectByName(names->shield);
-				auto* shieldNode = shldObj ? shldObj->AsNode() : nullptr;
-				auto* sheathObj = rightSheathName ? root->GetObjectByName(rightSheathName) : nullptr;
-				auto* sheathNode = sheathObj ? sheathObj->AsNode() : nullptr;
+				const auto biped = pc->GetBiped(firstPerson);
+				auto* weaponNode = FindNode(root, names->weapon);
+				auto* shieldNode = FindNode(root, names->shield);
+				auto* sheathNode = rightSheathName ? FindNode(root, rightSheathName) : nullptr;
+				auto* handNode = DrawnWeaponNode(rightWeap, weaponNode, shieldNode);
+				const auto rightClone = rightWeap ? FindHandClone(biped.get(), right, false) : nullptr;
+				const auto leftClone = (leftWeap || leftShield) ? FindHandClone(biped.get(), left, true) : nullptr;
 
 				bool changed = false;
 				if (wantInHands) {
-					if (rightWeap && weaponNode) {
-						if (sheathNode && MoveAllNodeChildren(sheathNode, weaponNode)) {
-							changed = true;
-						}
-						if (biped) {
-							for (unsigned slot = 0; slot < RE::BIPED_OBJECTS::kTotal; ++slot) {
-								auto& part = biped->objects[slot];
-								if (part.item == right && part.partClone && !IsInSubtree(part.partClone.get(), weaponNode)) {
-									weaponNode->AttachChild(part.partClone.get(), true);
-									changed = true;
-								}
+					if (rightWeap && handNode) {
+						ReturnScabbard(handNode, sheathNode, rightClone.get(), firstPerson);
+						if (rightClone) {
+							if (!IsInSubtree(rightClone.get(), handNode)) {
+								handNode->AttachChild(rightClone.get(), true);
+								changed = true;
+							}
+						} else if (sheathNode && !sheathNode->GetChildren().empty()) {
+							const RE::NiPointer<RE::NiAVObject> first = *sheathNode->GetChildren().begin();
+							if (first && !IsScabbard(first.get())) {
+								handNode->AttachChild(first.get(), true);
+								changed = true;
 							}
 						}
-						SetSubtreeCulled(weaponNode, false);
+						SetSubtreeCulled(handNode, false);
+						if (weaponNode && weaponNode != handNode) weaponNode->SetAppCulled(false);
 					}
 
 					if ((leftWeap || leftShield) && shieldNode) {
-						if (biped) {
-							for (unsigned slot = 0; slot < RE::BIPED_OBJECTS::kTotal; ++slot) {
-								auto& part = biped->objects[slot];
-								if (part.item == left && part.partClone && !IsInSubtree(part.partClone.get(), shieldNode)) {
-									shieldNode->AttachChild(part.partClone.get(), true);
-									changed = true;
-								}
-							}
+						if (leftClone && !IsInSubtree(leftClone.get(), shieldNode)) {
+							shieldNode->AttachChild(leftClone.get(), true);
+							changed = true;
 						}
 						SetSubtreeCulled(shieldNode, false);
 					}
@@ -624,38 +676,147 @@ namespace VPC::Water
 						if (!firstPerson && GetConfig().logDiagnostics) {
 							static std::atomic_bool s_loggedSwimAttach{ false };
 							if (!s_loggedSwimAttach.exchange(true)) {
-								logger::info("Attached 3rd-person weapon to hand bone while swimming (sheath={})",
-									rightSheathName ? rightSheathName : "none");
+								logger::info("Attached 3rd-person weapon to hand bone while swimming (sheath={}, hand node {})",
+									rightSheathName ? rightSheathName : "none", handNode ? handNode->name.c_str() : "none");
 							}
 						}
 					}
 				} else {
-					if (rightWeap && !rightWeap->IsStaff() && weaponNode && sheathNode && biped) {
-						for (unsigned slot = 0; slot < RE::BIPED_OBJECTS::kTotal; ++slot) {
-							auto& part = biped->objects[slot];
-							if (part.item == right && part.partClone && IsInSubtree(part.partClone.get(), weaponNode)) {
-								sheathNode->AttachChild(part.partClone.get(), true);
-								changed = true;
-							}
+					if (rightWeap && !rightWeap->IsStaff() && handNode && sheathNode) {
+						ReturnScabbard(handNode, sheathNode, rightClone.get(), firstPerson);
+						if (rightClone && IsInSubtree(rightClone.get(), handNode)) {
+							sheathNode->AttachChild(rightClone.get(), true);
+							changed = true;
 						}
-					} else if (rightWeap && rightWeap->IsStaff() && weaponNode && biped) {
-						for (unsigned slot = 0; slot < RE::BIPED_OBJECTS::kTotal; ++slot) {
-							auto& part = biped->objects[slot];
-							if (part.item == right && part.partClone) {
-								SetSubtreeCulled(part.partClone.get(), true);
-							}
-						}
+					} else if (rightWeap && rightWeap->IsStaff() && rightClone) {
+						rightClone->SetAppCulled(true);
 					}
 					if ((leftWeap || leftShield) && shieldNode) {
 						for (auto& ch : shieldNode->GetChildren()) {
-							if (ch) SetSubtreeCulled(ch.get(), true);
+							if (ch) ch->SetAppCulled(true);
 						}
 					}
 					if (changed) {
 						RE::NiUpdateData ud{};
-						if (weaponNode) weaponNode->Update(ud);
+						if (handNode) handNode->Update(ud);
 						if (sheathNode) sheathNode->Update(ud);
 					}
+				}
+			}
+		}
+
+		const char* BowPlace(const RE::NiAVObject* clone, const RE::FixedStrings& names)
+		{
+			if (!clone->parent) return "attached to nothing";
+			for (const RE::NiNode* cur = clone->parent; cur; cur = cur->parent) {
+				if (cur->name == names.shield) return "left hand";
+				if (cur->name == names.weapon) return "right hand";
+				if (cur->name == names.weaponBow) return "on the back";
+			}
+			return "elsewhere";
+		}
+
+		std::string DescribeBow(const RE::NiAVObject* clone, const RE::FixedStrings& names)
+		{
+			int hidden = 0;
+			for (const RE::NiAVObject* cur = clone; cur; cur = cur->parent) hidden += cur->GetAppCulled() ? 1 : 0;
+			return fmt::format("{} (hidden nodes {}, scale {:.2f})", BowPlace(clone, names), hidden, clone->world.scale);
+		}
+
+		void KeepBowInHand(RE::PlayerCharacter* pc)
+		{
+			struct Watch
+			{
+				const RE::NiAVObject* clone{ nullptr };
+				std::chrono::steady_clock::time_point ok{}, fixed{}, seen{};
+				bool toldHidden{ false };
+			};
+			static Watch s_watch[2];
+			auto* names = RE::FixedStrings::GetSingleton();
+			auto* st = pc->AsActorState();
+			auto* obj = pc->GetEquippedObject(false);
+			auto* bow = obj ? obj->As<RE::TESObjectWEAP>() : nullptr;
+			if (!names || !st || !bow || !bow->IsBow() || st->GetWeaponState() != RE::WEAPON_STATE::kDrawn || pc->IsDead()) {
+				s_watch[0] = s_watch[1] = {};
+				return;
+			}
+			const auto now = std::chrono::steady_clock::now();
+			for (const bool firstPerson : { false, true }) {
+				auto& w = s_watch[firstPerson ? 1 : 0];
+				const auto biped = pc->GetBiped(firstPerson);
+				const auto clone = FindHandClone(biped.get(), obj, false);
+				if (!clone || clone.get() != w.clone) {
+					w = {};
+					w.clone = clone.get();
+					w.ok = w.seen = now;
+					continue;
+				}
+				const std::string_view place = BowPlace(clone.get(), *names);
+				const bool lost = place == "attached to nothing" || place == "right hand";
+				if (!lost) {
+					w.ok = now;
+					bool hidden = clone->world.scale < 0.1f;
+					for (const RE::NiAVObject* cur = clone.get(); cur && !hidden; cur = cur->parent) hidden = cur->GetAppCulled();
+					if (!hidden) {
+						w.seen = now;
+						w.toldHidden = false;
+					} else if (!firstPerson && !w.toldHidden && now - w.seen > 300ms && GetConfig().logDiagnostics && pc->Is3DLoaded()) {
+						w.toldHidden = true;
+						const auto* cam = RE::PlayerCamera::GetSingleton();
+						static int s_logs = 0;
+						if (!(cam && cam->IsInFirstPerson()) && s_logs++ < 20) logger::info("Bow watch: drawn but not shown for 0.3 s: {}", DescribeBow(clone.get(), *names));
+					}
+					continue;
+				}
+				if (now - w.ok < 100ms || now - w.fixed < 1s) continue;
+				auto* root = PlayerRootNode(pc, firstPerson);
+				auto* shieldNode = FindNode(root, names->shield);
+				if (!shieldNode) continue;
+				if (GetConfig().logDiagnostics) {
+					static int s_logs = 0;
+					if (s_logs++ < 40) logger::info("Bow watch: the drawn bow was {} in {} person, back in the left hand", DescribeBow(clone.get(), *names), firstPerson ? "first" : "third");
+				}
+				shieldNode->AttachChild(clone.get(), true);
+				RE::NiUpdateData ud{};
+				shieldNode->Update(ud);
+				w.ok = w.fixed = w.seen = now;
+			}
+		}
+
+		void RestoreWeaponOnLand(RE::PlayerCharacter* pc, bool a_left)
+		{
+			static std::chrono::steady_clock::time_point s_next{};
+			const auto now = std::chrono::steady_clock::now();
+			if (!a_left && now < s_next) return;
+			s_next = now + 1s;
+			auto* names = RE::FixedStrings::GetSingleton();
+			auto* st = pc->AsActorState();
+			auto* right = pc->GetEquippedObject(false);
+			auto* left = pc->GetEquippedObject(true);
+			auto* rightWeap = right ? right->As<RE::TESObjectWEAP>() : nullptr;
+			auto* leftArmor = left ? left->As<RE::TESObjectARMO>() : nullptr;
+			const char* sheathName = GetRightHandSheathNodeName(rightWeap);
+			if (!names || !st || (!sheathName && !leftArmor)) return;
+			const bool sheathed = st->GetWeaponState() == RE::WEAPON_STATE::kSheathed;
+			for (const bool firstPerson : { false, true }) {
+				auto* root = PlayerRootNode(pc, firstPerson);
+				if (!root) continue;
+				const auto biped = pc->GetBiped(firstPerson);
+				if (sheathName) {
+					auto* weaponNode = DrawnWeaponNode(rightWeap, FindNode(root, names->weapon), FindNode(root, names->shield));
+					auto* sheathNode = FindNode(root, sheathName);
+					const auto clone = FindHandClone(biped.get(), right, false);
+					ReturnScabbard(weaponNode, sheathNode, clone.get(), firstPerson);
+					if (a_left && sheathed && clone && sheathNode && weaponNode && clone->parent == weaponNode) {
+						sheathNode->AttachChild(clone.get(), true);
+						RE::NiUpdateData ud{};
+						weaponNode->Update(ud);
+						sheathNode->Update(ud);
+						if (GetConfig().logDiagnostics) logger::info("Swim weapon: out of the water with nothing drawn, weapon back in its sheath");
+					}
+				}
+				if (a_left && leftArmor && leftArmor->IsShield()) {
+					if (const auto shield = FindHandClone(biped.get(), left, true)) shield->SetAppCulled(false);
 				}
 			}
 		}
@@ -697,10 +858,12 @@ namespace VPC::Water
 			auto* actorState = pc ? pc->AsActorState() : nullptr;
 			if (!actorState) return;
 			if (swimming) LogSwimWeaponState(pc, "update");
+			else KeepBowInHand(pc);
 			const auto state = actorState->GetWeaponState();
 			const bool drawing = state == RE::WEAPON_STATE::kDrawing || state == RE::WEAPON_STATE::kWantToDraw;
 			const bool drawn = state == RE::WEAPON_STATE::kDrawn;
 			if (!swimming) {
+				RestoreWeaponOnLand(pc, g_swimWeaponIntent.has_value());
 				g_drawnBeforeSwimming = drawing || drawn;
 				g_wasSwimDrawnOrDrawing = drawing || drawn;
 				g_swimWeaponIntent.reset();
@@ -769,7 +932,7 @@ namespace VPC::Water
 			float origVal{ 0.0f };
 		};
 
-		std::vector<SavedIdleSuppression> g_suppressedIdles;
+		auto& g_suppressedIdles = *new std::vector<SavedIdleSuppression>();
 		std::vector<SavedIdleUnlock> g_unlockedIdleConds;
 
 		std::vector<RE::TESConditionItem*> g_addedNotSwimming;
@@ -936,9 +1099,7 @@ namespace VPC::Water
 			const auto& cfg = GetConfig();
 			auto* st = pc ? pc->AsActorState() : nullptr;
 			auto* ctrl = pc ? pc->GetCharController() : nullptr;
-			auto* race = pc ? pc->GetRace() : nullptr;
-			const bool eligible = pc && st && ctrl && race &&
-				race->data.flags.any(RE::RACE_DATA::Flag::kPlayable) &&
+			const bool eligible = pc && st && ctrl && HasHumanBody(pc) &&
 				!pc->IsDead() && pc->Get3D() && !pc->IsOnMount() && !pc->IsInKillMove() && !pc->IsAnimationDriven() &&
 				!st->IsSwimming() && !st->IsFlying() && !SvimexDriving() &&
 				st->GetLifeState() == RE::ACTOR_LIFE_STATE::kAlive &&
@@ -1439,6 +1600,49 @@ namespace VPC::Water
 			return lvl;
 		}
 
+		using FnCheckCast = bool (*)(RE::ActorMagicCaster*, RE::MagicItem*, bool, float*, RE::MagicSystem::CannotCastReason*, bool);
+		FnCheckCast g_origCheckCast{ nullptr };
+
+		bool IsFireCast(const RE::MagicItem* a_spell)
+		{
+			if (!a_spell) return false;
+			const auto type = a_spell->GetSpellType();
+			if (type == RE::MagicSystem::SpellType::kEnchantment || type == RE::MagicSystem::SpellType::kVoicePower) return false;
+			for (const auto* effect : a_spell->effects) {
+				const auto* base = effect ? effect->baseEffect : nullptr;
+				if (base && (base->data.resistVariable == RE::ActorValue::kResistFire || base->HasKeywordID(0x0001CEAD))) return true;
+			}
+			return false;
+		}
+
+		bool HookedCheckCast(RE::ActorMagicCaster* self, RE::MagicItem* a_spell, bool a_dual, float* a_strength,
+			RE::MagicSystem::CannotCastReason* a_reason, bool a_baseCost)
+		{
+			const auto& cfg = GetConfig();
+			if (cfg.enabled && cfg.noFireUnderwater && self && self->actor) {
+				const auto source = self->GetCastingSource();
+				auto* st = self->actor->AsActorState();
+
+				const bool swims = self->actor->IsPlayerRef() ? PlayerSwimming() : st && st->IsSwimming();
+				if (swims && (source == RE::MagicSystem::CastingSource::kLeftHand || source == RE::MagicSystem::CastingSource::kRightHand) && IsFireCast(a_spell)) {
+					if (a_reason) *a_reason = RE::MagicSystem::CannotCastReason::kRangedUnderWater;
+					return false;
+				}
+			}
+			return g_origCheckCast(self, a_spell, a_dual, a_strength, a_reason, a_baseCost);
+		}
+
+		void StopFireInWater(RE::PlayerCharacter* pc)
+		{
+			if (!GetConfig().noFireUnderwater || !PlayerSwimming()) return;
+			for (const auto source : { RE::MagicSystem::CastingSource::kLeftHand, RE::MagicSystem::CastingSource::kRightHand }) {
+				auto* caster = pc->GetMagicCaster(source);
+				if (!caster || caster->state == RE::MagicCaster::State::kNone || !IsFireCast(caster->currentSpell)) continue;
+				caster->InterruptCast(false);
+				if (GetConfig().logDiagnostics) logger::info("No fire spells while swimming: {} hand cast ended", source == RE::MagicSystem::CastingSource::kLeftHand ? "left" : "right");
+			}
+		}
+
 		class WaterInputSink final : public RE::BSTEventSink<RE::InputEvent*>
 		{
 		public:
@@ -1541,6 +1745,10 @@ namespace VPC::Water
 			if (chainOk) {
 				g_origSwimDecisionSub = Offsets::InstallVerifiedCall("SwimDecisionSubmerge", site.address(), fn, &HookedSwimDecisionSubmerge);
 			}
+		}
+		{
+			REL::Relocation<std::uintptr_t> casterVtbl{ RE::VTABLE_ActorMagicCaster[0] };
+			g_origCheckCast = reinterpret_cast<FnCheckCast>(casterVtbl.write_vfunc(0x0A, &HookedCheckCast));
 		}
 		if (!GetExternalMods().hasSvimex) {
 			REL::Relocation<std::uintptr_t> pcVtbl{ RE::VTABLE_PlayerCharacter[0] };
@@ -1748,6 +1956,21 @@ namespace VPC::Water
 		return swimming;
 	}
 
+	std::string DescribeBowPlace(RE::PlayerCharacter* pc)
+	{
+		auto* names = RE::FixedStrings::GetSingleton();
+		auto* obj = pc ? pc->GetEquippedObject(false) : nullptr;
+		auto* bow = obj ? obj->As<RE::TESObjectWEAP>() : nullptr;
+		if (!names || !bow || !bow->IsBow()) return {};
+		std::string out;
+		for (const bool firstPerson : { false, true }) {
+			const auto biped = pc->GetBiped(firstPerson);
+			const auto clone = FindHandClone(biped.get(), obj, false);
+			out += fmt::format("{}{} person {}", firstPerson ? ", " : "", firstPerson ? "first" : "third", clone ? DescribeBow(clone.get(), *names) : "no model");
+		}
+		return out;
+	}
+
 	void ResetWeaponState()
 	{
 		g_swimWeaponIntent.reset();
@@ -1915,6 +2138,7 @@ namespace VPC::Water
 		auto* st = pc->AsActorState();
 
 		UpdateEarlyLedgeFall(pc, dt);
+		StopFireInWater(pc);
 		if (g_hop.active) {
 			const auto now = std::chrono::steady_clock::now();
 			auto* ui = RE::UI::GetSingleton();
@@ -1962,6 +2186,7 @@ namespace VPC::Water
 		if (cfg.underwaterCombat && !GetExternalMods().hasSvimex) {
 			UpdateSwimWeapon(pc, canSwim);
 		} else {
+			if (g_swimWeaponIntent) RestoreWeaponOnLand(pc, true);
 			g_swimWeaponIntent.reset();
 			g_drawnBeforeSwimming = false;
 		}
