@@ -4,6 +4,8 @@
 #include "blocking_combat.h"
 #include "havok_pose_engine.h"
 
+#include "attack_compat.h"
+#include "beast_first_person.h"
 #include "config.h"
 #include "dodge_sneak.h"
 #include "esp_forms.h"
@@ -393,7 +395,7 @@ namespace VPC::Blocking
 			if (freezeActors && aggressor && !isProj) AddFreeze(aggressor->GetFormID(), 0.0f, snap + hold + 0.01f);
 
 			float shake = 0.0f, shakeDur = 0.0f;
-			if (cfg.blockImpactShake && cfg.blockImpactShakeStrength > 0.0f) {
+			if (cfg.cameraMovement && cfg.blockImpactShake && cfg.blockImpactShakeStrength > 0.0f) {
 				if (stagger) {
 					shake = 1.5f;
 					shakeDur = 0.5f;
@@ -445,6 +447,30 @@ namespace VPC::Blocking
 			}
 		}
 
+		void UnarmedBashImpact(RE::Actor* attacker, RE::Actor* victim, const RE::HitData& hit)
+		{
+			if (!PoseEngine::OwnBash() || attacker->IsOnMount() || (hit.weapon && !hit.weapon->IsHandToHandMelee())) return;
+			if (const auto* ctl = RE::MenuControls::GetSingleton(); ctl && ctl->InBeastForm()) return;
+			for (bool left : { true, false }) {
+				const auto* item = attacker->GetEquippedObject(left);
+				const auto* weapon = item ? item->As<RE::TESObjectWEAP>() : nullptr;
+				if (item && (!weapon || !weapon->IsHandToHandMelee())) return;
+			}
+			auto* data = RE::TESDataHandler::GetSingleton();
+			auto* audio = RE::BSAudioManager::GetSingleton();
+			const RE::FormID id = hit.flags.any(RE::HitData::Flag::kBlocked) ? 0x0C1AD1 : 0x0C190D;
+			auto* desc = data && audio ? data->LookupForm<RE::BGSSoundDescriptorForm>(id, "Skyrim.esm") : nullptr;
+			if (!desc || !desc->soundDescriptor) return;
+			RE::BSSoundHandle sound;
+			audio->GetSoundHandle(sound, desc->soundDescriptor);
+			const auto& p = hit.hitPosition;
+			const auto origin = victim->GetPosition();
+			const auto delta = p - origin;
+			sound.SetPosition(delta.SqrLength() < 256.0f * 256.0f ? p : origin);
+			const bool played = sound.Play();
+			if (GetConfig().logDiagnostics) logger::info("Unarmed bash impact: victim {:08X}, sound {:08X}, played {}", victim->GetFormID(), id, played);
+		}
+
 		void HookedMeleeHit(RE::Actor* victim, RE::HitData& hitData)
 		{
 			const auto& cfg = GetConfig();
@@ -455,6 +481,10 @@ namespace VPC::Blocking
 				}
 
 				RE::Actor* aggressor = hitData.aggressor.get().get();
+				if (aggressor && aggressor->IsPlayerRef() && !hitData.sourceRef) {
+					BeastFirstPerson::NoteHit(hitData.flags.any(RE::HitData::Flag::kPowerAttack));
+					if (hitData.flags.any(RE::HitData::Flag::kBash)) UnarmedBashImpact(aggressor, victim, hitData);
+				}
 
 				const bool isBlocking = hitData.flags.any(RE::HitData::Flag::kBlocked);
 				const bool isProj = static_cast<bool>(hitData.sourceRef);
@@ -466,12 +496,12 @@ namespace VPC::Blocking
 						hitData.physicalDamage *= share;
 					}
 				}
-				if (isBlocking) {
+				if (isBlocking && !AttackCompat::Parrying(victim)) {
 					if (victim->IsPlayerRef()) {
 						g_playerBlockedHitMs = NowMs();
 						StartPlayerBlockImpact(victim, aggressor, hitData, isProj, rumble);
 					}
-					if (cfg.shieldOfStamina && (victim->IsPlayerRef() || cfg.sosNPC) && hitData.totalDamage > 0.0f) {
+					if (cfg.shieldOfStamina && !AttackCompat::BlockStaminaAside() && (victim->IsPlayerRef() || cfg.sosNPC) && hitData.totalDamage > 0.0f) {
 						if (auto* avo = victim->AsActorValueOwner()) {
 							const float mult = victim->IsPlayerRef() ? cfg.sosPCStaminaMult : cfg.sosNPCStaminaMult;
 							const float stamCost = hitData.totalDamage * mult;
@@ -531,7 +561,7 @@ namespace VPC::Blocking
 		{
 			if (g_origCannotRegenStamina(a_state, stateMask)) return true;
 			const auto& cfg = GetConfig();
-			if (cfg.enabled && cfg.shieldOfStamina && cfg.sosNoRegenOnBlock && a_state && a_state->actorState2.wantBlocking) {
+			if (cfg.enabled && cfg.shieldOfStamina && cfg.sosNoRegenOnBlock && !AttackCompat::BlockStaminaAside() && a_state && a_state->actorState2.wantBlocking) {
 				return true;
 			}
 			return false;

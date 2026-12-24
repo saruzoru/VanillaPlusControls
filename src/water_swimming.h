@@ -24,6 +24,7 @@ namespace VPC::Water
 	bool ShouldSwallowSneak();
 
 	int SwimVerticalInput();
+	void SwimKeys(bool a_up, bool a_down);
 
 	bool GraphSwimStopped();
 

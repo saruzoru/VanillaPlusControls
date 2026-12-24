@@ -4,8 +4,12 @@
 #include "havok_clip_replacer.h"
 #include "havok_pose_engine.h"
 
+#include "attack_roots.h"
 #include "config.h"
 #include "offsets.h"
+#include "pack_order.h"
+#include "path_text.h"
+#include "plain_jumps.h"
 #include "tdm_builtin.h"
 
 namespace RE
@@ -148,6 +152,7 @@ namespace VPC::ClipReplacer
 			std::int64_t priority{ 0 };
 			bool isFirstPerson{ false };
 			bool isUnderwater{ false };
+			bool npcLand{ false };
 
 			bool ownPack{ true };
 			JsonVal conditions;
@@ -197,6 +202,7 @@ namespace VPC::ClipReplacer
 		std::atomic<std::uint32_t> g_swapLogCount{ 0 };
 
 		std::unordered_set<const RE::hkbBehaviorGraph*> g_preloadedGraphs;
+		std::unordered_map<const RE::hkbBehaviorGraph*, std::vector<std::string>> g_dodgeClips;
 
 		std::unordered_map<const RE::hkbAnimationBindingSet*, std::unordered_set<std::uint16_t>> g_queuedMissingBindings;
 
@@ -391,7 +397,15 @@ namespace VPC::ClipReplacer
 			static const std::unordered_set<std::string> kKnown = { "AND", "OR", "XOR", "IsFirstPerson", "IsActorBase", "IsRace",
 				"IsSneaking", "IsSprinting", "IsBlocking", "IsAttacking", "IsWeaponDrawn", "IsInCombat", "IsFemale", "IsInAir",
 				"IsSwimming", "SubmergeLevel", "HasMagicEffect", "IsEquippedType", "IsMovementDirection" };
+			if (cond.Bool("disabled")) return true;
 			const std::string type = cond.Str("condition");
+
+			for (const char* key : { "Numeric value", "Type", "Direction" }) {
+				if (const auto* v = cond.Get(key); v && kKnown.contains(type) && !(v->Get("value") && v->Get("value")->type == JsonVal::Type::kNumber)) {
+					firstUnsupported = type + " with a variable";
+					return false;
+				}
+			}
 			if (!kKnown.contains(type)) {
 				firstUnsupported = type.empty() ? "<no condition name>" : type;
 				return false;
@@ -409,12 +423,15 @@ namespace VPC::ClipReplacer
 		bool EvalConditionList(const JsonVal& arr, RE::Actor* actor, bool isFirstPerson, bool isOr)
 		{
 			if (arr.type != JsonVal::Type::kArray || arr.arr.empty()) return true;
+			bool any = false;
 			for (const auto& c : arr.arr) {
+				if (c.Bool("disabled")) continue;
+				any = true;
 				bool ok = EvalCondition(c, actor, isFirstPerson);
 				if (isOr && ok) return true;
 				if (!isOr && !ok) return false;
 			}
-			return !isOr;
+			return !isOr || !any;
 		}
 
 		int MapEquippedType(RE::TESForm* item)
@@ -468,7 +485,7 @@ namespace VPC::ClipReplacer
 				if (auto* sub = cond.Get("Conditions"); sub && sub->type == JsonVal::Type::kArray) {
 					int trueCnt = 0;
 					for (const auto& c : sub->arr) {
-						if (EvalCondition(c, actor, isFirstPerson)) ++trueCnt;
+						if (!c.Bool("disabled") && EvalCondition(c, actor, isFirstPerson)) ++trueCnt;
 					}
 					res = (trueCnt == 1);
 				}
@@ -560,19 +577,27 @@ namespace VPC::ClipReplacer
 			RE::hkbBehaviorGraph*, const char*, void*, std::uintptr_t);
 		FnLoadClips g_origLoadClips{ nullptr };
 
+		std::string GameClipPath(const std::filesystem::path& file, const std::filesystem::path& animRoot)
+		{
+			auto rel = PathText::ForGame(file.lexically_relative(animRoot));
+			if (rel.empty()) {
+				logger::warn("Animation {} left out: the game cannot open a name with these characters", PathText::Utf8(file));
+				return rel;
+			}
+			for (char& ch : rel) if (ch == '/') ch = '\\';
+			return "Animations\\" + rel;
+		}
+
 		void ScanFolderClips(const std::filesystem::path& rootDir, const std::filesystem::path& animRoot, std::vector<std::string>& outList)
 		{
-			if (!std::filesystem::exists(rootDir)) return;
-			for (const auto& entry : std::filesystem::recursive_directory_iterator(rootDir)) {
-				if (!entry.is_regular_file()) continue;
-				auto ext = ToLowerBackslash(entry.path().extension().string());
+			std::error_code ec, ignore;
+			for (std::filesystem::recursive_directory_iterator it(rootDir, ec), end; !ec && it != end; it.increment(ec)) {
+				if (!it->is_regular_file(ignore)) continue;
+				auto ext = ToLowerBackslash(PathText::Utf8(it->path().extension()));
 				if (ext != ".hkx") continue;
-				if (entry.file_size() == 0) continue;
+				if (it->file_size(ignore) == 0) continue;
 
-				auto rel = entry.path().lexically_relative(animRoot).string();
-				std::string fullRel = "Animations\\" + rel;
-				for (char& ch : fullRel) if (ch == '/') ch = '\\';
-				outList.push_back(fullRel);
+				if (auto rel = GameClipPath(it->path(), animRoot); !rel.empty()) outList.push_back(std::move(rel));
 			}
 		}
 
@@ -587,16 +612,27 @@ namespace VPC::ClipReplacer
 			return cur.Parse();
 		}
 
+		bool ConditionsSupported(const JsonVal* conds, std::string& unsupported)
+		{
+			if (!conds || conds->type != JsonVal::Type::kArray) return true;
+			return std::ranges::all_of(conds->arr, [&](const auto& c) { return ConditionSupported(c, unsupported); });
+		}
+
 		void ParseOarDirectory(const std::filesystem::path& oarDir, const std::filesystem::path& animRoot, bool isFirstPerson,
 			std::vector<OarRule>& outRules, bool ownPack = true, std::vector<std::string>* clipsOut = nullptr)
 		{
-			if (!std::filesystem::exists(oarDir)) return;
-			for (const auto& entry : std::filesystem::recursive_directory_iterator(oarDir)) {
-				if (!entry.is_regular_file()) continue;
-				if (ToLowerBackslash(entry.path().filename().string()) != "config.json") continue;
+			std::error_code walk, ignore;
+			for (std::filesystem::recursive_directory_iterator at(oarDir, walk), last; !walk && at != last; at.increment(walk)) try {
+				const auto& entry = *at;
+				if (!entry.is_regular_file(ignore)) continue;
+				if (ToLowerBackslash(PathText::Utf8(entry.path().filename())) != "config.json") continue;
 				bool ok = false;
 				JsonVal root = ReadJsonFile(entry.path(), ok);
 				if (!ok) continue;
+				if (!ownPack) {
+					bool userOk = false;
+					if (JsonVal user = ReadJsonFile(entry.path().parent_path() / "user.json", userOk); userOk && user.Get("priority") && user.Get("conditions")) root = std::move(user);
+				}
 				auto* conds = root.Get("conditions");
 
 				if (!root.Get("priority") || !conds) continue;
@@ -611,67 +647,78 @@ namespace VPC::ClipReplacer
 					}
 				}
 				if (!ownPack) {
-					const std::string subName = root.Str("name", entry.path().parent_path().filename().string());
+					const std::string subName = root.Str("name", PathText::Utf8(entry.path().parent_path().filename()));
 					if (disabled) {
 						logger::info("OAR-format pack {}: disabled, skipped", subName);
 						continue;
 					}
 					std::string unsupported;
-					bool supported = true;
-					if (conds->type == JsonVal::Type::kArray) {
-						for (const auto& c : conds->arr) {
-							if (!ConditionSupported(c, unsupported)) {
-								supported = false;
-								break;
-							}
-						}
-					}
-					if (!supported) {
+					if (!ConditionsSupported(conds, unsupported)) {
 						logger::warn("OAR-format pack {}: skipped, condition {} is not supported by the built-in replacer (install "
 									 "Open Animation Replacer for it)", subName, unsupported);
 						continue;
 					}
+				} else if (!PlainJumps::Animations() && PlainJumps::IsJumpPack(entry.path().parent_path())) {
+					logger::info("VPC animation pack {}: off (jump animations are off)", root.Str("name", PathText::Utf8(entry.path().parent_path().filename())));
+					continue;
 				} else if (disabled) {
-					logger::info("VPC animation pack {}: off (user.json)", root.Str("name", entry.path().parent_path().filename().string()));
+					logger::info("VPC animation pack {}: off (user.json)", root.Str("name", PathText::Utf8(entry.path().parent_path().filename())));
+					continue;
+				} else if (PackOrder::HeldOff(entry.path().parent_path())) {
+					logger::info("VPC animation pack {}: off (another mod has the same animations as plain files)", root.Str("name", PathText::Utf8(entry.path().parent_path().filename())));
 					continue;
 				}
 
 				OarRule rule;
 				rule.priority = static_cast<std::int64_t>(priority);
+				if (ownPack) rule.priority = PackOrder::Priority(entry.path().parent_path(), rule.priority);
 				rule.isFirstPerson = isFirstPerson;
 				rule.ownPack = ownPack;
 				rule.conditions = *conds;
 
 				auto subDir = entry.path().parent_path();
-				const auto loDir = ToLowerBackslash(subDir.string());
-				rule.name = root.Str("name", subDir.filename().string());
+				const auto loDir = ToLowerBackslash(PathText::Utf8(subDir));
+				rule.name = root.Str("name", PathText::Utf8(subDir.filename()));
 
 				rule.isUnderwater = (loDir.find("underwater movement") != std::string::npos || loDir.find("underwater attacks") != std::string::npos ||
 					loDir.find("underwaterlocomotion") != std::string::npos || loDir.find("underwaterswimattacks") != std::string::npos);
 
-				for (std::filesystem::recursive_directory_iterator it(subDir), end; it != end; ++it) {
-					if (it->is_directory()) {
-						if (std::filesystem::exists(it->path() / "config.json")) {
+				if (const auto other = ownPack ? std::string() : root.Str("overrideAnimationsFolder"); !other.empty()) {
+					subDir = subDir.parent_path() / PathText::FromUtf8(other);
+					if (std::error_code ec; !std::filesystem::is_directory(subDir, ec)) {
+						logger::warn("OAR-format pack {}: skipped, its animations folder {} is missing", rule.name, other);
+						continue;
+					}
+				}
+				rule.npcLand = rule.isUnderwater && loDir.find("\\npcs ") != std::string::npos;
+				std::error_code ec;
+				for (std::filesystem::recursive_directory_iterator it(subDir, ec), end; !ec && it != end; it.increment(ec)) {
+					if (it->is_directory(ignore)) {
+						if (const auto dirName = PathText::Utf8(it->path().filename()); !ownPack && ToLowerBackslash(dirName).starts_with("_variants_")) {
+							it.disable_recursion_pending();
+							logger::warn("OAR-format pack {}: {} left out, random variants are not supported by the built-in replacer (install "
+										 "Open Animation Replacer for them)", rule.name, dirName);
+							continue;
+						}
+						if (std::filesystem::exists(it->path() / "config.json", ignore)) {
 							it.disable_recursion_pending();
 						}
 						continue;
 					}
-					if (!it->is_regular_file()) continue;
-					if (ToLowerBackslash(it->path().extension().string()) != ".hkx") continue;
-					if (it->file_size() == 0) continue;
-					auto relToSub = ToLowerBackslash(it->path().lexically_relative(subDir).string());
-					auto animRel = ToLowerBackslash("Animations\\" + it->path().lexically_relative(animRoot).string());
-					rule.clipMap.emplace(relToSub, animRel);
-					if (clipsOut) {
-						std::string fullRel = "Animations\\" + it->path().lexically_relative(animRoot).string();
-						for (char& ch : fullRel) if (ch == '/') ch = '\\';
-						clipsOut->push_back(std::move(fullRel));
-					}
+					if (!it->is_regular_file(ignore)) continue;
+					if (ToLowerBackslash(PathText::Utf8(it->path().extension())) != ".hkx") continue;
+					if (it->file_size(ignore) == 0) continue;
+					auto fullRel = GameClipPath(it->path(), animRoot);
+					if (fullRel.empty()) continue;
+					rule.clipMap.emplace(ToLowerBackslash(PathText::Utf8(it->path().lexically_relative(subDir))), ToLowerBackslash(fullRel));
+					if (clipsOut) clipsOut->push_back(std::move(fullRel));
 				}
 				if (!rule.clipMap.empty()) {
 					if (!ownPack) logger::info("OAR-format pack {}: {} clips, priority {}", rule.name, rule.clipMap.size(), rule.priority);
 					outRules.push_back(std::move(rule));
 				}
+			} catch (const std::exception& e) {
+				logger::error("OAR-format pack below {}: skipped ({})", PathText::Utf8(oarDir), e.what());
 			}
 			std::sort(outRules.begin(), outRules.end(), [](const OarRule& a, const OarRule& b) {
 				return a.priority > b.priority;
@@ -1046,9 +1093,10 @@ namespace VPC::ClipReplacer
 				std::error_code ec;
 				if (!std::filesystem::is_directory(replRoot, ec)) return;
 				for (std::filesystem::recursive_directory_iterator it(replRoot, ec), end; !ec && it != end; it.increment(ec)) {
-					if (!it->is_regular_file(ec) || ToLowerBackslash(it->path().extension().string()) != ".hkx" ||
+					if (!it->is_regular_file(ec) || ToLowerBackslash(PathText::Utf8(it->path().extension())) != ".hkx" ||
 						it->file_size(ec) == 0) continue;
-					std::string below = it->path().lexically_relative(replRoot).string();
+					std::string below = PathText::ForGame(it->path().lexically_relative(replRoot));
+					if (below.empty()) continue;
 					for (char& ch : below) if (ch == '/') ch = '\\';
 					const std::string belowLower = ToLowerBackslash(below);
 					const std::string orig = "animations\\" + belowLower;
@@ -1073,9 +1121,11 @@ namespace VPC::ClipReplacer
 				const auto oarRoot = animRoot / "OpenAnimationReplacer";
 				std::error_code ec;
 				if (!std::filesystem::is_directory(oarRoot, ec)) return;
-				for (const auto& dir : std::filesystem::directory_iterator(oarRoot, ec)) {
-					if (!dir.is_directory()) continue;
-					if (dir.path().filename().string().starts_with("VanillaPlusControls")) {
+				std::error_code ignore;
+				for (std::filesystem::directory_iterator it(oarRoot, ec), end; !ec && it != end; it.increment(ec)) {
+					const auto& dir = *it;
+					if (!dir.is_directory(ignore)) continue;
+					if (PathText::Utf8(dir.path().filename()).starts_with("VanillaPlusControls")) {
 						ScanFolderClips(dir.path(), animRoot, clips);
 						ParseOarDirectory(dir.path(), animRoot, firstPerson, rules);
 					} else {
@@ -1103,9 +1153,7 @@ namespace VPC::ClipReplacer
 			Offsets::LoadClipsCallee.address(), &HookedLoadClips, !REL::Module::IsAE());
 	}
 
-	void OnDataLoaded()
-	{
-	}
+	void OnDataLoaded() { AttackRoots::OnDataLoaded(); }
 
 	void ResetState()
 	{
@@ -1122,6 +1170,7 @@ namespace VPC::ClipReplacer
 		{
 			std::unique_lock lk(g_bindMutex);
 			g_preloadedGraphs.clear();
+			g_dodgeClips.clear();
 			g_queuedMissingBindings.clear();
 		}
 		{
@@ -1131,7 +1180,7 @@ namespace VPC::ClipReplacer
 		g_swapLogCount = 0;
 	}
 
-	void ScheduleCustomClipPreload(RE::BShkbAnimationGraph& graph)
+	void ScheduleCustomClipPreload(RE::BShkbAnimationGraph& graph, bool a_player)
 	{
 		if (!g_origLoadClips) return;
 		auto* tasks = SKSE::GetTaskInterface();
@@ -1141,22 +1190,34 @@ namespace VPC::ClipReplacer
 		auto* sd = data ? data->stringData.get() : nullptr;
 		if (!tasks || !root || !sd) return;
 
+		const auto beast = [a_player](const ProjectClipRegistry& r) {
+			return a_player && !r.characterProject && (r.allByRelPath.contains("animations\\mt_vpc_dualattackpincer.hkx") || r.allByRelPath.contains("animations\\ww_vpc_dualattackslam.hkx"));
+		};
+
 		std::vector<std::uint16_t> toLoad;
 
 		{
 			std::shared_lock lk(g_bindMutex);
 			if (g_preloadedGraphs.contains(root)) return;
 			const auto* reg = CurrentRegistry(sd);
-			if (!reg || !reg->characterProject) return;
+			if (!reg || (!reg->characterProject && !beast(*reg))) return;
 		}
 		{
 			std::unique_lock lk(g_bindMutex);
 			if (g_preloadedGraphs.contains(root)) return;
 			const auto* reg = CurrentRegistry(sd);
-			if (!reg || !reg->characterProject) return;
+			const bool claws = reg && beast(*reg);
+			if (!reg || (!reg->characterProject && !claws)) return;
 			g_preloadedGraphs.insert(root);
+			auto& dodgeClips = g_dodgeClips[root];
+			dodgeClips.clear();
 			for (const auto& [relPath, idx] : reg->allByRelPath) {
+				if (claws) {
+					if (relPath.starts_with("animations\\mt_vpc_") || relPath.starts_with("animations\\ww_vpc_")) toLoad.push_back(idx);
+					continue;
+				}
 				if (relPath.find("\\vpc\\dodge\\") != std::string::npos ||
+					relPath.find("\\vpc\\slide\\") != std::string::npos ||
 					relPath.find("\\vpc\\swim\\") != std::string::npos ||
 					relPath.find("\\vpc\\jump\\") != std::string::npos ||
 					relPath.find("\\vpc\\leftcombo\\") != std::string::npos ||
@@ -1169,14 +1230,20 @@ namespace VPC::ClipReplacer
 					relPath.find("\\openanimationreplacer\\vanillapluscontrols - dualwieldblock\\") != std::string::npos ||
 					relPath == "animations\\sneak1hm_idle.hkx" ||
 					relPath == "animations\\sneakrun_forward.hkx" ||
+					relPath == "animations\\staffmagic_walkarm.hkx" || relPath == "animations\\staffmagicright_walkarm.hkx" ||
+					relPath == "animations\\sneakrun_forwardroll.hkx" ||
+					relPath == "animations\\bow_drawlight.hkx" ||
 					relPath.find("\\jlha\\") != std::string::npos ||
+					relPath.find("\\horse_rider\\patch\\mc_1hm_charge") != std::string::npos ||
 					relPath == "animations\\mt_jumpfall.hkx" ||
+					relPath == "animations\\mt_jumpland.hkx" ||
+					(!PlainJumps::Animations() && relPath.find("\\openanimationreplacer\\") != std::string::npos && relPath.find("\\mt_jump") != std::string::npos) ||
 					relPath == "animations\\mt_runforward.hkx" ||
 					relPath == "animations\\female\\mt_sprintforward.hkx" ||
 					relPath == "animations\\male\\mt_sprintforward.hkx" ||
 
 					relPath == "animations\\mt_sprintforwardsword.hkx" || relPath == "animations\\2hm_sprintforwardsword.hkx" ||
-					relPath == "animations\\dw_sprintforwardsword.hkx" ||
+					relPath == "animations\\2hw_sprintforwardsword.hkx" || relPath == "animations\\dw_sprintforwardsword.hkx" ||
 					relPath == "animations\\mt_sprintforward.hkx" || relPath == "animations\\bow_sprint.hkx" ||
 					relPath == "animations\\tor_blockidle.hkx" ||
 					relPath == "animations\\torch_sprintforward.hkx" ||
@@ -1195,6 +1262,9 @@ namespace VPC::ClipReplacer
 
 					((relPath.starts_with("animations\\mag_walk") || relPath.starts_with("animations\\mag_run")) &&
 						relPath.find('\\', 11) == std::string::npos)) {
+					const bool dodge = relPath.find("\\vpc\\dodge\\") != std::string::npos || relPath.find("\\vpc\\slide\\") != std::string::npos ||
+						relPath == "animations\\sneakrun_forwardroll.hkx";
+					if (dodge) dodgeClips.push_back(relPath);
 					toLoad.push_back(idx);
 				}
 			}
@@ -1290,7 +1360,10 @@ namespace VPC::ClipReplacer
 		if (released.empty()) return;
 		{
 			std::unique_lock bindLock(g_bindMutex);
-			for (const auto* r : forgottenRoots) g_preloadedGraphs.erase(r);
+			for (const auto* r : forgottenRoots) {
+				g_preloadedGraphs.erase(r);
+				g_dodgeClips.erase(r);
+			}
 			for (const auto& e : released) {
 				if (e->loaded) continue;
 				if (auto q = g_queuedMissingBindings.find(e->set); q != g_queuedMissingBindings.end()) q->second.erase(e->index);
@@ -1301,6 +1374,19 @@ namespace VPC::ClipReplacer
 			logger::info("Released {} custom clip loaders ({} behaviour graphs gone or rebuilt)", released.size(), forgottenRoots.size());
 		}
 		released.clear();
+	}
+
+	void KeepLoaded(const RE::hkbContext& ctx, std::string_view relHkxPath)
+	{
+		const auto idx = LookupBindingIndexNoLoad(ctx, relHkxPath);
+		auto* ag = idx != static_cast<std::uint16_t>(-1) ? GetAnimGraphFromContext(ctx) : nullptr;
+		if (!ag) return;
+		auto* root = ag->characterInstance.behaviorGraph.get();
+		auto* data = ag->characterInstance.setup ? ag->characterInstance.setup->data.get() : nullptr;
+		auto* sd = data ? data->stringData.get() : nullptr;
+		auto* tasks = SKSE::GetTaskInterface();
+		if (!tasks || !root || !sd) return;
+		tasks->AddTask([graph = RE::BSTSmartPointer<RE::BShkbAnimationGraph>{ ag }, root, sd, idx] { RegisterCustomClipLoadersOnMainThread(graph, root, sd, { idx }); });
 	}
 
 	RE::hkaAnimationBinding* FindLoadedAnimation(const RE::hkbContext& ctx, std::string_view relHkxPath)
@@ -1445,6 +1531,8 @@ namespace VPC::ClipReplacer
 						it = r.clipMap.find("mrh_idle.hkx");
 					} else if (origName == "dw_idle.hkx" || origName == "dw1hm1hm_idle.hkx") {
 						it = r.clipMap.find("dw1hm1hmidle.hkx");
+					} else if (r.npcLand && origName.starts_with("swim")) {
+						continue;
 					} else if (origName.ends_with("_idle.hkx") && origName.find("sneak") == std::string::npos) {
 						it = r.clipMap.find("1hm_idle.hkx");
 					}
@@ -1549,7 +1637,8 @@ namespace VPC::ClipReplacer
 			return curIdx;
 		}
 		const bool want = cfg.enabled && cfg.drawnSprintAsSheathed &&
-			EmptyOrSpellHand(actor->GetEquippedObject(false)) && EmptyOrSpellHand(actor->GetEquippedObject(true));
+			EmptyOrSpellHand(actor->GetEquippedObject(false)) && EmptyOrSpellHand(actor->GetEquippedObject(true)) &&
+			!PackOrder::Has("magic_sprintforward.hkx", actor->GetActorBase() && actor->GetActorBase()->IsFemale(), true);
 
 		std::uint16_t out = curIdx;
 		if (want && curIdx == magicIdx) {
@@ -1732,6 +1821,29 @@ namespace VPC::ClipReplacer
 		return FindLoadedAnimation(ctx, relHkxPath) ? idx : kNoBinding;
 	}
 
+	bool DodgeClipsThere(RE::BShkbAnimationGraph& graph)
+	{
+		std::vector<std::string> clips;
+		{
+			std::shared_lock lk(g_bindMutex);
+			const auto at = g_dodgeClips.find(graph.characterInstance.behaviorGraph.get());
+			if (at != g_dodgeClips.end()) clips = at->second;
+		}
+		alignas(RE::hkbContext) std::array<std::byte, sizeof(RE::hkbContext)> context{};
+		auto* character = &graph.characterInstance;
+		std::memcpy(context.data(), &character, sizeof(character));
+		const auto& ctx = *reinterpret_cast<const RE::hkbContext*>(context.data());
+		return std::ranges::all_of(clips, [&](const std::string& a_clip) { return FindLoadedAnimation(ctx, a_clip) != nullptr; });
+	}
+
+	bool CanPlayPack(const std::filesystem::path& submod, std::string& a_why)
+	{
+		bool ok = false;
+		JsonVal root = ReadJsonFile(submod / "config.json", ok);
+		if (JsonVal user = ReadJsonFile(submod / "user.json", ok); ok && user.Get("priority") && user.Get("conditions")) root = std::move(user);
+		return root.Get("priority") && root.Get("conditions") && ConditionsSupported(root.Get("conditions"), a_why);
+	}
+
 	std::string GetBoundAnimationName(const RE::hkbContext& ctx, std::uint16_t bindingIndex)
 	{
 		if (!ctx.character || !ctx.character->setup || !ctx.character->setup->data || !ctx.character->setup->data->stringData) return {};
@@ -1833,7 +1945,7 @@ namespace VPC::ClipReplacer
 		const std::string origRel = ToLowerBackslash(animPtr);
 
 		if (clip->mode != RE::hkbClipGenerator::PlaybackMode::kModeLooping &&
-			origRel.find("jumpfall") == std::string::npos) {
+			(origRel.find("jumpfall") == std::string::npos || !PlainJumps::Animations())) {
 			return;
 		}
 		if (origRel.find("attack") != std::string::npos ||

@@ -3,16 +3,19 @@
 
 #include "graph_graft.h"
 
+#include "beast_graft.h"
 #include "hkx_packfile.h"
 
 #include <algorithm>
 #include <cstring>
 #include <fstream>
+#include <functional>
 #include <iterator>
 #include <map>
 #include <memory>
 #include <format>
 #include <mutex>
+#include <utility>
 
 namespace VPC::Inject
 {
@@ -35,10 +38,17 @@ namespace VPC::Inject
 			constexpr std::uint32_t kValuesWord = 0x10;
 			constexpr std::uint32_t kCharAnimNames = 0x30;
 			constexpr std::uint32_t kSMStates = 0x90;
+			constexpr std::uint32_t kSMStartState = 0x68;
+			constexpr std::uint32_t kSMWildcards = 0xA0;
+			constexpr std::uint32_t kStateTransitions = 0x50;
 			constexpr std::uint32_t kStateName = 0x60;
 			constexpr std::uint32_t kStateId = 0x68;
 			constexpr std::uint32_t kTransitions = 0x10;
 			constexpr std::uint32_t kTransStride = 0x48;
+			constexpr std::uint32_t kTransEffect = 0x20;
+			constexpr std::uint32_t kTransCondition = 0x28;
+			constexpr std::uint32_t kTransPriority = 0x40;
+			constexpr std::uint32_t kEffectSelfMode = 0x48;
 			constexpr std::uint32_t kTransEvent = 0x30;
 			constexpr std::uint32_t kTransTo = 0x34;
 			constexpr std::uint32_t kTransFromNested = 0x38;
@@ -135,6 +145,25 @@ namespace VPC::Inject
 			return out;
 		}
 
+		constexpr std::string_view kHoldFeature = "hold attack";
+		constexpr std::pair<std::string_view, std::string_view> kVanillaPowerAttacks[] = {
+			{ "DualWield_PowerAttackForward", "DualWield_PowerAttackForwardBehavior" },
+			{ "H2H_AttackRightPowerCombo", "H2H_AttackRightPowerCombo_iStateGen" },
+			{ "LeftHand_AttackPowerForward", "LeftHand_AttackPowerForwardBehavior" },
+			{ "LeftHand_AttackPowerInPlace", "LeftHand_AttackPowerInPlace_Behavior" },
+			{ "LeftHand_AttackPowerRight", "LeftHand_AttackPowerRightBehavior" },
+			{ "LeftHand_AttackPowerLeft", "LeftHand_AttackPowerLeftBehavior" },
+			{ "LeftHand_AttackPowerBack", "LeftHand_AttackPowerBackBehavior" },
+			{ "H2H_AttackRightPowerForwardRightHand", "H2H_AttackRightPowerForwardRightHandBehavior" },
+			{ "H2H_AttackRightPowerForwardLeftHand", "H2H_AttackRightPowerForwardLeftHandBehavior" },
+			{ "Weap_DefaultAttackPower_MSG", "Weap_AttackPower_MSG" },
+			{ "Weap_DefaultAttackPowerRight", "Weap_AttackPowerRight_MSG" },
+			{ "Weap_DefaultAttackPowerLft_MSG", "Weap_AttackPowerLft_MSG" },
+			{ "Weap_DefaultAttackPowerBwd", "Weap_AttackPowerBwd_MSG" },
+			{ "Weap_DefaultAttackPowerFwd", "Weap_AttackPowerFwd_MSG" },
+		};
+
+		GraftOptions g_options;
 		std::vector<Target> g_data;
 		std::vector<std::string> g_targetPaths;
 
@@ -544,23 +573,97 @@ namespace VPC::Inject
 				return true;
 			}
 
+			int AddAirJumps()
+			{
+				if (!TablesConsistent()) return 0;
+				std::vector<std::uint32_t> layers = NodesNamed("hkbStateMachine", "VPC_JumpLayer");
+				if (layers.empty()) layers = NodesNamed("hkbStateMachine", "Root_JumpBlend");
+				if (layers.size() != 1) return 0;
+				const auto sm = layers[0];
+				const auto wild = _pf.PointerAt(sm + Off::kSMWildcards);
+				std::uint32_t ground = 0;
+				if (!wild || !StateOf(sm, "?", _pf.Read<std::int32_t>(sm + Off::kSMStartState), ground)) return 0;
+				struct Way
+				{
+					std::int32_t to{ 0 };
+					std::optional<std::uint32_t> effect, condition;
+					std::string_view event;
+				};
+				std::vector<Way> ways;
+				std::optional<std::uint32_t> restarting;
+				constexpr std::pair<std::string_view, std::string_view> kEvents[] = { { "JumpStandingStart", "VPC_AirJump" }, { "JumpDirectionalStart", "VPC_AirJumpDirectional" } };
+				const auto restarts = [&](std::uint32_t a_effect) {
+					const auto m = _pf.Read<std::uint8_t>(a_effect + Off::kEffectSelfMode);
+					return m == 2 || m == 3;
+				};
+				for (const auto from : { wild, _pf.PointerAt(ground + Off::kStateTransitions) }) {
+					if (!from || !ArrayOk(*from + Off::kTransitions, Off::kTransStride)) continue;
+					const auto arr = _pf.ArrayAt(*from + Off::kTransitions);
+					for (std::int32_t i = 0; i < arr.size; ++i) {
+						const auto e = arr.dataOffset + i * Off::kTransStride;
+						const auto effect = _pf.PointerAt(e + Off::kTransEffect);
+						if (effect && !restarting && restarts(*effect)) restarting = effect;
+						for (const auto& [old, own] : kEvents) {
+							const int ev = EventIndex(old);
+							if (ev < 0 || _pf.Read<std::int32_t>(e + Off::kTransEvent) != ev) continue;
+							ways.push_back({ _pf.Read<std::int32_t>(e + Off::kTransTo), effect, _pf.PointerAt(e + Off::kTransCondition), own });
+						}
+					}
+				}
+				if (ways.empty() || !restarting) return 0;
+				for (const auto& [old, own] : kEvents) {
+					if (!AddEvent({ .name = std::string(own) })) return 0;
+				}
+				auto el = Grow(*wild + Off::kTransitions, Off::kTransStride, static_cast<std::uint32_t>(ways.size()));
+				if (!el) return 0;
+				for (const auto& w : ways) {
+					for (std::uint32_t k = 0; k <= 0x10; k += 0x10) {
+						_pf.WriteValue<std::int32_t>(el + k, -1);
+						_pf.WriteValue<std::int32_t>(el + k + 4, -1);
+					}
+					_pf.SetPointer(el + Off::kTransEffect, w.effect && restarts(*w.effect) ? w.effect : restarting, true);
+					if (w.condition) _pf.SetPointer(el + Off::kTransCondition, w.condition, true);
+					_pf.WriteValue<std::int32_t>(el + Off::kTransEvent, EventIndex(w.event));
+					_pf.WriteValue<std::int32_t>(el + Off::kTransTo, w.to);
+					_pf.WriteValue<std::int16_t>(el + Off::kTransPriority, 20);
+
+					_pf.WriteValue<std::int16_t>(el + Off::kTransPriority + 2, static_cast<std::int16_t>(2048 | 512 | (w.condition ? 0 : 256)));
+					el += Off::kTransStride;
+				}
+				return static_cast<int>(ways.size());
+			}
+
+			std::uint32_t MostUsed(const std::vector<std::uint32_t>& a_nodes) const
+			{
+				if (a_nodes.size() == 1) return a_nodes[0];
+				std::vector<int> uses(a_nodes.size(), 0);
+				for (std::uint32_t at = 0; at + 8 <= _pf.Data().size(); at += 8) {
+					if (!_pf.IsGlobalPointer(at)) continue;
+					const auto to = _pf.PointerAt(at);
+					const auto it = to ? std::ranges::find(a_nodes, *to) : a_nodes.end();
+					if (it != a_nodes.end()) ++uses[static_cast<std::size_t>(it - a_nodes.begin())];
+				}
+				return a_nodes[static_cast<std::size_t>(std::ranges::max_element(uses) - uses.begin())];
+			}
+
 			bool ResolveAnchor(const Anchor& a_a, std::uint32_t& a_out)
 			{
 				std::uint32_t at = 0;
 				if (a_a.base == 0) {
 					const auto found = NodesNamed(a_a.cls, a_a.name);
-					if (found.size() != 1) {
-						error = std::format("{} '{}' found {} times", a_a.cls, a_a.name, found.size());
+					if (found.empty()) {
+						error = std::format("{} '{}' found 0 times", a_a.cls, a_a.name);
 						return false;
 					}
-					at = found[0];
+					at = MostUsed(found);
 				} else {
 					const auto sms = NodesNamed("hkbStateMachine", a_a.cls);
-					if (sms.size() != 1) {
-						error = std::format("state machine '{}' found {} times", a_a.cls, sms.size());
+					if (sms.empty()) {
+						error = std::format("state machine '{}' found 0 times", a_a.cls);
 						return false;
 					}
-					if (!StateOf(sms[0], a_a.name, a_a.stateId, at)) return false;
+					const auto sm = MostUsed(sms);
+					if (!StateOf(sm, a_a.name, a_a.stateId, at)) return false;
 				}
 				for (const auto d : a_a.derefs) {
 					const auto p = _pf.PointerAt(at + d);
@@ -605,6 +708,11 @@ namespace VPC::Inject
 					a_out = byId[0];
 					return true;
 				}
+				if (byName.size() > 1) {
+					const auto own = std::ranges::find_if(byName, [&](std::uint32_t s) { return a_id >= 0 && _pf.Read<std::int32_t>(s + Off::kStateId) == a_id; });
+					a_out = own != byName.end() ? *own : byName[0];
+					return true;
+				}
 				error = std::format("state '{}' found {} times", a_name, byName.size());
 				return false;
 			}
@@ -629,7 +737,7 @@ namespace VPC::Inject
 				return std::nullopt;
 			}
 
-			bool FindTransition(std::uint32_t a_array, const Op& a_op, std::uint32_t& a_elem, std::int32_t& a_index)
+			bool FindTransition(std::uint32_t a_array, const Op& a_op, bool a_exact, std::uint32_t& a_elem, std::int32_t& a_index)
 			{
 				const int ev = EventIndex(a_op.keyEvent);
 				if (ev < 0 || !ArrayOk(a_array + Off::kTransitions, Off::kTransStride)) return false;
@@ -644,7 +752,95 @@ namespace VPC::Inject
 						return true;
 					}
 				}
-				return false;
+				if (a_exact) return false;
+
+				int found = 0;
+				for (std::int32_t i = 0; i < arr.size; ++i) {
+					const auto e = arr.dataOffset + i * Off::kTransStride;
+					if (_pf.Read<std::int32_t>(e + Off::kTransEvent) != ev || _pf.Read<std::int32_t>(e + Off::kTransTo) != a_op.keyTo) continue;
+					a_elem = e;
+					a_index = i;
+					++found;
+				}
+				return found == 1;
+			}
+
+			std::uint32_t RootSlotBelow(std::uint32_t a_from, std::uint32_t a_root) const
+			{
+				std::vector<std::uint32_t> starts;
+				for (const auto& o : _pf.Objects()) starts.push_back(o.offset);
+				std::ranges::sort(starts);
+				std::vector<std::uint32_t> open{ a_from };
+				for (std::size_t n = 0; n < open.size() && n < 24; ++n) {
+					const auto next = std::ranges::upper_bound(starts, open[n]);
+					const auto end = next == starts.end() ? static_cast<std::uint32_t>(_pf.Data().size()) : *next;
+					for (std::uint32_t at = open[n]; at + 8 <= end; at += 8) {
+						if (!_pf.IsGlobalPointer(at)) continue;
+						const auto to = _pf.PointerAt(at);
+						if (!to) continue;
+						if (*to == a_root) return at;
+						const auto* obj = _pf.ObjectAt(*to);
+						if (obj && _pf.ClassOf(*obj) != "hkbStateMachine" && std::ranges::find(open, *to) == open.end()) open.push_back(*to);
+					}
+				}
+				return 0;
+			}
+
+			bool HoldsLayer(std::uint32_t a_from, const Op& a_op, const std::vector<std::uint32_t>& a_bases, const std::vector<std::uint32_t>& a_anchors)
+			{
+				const auto layer = ValueOffset(a_op.value, a_bases, a_anchors);
+				return layer && RootSlotBelow(a_from, *layer) != 0;
+			}
+
+			bool ChooseHolds(const Feature& a_f, const std::vector<std::uint32_t>& a_anchors, const std::vector<bool>& a_found,
+				std::vector<bool>& a_ops, std::vector<bool>& a_objects, std::vector<std::string>& a_notes)
+			{
+				std::string theirs, gone;
+				std::size_t kept = 0;
+				a_objects.assign(a_f.objects.size(), false);
+				for (std::size_t i = 0; i < a_f.ops.size(); ++i) {
+					const auto& op = a_f.ops[i];
+					const auto& state = a_f.anchors[op.anchor].name;
+					auto leave = [&](std::string& a_list) {
+						a_ops[i] = false;
+						if (!a_list.empty()) a_list += ", ";
+						a_list += state;
+					};
+					if (!a_found[op.anchor]) {
+						leave(gone);
+						continue;
+					}
+					if (op.kind == kOpSetPtr && !g_options.holdOverOthers) {
+						const auto cur = _pf.PointerAt(a_anchors[op.anchor] + op.field);
+						const auto* own = std::ranges::find(kVanillaPowerAttacks, std::string_view(state), &std::pair<std::string_view, std::string_view>::first);
+						if (own != std::end(kVanillaPowerAttacks) && (!cur || _pf.StringAt(*cur + Off::kNodeName) != own->second)) {
+							leave(theirs);
+							continue;
+						}
+					}
+					std::vector<std::uint32_t> open;
+					if (op.value.kind == kValObj) open.push_back(op.value.idx);
+					bool whole = true;
+					for (std::size_t n = 0; n < open.size() && whole; ++n) {
+						for (const auto& [src, v] : a_f.objects[open[n]].ptrs) {
+							if (v.kind == kValAnchor && !a_found[v.idx]) whole = false;
+							if (v.kind == kValObj && std::ranges::find(open, v.idx) == open.end()) open.push_back(v.idx);
+						}
+					}
+					if (!whole) {
+						leave(gone);
+						continue;
+					}
+					for (const auto o : open) a_objects[o] = true;
+					++kept;
+				}
+				if (!theirs.empty()) a_notes.push_back("another mod's power attack stays, no hold: " + theirs);
+				if (!gone.empty()) a_notes.push_back("not in this file, no hold: " + gone);
+				if (kept == 0) {
+					error = theirs.empty() ? "none of the power attack states found" : "every power attack here is another mod's";
+					return false;
+				}
+				return true;
 			}
 
 			void RemoveTransition(std::uint32_t a_array, std::int32_t a_index)
@@ -671,9 +867,14 @@ namespace VPC::Inject
 				if (!TablesConsistent()) return false;
 
 				std::vector<std::uint32_t> anchors(a_f.anchors.size());
+				std::vector<bool> found(a_f.anchors.size(), true), useOp(a_f.ops.size(), true), useObject(a_f.objects.size(), true);
+				const bool holds = a_f.name == kHoldFeature;
 				for (std::size_t i = 0; i < a_f.anchors.size(); ++i) {
-					if (!ResolveAnchor(a_f.anchors[i], anchors[i])) return false;
+					found[i] = ResolveAnchor(a_f.anchors[i], anchors[i]);
+					if (!found[i] && !holds) return false;
 				}
+				if (holds && !ChooseHolds(a_f, anchors, found, useOp, useObject, a_notes)) return false;
+				error.clear();
 
 				if (IsCharacterFile()) {
 					for (const auto& a : a_f.anims) {
@@ -703,11 +904,12 @@ namespace VPC::Inject
 
 				std::vector<std::uint32_t> bases;
 				bases.reserve(a_f.objects.size());
-				for (const auto& o : a_f.objects) bases.push_back(_pf.AppendBlock(o.region));
+				for (std::size_t i = 0; i < a_f.objects.size(); ++i) bases.push_back(useObject[i] ? _pf.AppendBlock(a_f.objects[i].region) : 0);
 				changes += static_cast<int>(a_f.objects.size());
 				for (std::size_t i = 0; i < a_f.objects.size(); ++i) {
 					const auto& o = a_f.objects[i];
 					const auto base = bases[i];
+					if (!useObject[i]) continue;
 					for (const auto& [src, dst] : o.locals) _pf.SetPointer(base + src, base + dst, false);
 					for (const auto& [src, v] : o.ptrs) {
 						const auto to = ValueOffset(v, bases, anchors);
@@ -721,7 +923,9 @@ namespace VPC::Inject
 					_pf.AddObject(base, o.cls, _pf.ClassSignature(o.cls) ? _pf.ClassSignature(o.cls) : o.sig);
 				}
 
-				for (const auto& op : a_f.ops) {
+				for (std::size_t n = 0; n < a_f.ops.size(); ++n) {
+					if (!useOp[n]) continue;
+					const auto& op = a_f.ops[n];
 					const auto at = anchors[op.anchor];
 					++changes;
 					switch (op.kind) {
@@ -731,12 +935,19 @@ namespace VPC::Inject
 								error = "pointer slot outside the file";
 								return false;
 							}
-							if (op.expectMode != 0) {
+							if (op.expectMode != 0 && !(holds && g_options.holdOverOthers)) {
 								const auto cur = _pf.PointerAt(at + op.field);
 								const auto* obj = cur ? _pf.ObjectAt(*cur) : nullptr;
 								const bool same = obj && _pf.ClassOf(*obj) == op.expectCls && _pf.StringAt(*cur + Off::kNodeName) == op.expectName;
 								if (!same) {
 									if (op.expectMode == 2) {
+										const auto root = NodesNamed(op.expectCls, op.expectName);
+										if (const auto slot = cur && !root.empty() ? RootSlotBelow(*cur, root[0]) : 0) {
+											_pf.SetPointer(slot, ValueOffset(op.value, bases, anchors), true);
+											a_notes.push_back(std::format("inside another mod's node at '{}'", a_f.anchors[op.anchor].name));
+											break;
+										}
+										if (cur && *cur != 0 && HoldsLayer(*cur, op, bases, anchors)) break;
 										error = std::format("'{}' does not hold '{}' (another mod changed it)", a_f.anchors[op.anchor].name, op.expectName);
 										return false;
 									}
@@ -758,6 +969,17 @@ namespace VPC::Inject
 							for (std::int32_t i = 0; i < arr.size && !done; ++i) {
 								if (_pf.PointerAt(arr.dataOffset + i * 8) == anchors[op.oldAnchor]) {
 									_pf.SetPointer(arr.dataOffset + i * 8, ValueOffset(op.value, bases, anchors), true);
+									done = true;
+								}
+							}
+							for (std::int32_t i = 0; i < arr.size && !done; ++i) {
+								const auto cur = _pf.PointerAt(arr.dataOffset + i * 8);
+								if (!cur) continue;
+								if (const auto slot = RootSlotBelow(*cur, anchors[op.oldAnchor])) {
+									_pf.SetPointer(slot, ValueOffset(op.value, bases, anchors), true);
+									a_notes.push_back(std::format("inside another mod's node at '{}'", a_f.anchors[op.anchor].name));
+									done = true;
+								} else if (HoldsLayer(*cur, op, bases, anchors)) {
 									done = true;
 								}
 							}
@@ -794,7 +1016,7 @@ namespace VPC::Inject
 						{
 							std::uint32_t elem = 0;
 							std::int32_t index = 0;
-							if (!FindTransition(at, op, elem, index)) {
+							if (!FindTransition(at, op, op.kind == kOpTransRemove, elem, index)) {
 								if (op.kind == kOpTransReplace) {
 									error = std::format("jump transition '{}' not found", op.keyEvent);
 									return false;
@@ -852,7 +1074,7 @@ namespace VPC::Inject
 
 	namespace
 	{
-		int EditJumpExpressions(Packfile& a_pf, bool a_guardVars)
+		int EditJumpExpressions(Packfile& a_pf, bool a_guardVars, bool a_plain)
 		{
 			constexpr std::string_view kGuard = "IsBlocking||IsBashing||";
 			constexpr std::string_view kPrefix = "fJumpUpperBodyBlend =";
@@ -873,6 +1095,14 @@ namespace VPC::Inject
 				for (std::int32_t i = 0; i < arr.size; ++i) {
 					const std::uint32_t el = arr.dataOffset + static_cast<std::uint32_t>(i) * kStride;
 					std::string text{ a_pf.StringAt(el) };
+					if (a_plain && text.starts_with("fJumpTwist =")) {
+						constexpr std::string_view kNoTurn = "fJumpTwist = 55*fJumpUpperBodyBlend*(iRightHandType == 7)";
+						if (text != kNoTurn) {
+							a_pf.SetPointer(el, a_pf.AppendString(kNoTurn), false);
+							++edited;
+						}
+						continue;
+					}
 					if (!text.starts_with(kPrefix)) continue;
 					const std::string before = text;
 					if (text.find(kNew) == std::string::npos) {
@@ -885,6 +1115,7 @@ namespace VPC::Inject
 					if (a_guardVars && text.find("IsBashing") == std::string::npos) {
 						if (const auto pos = text.find(kNew); pos != std::string::npos) text.insert(pos, kGuard);
 					}
+					if (const auto pos = a_plain ? text.find(kNew) : std::string::npos; pos != std::string::npos) text.erase(pos, kNew.size());
 					if (text == before) continue;
 					a_pf.SetPointer(el, a_pf.AppendString(text), false);
 					++edited;
@@ -894,7 +1125,44 @@ namespace VPC::Inject
 		}
 	}
 
-	bool LoadGraftData(std::string& a_why, const char* a_dir)
+	static std::string g_plainProblem;
+
+	const std::string& PlainJumpsProblem()
+	{
+		return g_plainProblem;
+	}
+
+	static bool UsePlainJumps(const std::string& a_path, std::string& a_why)
+	{
+		std::ifstream f(a_path, std::ios::binary);
+		if (!f) {
+			a_why = "graft data not found (" + a_path + ")";
+			return false;
+		}
+		const std::vector<std::uint8_t> bytes{ std::istreambuf_iterator<char>(f), std::istreambuf_iterator<char>() };
+		auto all = std::exchange(g_data, {});
+		if (!Parse(bytes, a_why)) {
+			g_data = std::move(all);
+			return false;
+		}
+		const auto plain = std::exchange(g_data, std::move(all));
+		g_targetPaths.clear();
+		for (auto& t : g_data) {
+			g_targetPaths.push_back(t.path);
+			if (!g_options.plainJumps && t.path.find("_1stperson") == std::string::npos) continue;
+			for (const auto& p : plain) {
+				if (p.path != t.path) continue;
+				for (const auto& own : p.features) {
+					for (auto& have : t.features) {
+						if (have.name == own.name) have = own;
+					}
+				}
+			}
+		}
+		return true;
+	}
+
+	bool LoadGraftData(std::string& a_why, const char* a_dir, const char* a_plain)
 	{
 		const std::string path = a_dir ? std::string(a_dir) : std::string("Data/SKSE/Plugins/VanillaPlusControls.vpcg");
 		std::ifstream f(path, std::ios::binary);
@@ -903,7 +1171,22 @@ namespace VPC::Inject
 			return false;
 		}
 		const std::vector<std::uint8_t> bytes{ std::istreambuf_iterator<char>(f), std::istreambuf_iterator<char>() };
-		return Parse(bytes, a_why);
+		if (!Parse(bytes, a_why)) return false;
+		if ((g_options.plainJumps || g_options.plainFirstPerson) && !UsePlainJumps(a_plain ? a_plain : "Data/SKSE/Plugins/VanillaPlusControls_PlainJumps.vpcg", a_why)) {
+			g_options.plainJumps = g_options.plainFirstPerson = false;
+			g_targetPaths.clear();
+			for (const auto& t : g_data) g_targetPaths.push_back(t.path);
+			g_plainProblem = std::exchange(a_why, {});
+		}
+		if (g_options.beastMoves) {
+			for (const auto& b : BeastFiles()) g_targetPaths.push_back(b.path);
+		}
+		return true;
+	}
+
+	void SetGraftOptions(const GraftOptions& a_options)
+	{
+		g_options = a_options;
 	}
 
 	const std::vector<std::string>& GraftTargets()
@@ -914,6 +1197,7 @@ namespace VPC::Inject
 	GraftResult ApplyGrafts(const std::string& a_path, std::span<const std::uint8_t> a_original)
 	{
 		const auto target = std::find_if(g_data.begin(), g_data.end(), [&](const Target& t) { return _stricmp(t.path.c_str(), a_path.c_str()) == 0; });
+		if (target == g_data.end() && FindBeastFile(a_path)) return ApplyBeastMoves(a_path, a_original);
 		if (target == g_data.end()) return { std::nullopt, "no edits for this file" };
 		Packfile pf;
 		std::string err;
@@ -962,11 +1246,23 @@ namespace VPC::Inject
 		if (_stricmp(a_path.c_str(), "meshes\\actors\\character\\behaviors\\0_master.hkx") == 0) {
 			Graft vars(pf);
 			const bool guardVars = vars.FindTables() && vars.VariableIndex("IsBlocking") >= 0 && vars.VariableIndex("IsBashing") >= 0;
-			if (const int n = EditJumpExpressions(pf, guardVars); n > 0) {
+			if (const int n = EditJumpExpressions(pf, guardVars, g_options.plainJumps); n > 0) {
 				changed = true;
 				parts.push_back(std::format("bow jump twist, guard and bash in the air ({}): {} jump blend expression(s) edited", guardVars ? "both" : "no guard variables", n));
 			} else {
 				parts.push_back("bow jump twist: already edited or no jump blend expression");
+			}
+		}
+		if (g_options.airJumps && a_path.ends_with("0_master.hkx")) {
+			Packfile snapshot = pf;
+			Graft g(pf);
+			const int n = g.FindTables() ? g.AddAirJumps() : 0;
+			if (n > 0) {
+				changed = true;
+				parts.push_back(std::format("extra jumps: {} ways back to the take-off", n));
+			} else {
+				pf = std::move(snapshot);
+				parts.push_back(g.error.empty() ? "extra jumps: no jump layer, the game's own jump events are used" : "extra jumps: NOT added, " + g.error);
 			}
 		}
 		const auto summary = Join(parts);

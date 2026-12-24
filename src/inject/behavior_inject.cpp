@@ -4,8 +4,11 @@
 #include "behavior_inject.h"
 
 #include "config.h"
+#include "inject/beast_graft.h"
 #include "inject/graph_graft.h"
 #include "offsets.h"
+#include "pack_order.h"
+#include "plain_jumps.h"
 
 #include <RE/S/Stream.h>
 
@@ -103,7 +106,7 @@ namespace VPC::Inject
 			Bytes bytes;
 			std::string summary;
 		};
-		std::unordered_map<std::string, Registered> g_registered;
+		auto& g_registered = *new std::unordered_map<std::string, Registered>();
 		bool g_installed = false;
 
 		RegisterPathFn RegisterPath()
@@ -185,14 +188,17 @@ namespace VPC::Inject
 
 		void InjectFile(const std::string& a_path, bool a_redo)
 		{
+			static std::unordered_map<std::string, std::size_t> s_seen;
 			const auto t0 = std::chrono::steady_clock::now();
 			std::vector<std::uint8_t> original;
 			bool ours = false;
 			if (!ReadGameFile(a_path.c_str(), original, ours)) {
-				logger::info("Behavior injection: {} not found, left alone", a_path);
+				if (!a_redo) logger::info("Behavior injection: {} not found, left alone", a_path);
 				return;
 			}
 			if (ours) return;
+			const auto hash = std::hash<std::string_view>{}({ reinterpret_cast<const char*>(original.data()), original.size() });
+			if (std::exchange(s_seen[a_path], hash) == hash && a_redo && !g_registered.contains(a_path)) return;
 			GraftResult r = ApplyGrafts(a_path, original);
 			const auto ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
 			if (!r.bytes) {
@@ -214,6 +220,51 @@ namespace VPC::Inject
 			logger::info("Behavior injection: {}{}: {} ({} -> {} bytes, {:.1f} ms)", a_path, a_redo ? " (replaced by a plugin BSA, redone)" : "",
 				r.summary, before, after, ms);
 		}
+
+		bool BeastFileFits(const std::string& a_path, bool a_say)
+		{
+			const auto* file = FindBeastFile(a_path);
+			if (!file) return true;
+			if (!file->needs.empty() && !g_registered.contains(file->needs)) {
+				if (a_say) logger::info("Behavior injection: {}: left alone, the clips are not listed in {}", a_path, file->needs);
+				return false;
+			}
+			for (const auto& clip : file->clips) {
+				if (RE::BSResourceNiBinaryStream(clip.c_str()).good()) continue;
+				if (a_say) logger::warn("Behavior injection: {}: left alone, {} is missing", a_path, clip);
+				return false;
+			}
+			return true;
+		}
+
+		void EditFiles(bool a_redo)
+		{
+			const auto start = std::chrono::steady_clock::now();
+			for (const auto& path : GraftTargets()) {
+				try {
+					if (BeastFileFits(path, !a_redo)) InjectFile(path, a_redo);
+				} catch (const std::exception& e) {
+					g_registered.erase(path);
+					logger::error("Behavior injection: {}: left alone ({})", path, e.what());
+				} catch (...) {
+					g_registered.erase(path);
+					logger::error("Behavior injection: {}: left alone (unknown error)", path);
+				}
+			}
+			if (a_redo) return;
+			logger::info("Behavior injection: {} files edited in {:.0f} ms", std::ranges::count_if(GraftTargets(), [](const auto& a_path) { return g_registered.contains(a_path); }),
+				std::chrono::duration<float, std::milli>(std::chrono::steady_clock::now() - start).count());
+		}
+
+		using InitItemFn = void (*)(RE::TESIdleForm*);
+		InitItemFn g_origInitItem{ nullptr };
+		bool g_edited{ false };
+
+		void HookedInitItem(RE::TESIdleForm* a_form)
+		{
+			if (!std::exchange(g_edited, true)) EditFiles(false);
+			g_origInitItem(a_form);
+		}
 	}
 
 	void Install()
@@ -229,10 +280,13 @@ namespace VPC::Inject
 				return;
 			}
 			std::string why;
+			SetGraftOptions({ .airJumps = cfg.jumpOverhaulEnabled && (cfg.maxAirJumps > 1 || GetModuleHandleW(L"BetterJumpingSE.dll")), .plainJumps = !PlainJumps::Animations(),
+				.holdOverOthers = !cfg.packPowerAttacks, .plainFirstPerson = !PackOrder::JumpPack(true).empty(), .beastMoves = cfg.clawControls });
 			if (!LoadGraftData(why)) {
 				logger::warn("Behavior injection NOT installed: {}", why);
 				return;
 			}
+			if (!PlainJumpsProblem().empty()) logger::warn("Jump animations: VPC's jump states stay in the graphs, the rest goes in as usual ({})", PlainJumpsProblem());
 			if (!RegisterPathLooksRight(why)) {
 				logger::warn("Behavior injection NOT installed: {} (this game version is not supported, use the Graph Add-on files)", why);
 				return;
@@ -242,7 +296,8 @@ namespace VPC::Inject
 				return;
 			}
 			g_installed = true;
-			logger::info("Behavior injection: registry check passed; the behavior files are edited when the data has loaded");
+			g_origInitItem = reinterpret_cast<InitItemFn>(REL::Relocation<std::uintptr_t>{ RE::VTABLE_TESIdleForm[0] }.write_vfunc(0x13, &HookedInitItem));
+			logger::info("Behavior injection: registry check passed; the behavior files are edited when the plugins are read");
 		} catch (const std::exception& e) {
 			logger::error("Behavior injection NOT installed: {}", e.what());
 		} catch (...) {
@@ -250,20 +305,26 @@ namespace VPC::Inject
 		}
 	}
 
+	bool ReadFile(const char* a_path, std::vector<std::uint8_t>& a_out)
+	{
+		bool ours = false;
+		return ReadGameFile(a_path, a_out, ours);
+	}
+
+	bool ServeFile(const char* a_path, std::vector<std::uint8_t> a_bytes)
+	{
+		if (!g_installed || a_bytes.empty()) return false;
+		Register(a_path, std::make_shared<const std::vector<std::uint8_t>>(std::move(a_bytes)), "served");
+		RE::BSResourceNiBinaryStream check(a_path);
+		if (check.good() && MemoryStream::IsOurs(check.stream.get())) return true;
+		g_registered.erase(a_path);
+		return false;
+	}
+
 	void OnDataLoaded()
 	{
 		if (!g_installed) return;
-
-		for (const auto& path : GraftTargets()) {
-			try {
-				InjectFile(path, false);
-			} catch (const std::exception& e) {
-				g_registered.erase(path);
-				logger::error("Behavior injection: {}: left alone ({})", path, e.what());
-			} catch (...) {
-				g_registered.erase(path);
-				logger::error("Behavior injection: {}: left alone (unknown error)", path);
-			}
-		}
+		if (!g_edited) logger::warn("Behavior injection: no idle form was set up, the files are edited now");
+		EditFiles(std::exchange(g_edited, true));
 	}
 }

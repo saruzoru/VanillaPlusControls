@@ -4,7 +4,13 @@
 #include "settings_fields.h"
 #include "tdm_builtin.h"
 #include "keys.h"
+#include "custom_keys.h"
 #include "anim_packs.h"
+#include "attack_compat.h"
+#include "pack_order.h"
+#include "plain_jumps.h"
+#include "mounted_first_person.h"
+#include "beast_first_person.h"
 
 #include <cctype>
 #include <mutex>
@@ -46,23 +52,26 @@ namespace
         bool (*nextColumn)();
         void (*endTable)();
         bool (*hovered)(int);
-        bool (*focused)();
         bool (*tooltip)();
         void (*endTooltip)();
         void (*disable)(bool);
         void (*endDisable)();
         void (*scrollY)(float);
         bool (*swatch)(const char*, Vec4, int, Vec2);
+        void (*headers)();
     } ui{};
 
     Config edit{}, startup{};
     constexpr Config defaults{};
     int page = 0;
     char search[96]{};
-    bool confirming = false, customKey = false;
+    bool confirming = false;
+    std::size_t capturing = 0;
+    int clickWait = 0;
     std::atomic_bool saving{ false };
     constexpr int kDefaultOpen = 1 << 5;
     constexpr int kNoSavedSettings = 1 << 4;
+    constexpr int kHoverDisabled = 1 << 10;
     constexpr int kStretch = 1 << 3;
     constexpr int kRowBackground = 1 << 6;
 
@@ -93,6 +102,8 @@ namespace
         return *reinterpret_cast<const T*>(reinterpret_cast<const std::uint8_t*>(&config) + f.offset);
     }
 
+    bool OtherDodgeInCharge() { return edit.otherDodge != 0 && AttackCompat::OtherDodge(); }
+
     const char* Unavailable(const FieldDesc& f)
     {
         const auto& ext = GetExternalMods();
@@ -101,6 +112,10 @@ namespace
         if (ext.hasTDM && f.offset != offsetof(Config, aimAssist) && (g == Group::FacingDirection || g == Group::TurnSpeed || g == Group::Controller ||
             g == Group::LockControls || g == Group::SwitchTargets || g == Group::AimAssist || f.offset == offsetof(Config, tdmMode)))
             return "True Directional Movement handles this setting.";
+        if (f.offset == offsetof(Config, otherDodge) && !AttackCompat::OtherDodge()) return "No other dodge mod found.";
+        if (f.offset == offsetof(Config, packBlockStamina) && !AttackCompat::BlockStaminaMod()) return "Needs Valhalla Combat, Shield of Stamina or Elden Parry.";
+        if ((f.offset == offsetof(Config, jumpAttacks) && AttackCompat::NoAirAttack()) || (f.offset == offsetof(Config, holdAttack) && AttackCompat::NoHoldStates()))
+            return "The animation graph in the game does not have it (see the log).";
         if (ext.hasSkyParkour && g == Group::Sliding) return "SkyParkour handles sliding.";
         if (!ext.hasSvimex && g == Group::DiveAndWeaponTransitions) return "Requires Svimex and Swimming Extensions.";
         if (ext.hasSvimex && f.offset == offsetof(Config, firstPersonSwimArms)) return "Svimex provides the swim strokes.";
@@ -109,8 +124,60 @@ namespace
 
         if (ext.hasOAR && (f.offset == offsetof(Config, jumpSlideFix) || f.offset == offsetof(Config, customJumpLanding)))
             return "Open Animation Replacer handles this.";
+        if (!edit.gripSwitch && f.offset != offsetof(Config, gripSwitch) &&
+            (f.group == Group::GripControls || f.group == Group::StaffGrip || f.group == Group::WeaponGrip ||
+             f.offset == offsetof(Config, keyGrip) || f.offset == offsetof(Config, padGrip))) return "Turn on Grip switch first.";
+        const bool horse = MountedFirstPerson::LeftTo() != nullptr, beast = BeastFirstPerson::LeftTo() != nullptr;
+        const bool formEnabled = edit.werewolfFirstPerson || edit.vampireLordFirstPerson;
+        if (horse && (f.offset == offsetof(Config, mountedFirstPerson) || f.offset == offsetof(Config, mountedStartFirstPerson) || f.offset == offsetof(Config, mountedViewBob)))
+            return std::string_view(MountedFirstPerson::LeftTo()) == "Improved Camera" ? "Improved Camera handles this." : "Another mod handles this.";
+        if (beast && (f.offset == offsetof(Config, vampireLordFirstPerson) || f.offset == offsetof(Config, werewolfFirstPerson) ||
+            f.offset == offsetof(Config, beastFirstPersonDraw))) return "Another mod handles this.";
+        if (!edit.mountedFirstPerson && (f.offset == offsetof(Config, mountedStartFirstPerson) || f.offset == offsetof(Config, mountedViewBob)))
+            return "Turn on first person on horseback first.";
+        if (!formEnabled && f.offset == offsetof(Config, beastFirstPersonDraw)) return "Turn on first person for a beast form first.";
+        if (f.offset == offsetof(Config, keepFirstPerson) && (horse || !edit.mountedFirstPerson) && (beast || !formEnabled))
+            return horse && beast ? "Another mod handles this." : "Turn on first person for a horse or beast form first.";
+        if (!edit.cameraMovement && (f.offset == offsetof(Config, blockImpactShake) || f.offset == offsetof(Config, blockImpactShakeStrength) ||
+            f.offset == offsetof(Config, leanMultiplier1stPerson) || f.offset == offsetof(Config, cameraNoiseMult1stPerson) || f.offset == offsetof(Config, mountedViewBob)))
+            return "Camera movement is off (Quick settings).";
+        if (!edit.jumpAnimations || !PackOrder::JumpPack().empty()) {
+            for (const auto o : { offsetof(Config, shieldArmInAir), offsetof(Config, sprintJumpArms), offsetof(Config, steadyAirTorso), offsetof(Config, fallTorsoCurl),
+                     offsetof(Config, jumpSlideFix), offsetof(Config, fallLegs), offsetof(Config, customJumpLanding), offsetof(Config, earlyLedgeFall) }) {
+                if (f.offset == o) return edit.jumpAnimations ? "Another mod's jump animations are used (Animation packs)." : "Jump animations are off.";
+            }
+        }
         if (f.group == Group::CustomKeys && f.offset != offsetof(Config, customKeys) && !edit.customKeys)
             return "Turn on Use custom keys first.";
+        if (!edit.swimDepthKeys && (f.offset == offsetof(Config, keySwimUp) || f.offset == offsetof(Config, padSwimUp) ||
+            f.offset == offsetof(Config, keySwimDown) || f.offset == offsetof(Config, padSwimDown)))
+            return "Turn on Swim up and down first.";
+        if (!edit.crouchSlide && (f.offset == offsetof(Config, keySlide) || f.offset == offsetof(Config, padSlide))) return "Turn on Sprint slide first.";
+        if (!edit.twoHandGrip && !edit.staffMelee && f.offset == offsetof(Config, rememberGrip))
+            return "Two-handed grip and Fight with a staff are off.";
+        if (!edit.staffMelee && (f.offset == offsetof(Config, staffMeleeDamage) || f.offset == offsetof(Config, staffMeleeSpeed))) return "Turn on Fight with a staff first.";
+        if (!edit.twoHandGrip && (f.offset == offsetof(Config, twoHandGripDamage) || f.offset == offsetof(Config, twoHandGripSpeed))) return "Turn on Two-handed grip first.";
+        if (f.offset == offsetof(Config, dodgeOnSprint) || f.offset == offsetof(Config, sprintTapTime)) {
+            if (!edit.dodgeEnabled) return "Dodging is off.";
+            if (OtherDodgeInCharge()) return "Another dodge mod is used (With another dodge mod).";
+        }
+        if (!edit.dodgeOnSprint && f.offset == offsetof(Config, sprintTapTime)) return "Turn on Dodge with Sprint first.";
+        if (edit.dodgeOnSprint && edit.dodgeEnabled && !OtherDodgeInCharge() && (f.offset == offsetof(Config, sneakStyle) || f.offset == offsetof(Config, sneakHoldTime))) return "Dodge with Sprint is on: Sneak only sneaks.";
+        if (!edit.clawControls && f.offset == offsetof(Config, clawsInTurn)) return "Turn on Claw controls first.";
+        if (!edit.dualWieldControls && f.offset == offsetof(Config, dualWieldButtons)) return "Turn on Dual wield controls first.";
+        if (!edit.holdAttack && (f.offset == offsetof(Config, holdBlendTime) || f.offset == offsetof(Config, holdRaiseTime) ||
+            f.offset == offsetof(Config, holdRun) || f.offset == offsetof(Config, holdRunSpeedMult) || f.offset == offsetof(Config, holdStride) ||
+            f.offset == offsetof(Config, holdRunStaminaPerSec) || f.offset == offsetof(Config, initialPowerAttackDelay) ||
+            f.offset == offsetof(Config, powerChargeSpeed)))
+            return "Turn on Hold power attacks first.";
+        if (!edit.jumpOverhaulEnabled && (f.offset == offsetof(Config, landingFix) || f.offset == offsetof(Config, cameraNoiseMult1stPerson)))
+            return "Turn on Enable jump controls first.";
+        if (!edit.bowDrawCancel && f.offset == offsetof(Config, bowCancelGrace)) return "Turn on Block cancels a bow draw first.";
+        if (!edit.bowDrawnSprint && (f.offset == offsetof(Config, bowSprintLegTurn) || f.offset == offsetof(Config, bowSprintNeedsRanger) || f.offset == offsetof(Config, bowSprintPerks)))
+            return "Turn on Sprint with a drawn bow first.";
+        if (!edit.bowSprintNeedsRanger && f.offset == offsetof(Config, bowSprintPerks)) return "Turn on Bow sprint needs a perk first.";
+        if (!edit.directionalMovement && (f.offset == offsetof(Config, directionalSheathed) || f.offset == offsetof(Config, directionalDrawn)))
+            return "Directional movement is off.";
         if (f.offset == offsetof(Config, npcDodgeMinLevel) && edit.npcDodgeWho != 1) return "Only for Skilled fighters and bosses.";
         return nullptr;
     }
@@ -137,8 +204,69 @@ namespace
         return false;
     }
 
+    bool IsPadField(const FieldDesc& f) { return f.group == Group::CustomKeys && std::string_view(f.key).starts_with("iPad"); }
+    bool IsKeyField(const FieldDesc& f) { return (f.group == Group::CustomKeys && std::string_view(f.key).starts_with("iKey")) || f.offset == offsetof(Config, targetLockKey); }
+
+    bool KeyField(const FieldDesc& f)
+    {
+        using namespace CustomKeys;
+        auto& v = Value<int>(edit, f);
+        bool changed = false;
+        if (capturing == f.offset) {
+            int code = 0;
+            const auto state = Capture::Poll(code);
+            if (state != Capture::State::kWaiting) {
+                if (state == Capture::State::kTaken && code <= static_cast<int>(f.maxVal)) {
+                    v = code;
+                    changed = true;
+                }
+                capturing = 0;
+                clickWait = 3;
+            }
+        }
+        const bool waiting = capturing == f.offset;
+        const char* name = v == 0 ? "None" : Keys::KeyName(v);
+        const auto label = waiting ? std::string("Press a key...###key") : *name ? fmt::format("{}###key", name) : fmt::format("Key {}###key", v);
+        const float clear = ui.font() * 3.2f;
+        if (ui.button(label.c_str(), { v && !waiting ? std::max(ui.font() * 4.0f, AvailableWidth() - clear - ui.font() * 0.6f) : -1.0f, 0.0f }) && !waiting && clickWait == 0) {
+            capturing = f.offset;
+            Capture::Begin(false);
+        }
+        if (v && !waiting) {
+            Line();
+            if (ui.button("Clear", { clear, 0.0f }) && clickWait == 0) {
+                v = 0;
+                changed = true;
+            }
+        }
+        return changed;
+    }
+
+    void KeyNote(const FieldDesc& f)
+    {
+        const int v = Value<int>(edit, f);
+        if (v && capturing != f.offset && edit.customKeys) {
+            for (const auto& o : kFields)
+                if (o.offset != f.offset && (IsKeyField(o) || IsPadField(o)) && Value<int>(edit, o) == v) Note(fmt::format("Also {}", o.label).c_str());
+        }
+        const char* game = Keys::GameActionOn(v);
+        if (!game || capturing == f.offset || f.offset == offsetof(Config, targetLockKey) || f.offset == offsetof(Config, padLock)) return;
+        const bool attacks = std::string_view(game) == "Attack" || std::string_view(game) == "Block";
+        const bool strikes = f.offset == offsetof(Config, keyBlock) || f.offset == offsetof(Config, padBlock) || f.offset == offsetof(Config, keyPowerAttack) ||
+            f.offset == offsetof(Config, padPowerAttack) || f.offset == offsetof(Config, keyBothAttack) || f.offset == offsetof(Config, padBothAttack);
+        Note(fmt::format("{} {}", attacks && strikes ? "Instead of" : "Also", game).c_str());
+    }
+
     bool Integer(const FieldDesc& f)
     {
+        if (IsKeyField(f)) return KeyField(f);
+        if (IsPadField(f)) {
+            auto& pad = Value<int>(edit, f);
+            int sel = Keys::IsPadCode(pad) ? pad - Keys::kPadFirst + 1 : 0;
+            if (!Choose(sel, Keys::kPadNames)) return false;
+            pad = sel == 0 ? 0 : Keys::kPadFirst + sel - 1;
+            return true;
+        }
         auto& v = Value<int>(edit, f);
         static constexpr const char* modes[]{ "Automatic", "Off" };
         static constexpr const char* facing[]{ "Off", "Outside combat", "Always" };
@@ -153,6 +281,8 @@ namespace
         static constexpr const char* jumps[]{ "Single", "Double", "Triple", "Four", "Five" };
         static constexpr const char* shapes[]{ "Dot", "Ring", "Triangle", "Diamond", "Brackets" };
         static constexpr const char* mouseSwitch[]{ "Flick", "Wheel" };
+        static constexpr const char* packOrder[]{ "Other packs first", "This mod first" };
+        static constexpr const char* otherDodge[]{ "Both dodge", "Sneak only sneaks" };
         switch (f.offset) {
         case offsetof(Config, tdmMode): return Choose(v, modes);
         case offsetof(Config, directionalDrawn):
@@ -172,7 +302,15 @@ namespace
         case offsetof(Config, maxAirJumps): return Choose(v, jumps, 1);
         case offsetof(Config, targetLockMarkerShape): return Choose(v, shapes);
         case offsetof(Config, targetLockMouseMode): return Choose(v, mouseSwitch);
-        case offsetof(Config, playerDodgeStyle):
+        case offsetof(Config, animationPackOrder): return Choose(v, packOrder);
+        case offsetof(Config, otherDodge): return Choose(v, otherDodge);
+        case offsetof(Config, playerDodgeStyle): {
+            static constexpr const char* playerDodge[]{ "Sidestep", "Roll", "Mixed: roll, sidestep, hop back" };
+            int style = v == 1 || v == 3 ? v : 2;
+            if (!Choose(style, playerDodge, 1)) return false;
+            v = style;
+            return true;
+        }
         case offsetof(Config, npcDodgeStyle): {
             int style = v == 1 ? 1 : 2;
             if (!Choose(style, dodge, 1)) return false;
@@ -185,49 +323,6 @@ namespace
             if (!Choose(type, aim)) return false;
             v = type;
             return true;
-        }
-        case offsetof(Config, padDodge):
-        case offsetof(Config, padLock):
-        case offsetof(Config, padTargetLeft):
-        case offsetof(Config, padTargetRight): {
-            int sel = Keys::IsPadCode(v) ? v - Keys::kPadFirst + 1 : 0;
-            if (!Choose(sel, Keys::kPadNames)) return false;
-            v = sel == 0 ? 0 : Keys::kPadFirst + sel - 1;
-            return true;
-        }
-        case offsetof(Config, keyDodge):
-        case offsetof(Config, keyTargetLeft):
-        case offsetof(Config, keyTargetRight):
-        case offsetof(Config, keyZoomModifier): {
-            ui.width(ui.font() * 6.0f);
-            bool changed = false;
-            if (ui.number("##code", &v, 1, 10, 0)) {
-                v = std::clamp(v, 0, 265);
-                changed = true;
-            }
-            Line();
-            const char* name = v == 0 ? "None" : Keys::KeyName(v);
-            Text(*name ? name : "Scan code");
-            return changed;
-        }
-        case offsetof(Config, targetLockKey): {
-            static constexpr const char* keys[]{ "Middle mouse", "Mouse 4", "Mouse 5", "Custom code" };
-            int key = v >= 258 && v <= 260 ? v - 258 : 3;
-
-            if (customKey) key = 3;
-            bool changed = false;
-            if (Choose(key, keys)) {
-                customKey = key == 3;
-                if (!customKey) { v = key + 258; changed = true; }
-            }
-            if (key == 3) {
-                ui.width(-1);
-                if (ui.number("##code", &v, 1, 10, 0)) {
-                    v = std::clamp(v, 0, 512);
-                    changed = true;
-                }
-            }
-            return changed;
         }
         default: return false;
         }
@@ -254,20 +349,6 @@ namespace
         auto& source = Value<float>(edit, f);
         const float scale = f.unit == Unit::Fraction ? 100.0f : 1.0f;
         auto v = source * scale;
-        if (f.offset == offsetof(Config, subsequentPowerAttackDelay)) {
-            bool repeat = source < f.maxVal;
-            static float previous = 0.5f;
-            if (ui.checkbox(repeat ? "On###repeat" : "Off###repeat", &repeat)) {
-                if (!repeat) previous = source;
-                source = repeat ? previous : f.maxVal;
-                return true;
-            }
-            if (!repeat) return false;
-            ui.width(-1);
-            if (!ui.decimal("##value", &v, 0.1f, 1.0f, "%.2f s", 0) || !std::isfinite(v)) return false;
-            source = std::clamp(v, f.minVal, f.maxVal);
-            return true;
-        }
         const char* format = Format(f.unit);
         if (OffAt(f, source)) format = "Off";
         if (f.offset == offsetof(Config, blockedStaggerTime) && source < 0.0f) format = "Game default";
@@ -289,6 +370,8 @@ namespace
     {
         static std::vector<AnimPacks::Pack> s_list;
         static std::vector<int> s_on;
+        static std::vector<bool> s_jump;
+        static std::vector<bool> s_left;
         static bool s_scanned = false, s_changed = false, s_failed = false;
         if (!s_scanned) {
             s_scanned = true;
@@ -296,8 +379,10 @@ namespace
             s_on.clear();
             for (const auto& p : s_list) {
                 std::size_t off = 0;
-                for (const auto& d : p.submods) off += AnimPacks::SubmodDisabled(d) ? 1 : 0;
+                for (const auto& d : p.submods) off += AnimPacks::SubmodDisabled(d) || PackOrder::HeldOff(d) ? 1 : 0;
                 s_on.push_back(off == 0 ? 1 : off == p.submods.size() ? 0 : 2);
+                s_jump.push_back(std::ranges::any_of(p.submods, [](const auto& d) { return PlainJumps::IsJumpPack(d); }));
+                s_left.push_back(std::ranges::all_of(p.submods, [](const auto& d) { return PackOrder::HeldOff(d); }));
             }
         }
         ui.separator("Vanilla Plus Controls animation packs");
@@ -307,7 +392,7 @@ namespace
             Note("No Vanilla Plus Controls animation packs found.");
             return;
         }
-        bool firstPersonShown = false;
+        bool firstPersonShown = false, heldAny = false, leftAny = false;
         ui.separator("Third person");
         for (std::size_t i = 0; i < s_list.size(); ++i) {
             if (s_list[i].firstPerson && !firstPersonShown) {
@@ -318,9 +403,19 @@ namespace
             ui.pushID(id.c_str());
             bool on = s_on[i] != 0;
             const std::string label = s_on[i] == 2 ? s_list[i].label + " (some parts off)" : s_list[i].label;
-            if (ui.checkbox(label.c_str(), &on)) {
+            const bool held = s_left[i] || (s_jump[i] && (!edit.jumpAnimations || !PlainJumps::Animations()));
+            if (held) ui.disable(true);
+            const bool clicked = ui.checkbox(label.c_str(), &on);
+            if (held) {
+                ui.endDisable();
+                (s_left[i] ? leftAny : heldAny) = true;
+            }
+            if (clicked && !held) {
                 bool ok = true;
-                for (const auto& d : s_list[i].submods) ok &= AnimPacks::SetSubmodDisabled(d, !on);
+                for (const auto& d : s_list[i].submods) {
+                    ok &= AnimPacks::SetSubmodDisabled(d, !on);
+                    if (!on) PackOrder::KeepOff(d);
+                }
                 if (ok) {
                     s_on[i] = on ? 1 : 0;
                     s_changed = true;
@@ -331,6 +426,13 @@ namespace
             }
             ui.popID();
         }
+        if (heldAny) {
+            Note(PackOrder::JumpPack().empty() ? "Greyed out packs follow the Jump animations setting. Restart Skyrim after changing it." :
+                                                 "Greyed out packs are off because another mod has jump animations.");
+        }
+        if (leftAny) Note("Greyed out: another mod has the same animation files. Choose \"This mod first\" above and restart Skyrim to use the pack.");
+        static const std::string s_order = PackOrder::Summary();
+        if (!s_order.empty()) Note(s_order.c_str());
         if (s_failed) Note("Could not write user.json. Check file permissions.");
         if (s_changed) Note("Restart Skyrim to apply pack changes.");
     }
@@ -346,8 +448,7 @@ namespace
             const float value = Value<float>(defaults, f) * (f.unit == Unit::Fraction ? 100.0f : 1.0f);
             std::snprintf(buf, sizeof buf, Format(f.unit), value);
             Text("Default"); Line();
-            if (f.offset == offsetof(Config, subsequentPowerAttackDelay) && value == f.maxVal) Text("Off");
-            else if (f.unit == Unit::TurnRate && value == 0.0f) Text("360 deg/s");
+            if (f.unit == Unit::TurnRate && value == 0.0f) Text("360 deg/s");
             else if (f.offset == offsetof(Config, blockedStaggerTime) && value < 0.0f) Text("Game duration");
             else Text(buf);
         }
@@ -374,14 +475,17 @@ namespace
             break;
         }
         case FieldKind::kFloat: changed = Numeric(f); break;
-        case FieldKind::kInt: changed = Integer(f); break;
+        case FieldKind::kInt:
+            changed = Integer(f);
+            if (IsKeyField(f) || IsPadField(f)) KeyNote(f);
+            break;
         case FieldKind::kText: {
             auto* buf = reinterpret_cast<char*>(reinterpret_cast<std::uint8_t*>(&edit) + f.offset);
             changed = ui.input("##value", "Plugin.esp|0xFormID", buf, static_cast<std::size_t>(f.maxVal), 0, nullptr, nullptr);
             break;
         }
         }
-        const bool hint = hover || ui.hovered(0) || ui.focused();
+        const bool hint = hover || ui.hovered(kHoverDisabled);
         ui.endDisable();
         if (hint) Help(f, reason);
         ui.popID();
@@ -401,6 +505,7 @@ namespace
         if (cat.id == Group::AttackTurning) text += " rotation steering yaw 1080";
         if (cat.id == Group::SneakButton || f.offset == offsetof(Config, sneakAttackMove)) text += " stealth crouch sneak";
         if (cat.id == Group::Controller) text += " gamepad thumbstick";
+        if (cat.id == Group::Bows) text += " arrow archery cancel shot";
         if (cat.id == Group::CostAndProtection) text += " iframes i-frames";
         return Lower(std::move(text));
     }
@@ -434,13 +539,62 @@ namespace
         return dirty;
     }
 
+    const FieldDesc* FieldAt(std::size_t offset)
+    {
+        for (const auto& f : kFields)
+            if (f.offset == offset) return &f;
+        return nullptr;
+    }
+
+    bool DrawKeys()
+    {
+        static constexpr struct { const char* action; std::size_t key, pad; } kRows[] = {
+            { "Dodge", offsetof(Config, keyDodge), offsetof(Config, padDodge) }, { "Block", offsetof(Config, keyBlock), offsetof(Config, padBlock) },
+            { "Power attack", offsetof(Config, keyPowerAttack), offsetof(Config, padPowerAttack) }, { "Both hands", offsetof(Config, keyBothAttack), offsetof(Config, padBothAttack) },
+            { "Change grip", offsetof(Config, keyGrip), offsetof(Config, padGrip) }, { "Slide", offsetof(Config, keySlide), offsetof(Config, padSlide) },
+            { "Swim up", offsetof(Config, keySwimUp), offsetof(Config, padSwimUp) }, { "Swim down", offsetof(Config, keySwimDown), offsetof(Config, padSwimDown) },
+            { "Lock on", offsetof(Config, targetLockKey), offsetof(Config, padLock) }, { "Target left", offsetof(Config, keyTargetLeft), offsetof(Config, padTargetLeft) },
+            { "Target right", offsetof(Config, keyTargetRight), offsetof(Config, padTargetRight) }, { "Zoom modifier", offsetof(Config, keyZoomModifier), 0 } };
+        bool dirty = DrawGroup("Custom keys", { FieldAt(offsetof(Config, customKeys)) });
+        Note("Click a key to change it, then press the new one. Esc cancels and closes this window.");
+        if (!ui.table("##keys", 3, kNoSavedSettings | kRowBackground, {}, 0)) return dirty;
+        ui.column("Action", kStretch, 0.26f, 0);
+        ui.column("Key", kStretch, 0.40f, 0);
+        ui.column("Controller", kStretch, 0.34f, 0);
+        if (ui.headers) ui.headers();
+        for (const auto& row : kRows) {
+            ui.pushID(row.action);
+            ui.nextColumn();
+            ui.align();
+            Text(row.action);
+            for (const auto offset : { row.key, row.pad }) {
+                ui.nextColumn();
+                const auto* f = offset ? FieldAt(offset) : nullptr;
+                if (!f) continue;
+                const char* reason = Unavailable(*f);
+                ui.pushID(f->key);
+                ui.disable(reason != nullptr);
+                ui.width(-1);
+                dirty |= Integer(*f);
+                const bool hint = ui.hovered(kHoverDisabled);
+                ui.endDisable();
+                if (hint) Help(*f, reason);
+                KeyNote(*f);
+                ui.popID();
+            }
+            ui.popID();
+        }
+        ui.endTable();
+        return dirty;
+    }
+
     bool Quick(const char* title, std::initializer_list<std::size_t> members)
     {
         std::vector<const FieldDesc*> rows;
         for (const auto member : members)
             for (const auto& f : kFields)
                 if (f.offset == member && !Unavailable(f)) rows.push_back(&f);
-        return DrawGroup(title, rows);
+        return !rows.empty() && DrawGroup(title, rows);
     }
 
     const char* GroupNote(Group g)
@@ -448,6 +602,8 @@ namespace
         switch (g) {
         case Group::Startup: return "Restart Skyrim after changing these settings.";
         case Group::MouseControls:
+            if (!edit.dualWieldControls) return "The game's own dual wield buttons.";
+            if (edit.customKeys && edit.keyBlock > 0) return "Left attacks with both hands in turn. Right attacks with the left hand. Your block key blocks.";
             switch (edit.dualWieldButtons) {
             case 1: return "Tap left to attack or hold it to block. Right attacks or bashes while blocking.";
             case 2: return "Left alternates attacks between hands. Right blocks.";
@@ -457,7 +613,9 @@ namespace
             if (GetExternalMods().hasTDM) return "These settings apply to crouched melee. Standing turns use True Directional Movement.";
             return "Base speed applies to all three phases. Each multiplier changes one phase.";
         case Group::SneakButton:
-            if (edit.dodgeEnabled && edit.sneakStyle == 1) return "Tap Sneak to dodge. Hold it to crouch.";
+            if (OtherDodgeInCharge()) break;
+            if (edit.dodgeEnabled && edit.dodgeOnSprint) return "Tap Sprint to dodge. Hold it to sprint.";
+            if (edit.dodgeEnabled && edit.sneakStyle == 1 && !(edit.customKeys && (edit.keyDodge > 0 || edit.padDodge > 0))) return "Tap Sneak to dodge. Hold it to crouch.";
             break;
         default: break;
         }
@@ -491,14 +649,17 @@ namespace
         const bool filtering = !query.empty();
         bool dirty = false;
         if (!filtering && selected == Page::QuickSettings) {
-            dirty |= Quick("Basics", { offsetof(Config, enabled) });
+            dirty |= Quick("Basics", { offsetof(Config, enabled), offsetof(Config, cameraMovement) });
+            dirty |= Quick("First person", { offsetof(Config, mountedFirstPerson), offsetof(Config, vampireLordFirstPerson),
+                offsetof(Config, werewolfFirstPerson), offsetof(Config, keepFirstPerson) });
             Note("Hover over a setting for details. Changes save automatically.");
             dirty |= Quick("Movement and dodge", { offsetof(Config, classicSprinting), offsetof(Config, exitSneakOnSprint),
-                offsetof(Config, dodgeEnabled), offsetof(Config, playerDodgeStyle), offsetof(Config, sneakHoldTime),
+                offsetof(Config, dodgeEnabled), offsetof(Config, playerDodgeStyle), offsetof(Config, dodgeOnSprint), offsetof(Config, sneakHoldTime),
                 offsetof(Config, crouchSlide), offsetof(Config, allowSprintJump) });
-            dirty |= Quick("Combat", { offsetof(Config, holdAttack), offsetof(Config, initialPowerAttackDelay),
+            dirty |= Quick("Directional movement", { offsetof(Config, directionalMovement), offsetof(Config, directionalSheathed), offsetof(Config, directionalDrawn) });
+            dirty |= Quick("Combat", { offsetof(Config, gripSwitch), offsetof(Config, holdAttack), offsetof(Config, initialPowerAttackDelay),
                 offsetof(Config, sneakAttackMove), offsetof(Config, attackTurnSmoothTime),
-                offsetof(Config, attackCancelWithBlock), offsetof(Config, targetLockEnabled) });
+                offsetof(Config, attackCancelWithBlock), offsetof(Config, bowDrawCancel), offsetof(Config, targetLockEnabled) });
         }
         bool found = false;
         std::string lastReason;
@@ -510,9 +671,13 @@ namespace
                 if (!filtering || Matches(words, query)) rows.push_back(f);
             if (rows.empty()) continue;
             found = true;
+            if (!filtering && cat.id == Group::CustomKeys) {
+                dirty |= DrawKeys();
+                continue;
+            }
             const char* reason = Unavailable(*rows.front());
             if (!filtering && reason && std::ranges::all_of(rows, [](const auto* f) { return Unavailable(*f) != nullptr; })) {
-                if (lastReason != reason) { Note(reason); lastReason = reason; }
+                if (lastReason != reason) { Note(cat.id == Group::DiveAndWeaponTransitions ? "Dive and weapon transitions need Svimex and Swimming Extensions." : reason); lastReason = reason; }
                 continue;
             }
             if (cat.id == Group::AttackTurning && !filtering) {
@@ -537,8 +702,13 @@ namespace
             } else {
                 Note("Replace all menu settings with their defaults? This also saves the changes.");
                 if (ui.button("Restore defaults", {})) {
-                    for (const auto& f : kFields) {
-                        if (f.group == Group::IniOnly || Unavailable(f)) continue;
+                    const auto notOurs = [](const FieldDesc& f) {
+                        const char* reason = Unavailable(f);
+                        const std::string_view why(reason ? reason : "");
+                        return reason && !why.starts_with("Turn on ") && !why.starts_with("Dodge with Sprint is on") && !why.starts_with("Only for ") && why.find(" off") == why.npos;
+                    };
+                    for (int pass = 0; pass < 2; ++pass) for (const auto& f : kFields) {
+                        if (f.group == Group::IniOnly || notOurs(f)) continue;
                         switch (f.kind) {
                         case FieldKind::kBool: Value<bool>(edit, f) = Value<bool>(defaults, f); break;
                         case FieldKind::kInt: Value<int>(edit, f) = Value<int>(defaults, f); break;
@@ -549,7 +719,6 @@ namespace
                             break;
                         }
                     }
-                    customKey = false;
                     dirty = true;
                     confirming = false;
                 }
@@ -617,9 +786,13 @@ namespace
         SaveStatus();
         if (g_lastSaveFailed && !saving) Note("Could not write VanillaPlusControls.ini. Check file permissions and try Save to INI.");
         if (!edit.enabled) Note("Controls are off. Enable them in Quick settings.");
+        const auto airJumps = [](const Config& c) { return c.jumpOverhaulEnabled && (c.maxAirJumps > 1 || ::GetModuleHandleW(L"BetterJumpingSE.dll")); };
         if (startup.tdmMode != edit.tdmMode || startup.clipReplacer != edit.clipReplacer ||
             startup.poseEngine != edit.poseEngine || startup.equipTrace != edit.equipTrace ||
-            startup.sinkOrSwim != edit.sinkOrSwim || startup.injectBehaviors != edit.injectBehaviors || (!startup.enabled && edit.enabled))
+            startup.sinkOrSwim != edit.sinkOrSwim || startup.injectBehaviors != edit.injectBehaviors || (!startup.enabled && edit.enabled) ||
+            startup.jumpAnimations != edit.jumpAnimations || startup.animationPackOrder != edit.animationPackOrder || startup.packPowerAttacks != edit.packPowerAttacks ||
+            (airJumps(edit) && !airJumps(startup)) || (startup.extendBoneLists && !edit.extendBoneLists) || (!startup.clawControls && edit.clawControls) ||
+            startup.sneakAttackMove != edit.sneakAttackMove)
             Note("Restart Skyrim to finish applying startup changes.");
         ui.space();
         if (wide) {
@@ -638,7 +811,12 @@ namespace
             ui.width(-1);
             resetScroll |= Choose(page, kPages);
         }
-        if (resetScroll) { confirming = false; customKey = false; }
+        if (resetScroll) {
+            confirming = false;
+            capturing = 0;
+            CustomKeys::Capture::Stop();
+        }
+        if (clickWait > 0 && !((::GetAsyncKeyState(VK_LBUTTON) | ::GetAsyncKeyState(VK_SPACE) | ::GetAsyncKeyState(VK_RETURN)) & 0x8000)) --clickWait;
         if (ui.beginChild("##options", {}, 0, 0)) {
             if (resetScroll) ui.scrollY(0);
             if (*search) ui.separator("Search results");
@@ -797,7 +975,6 @@ namespace VPC
             !load(ui.nextColumn, "igTableNextColumn") ||
             !load(ui.endTable, "igEndTable") ||
             !load(ui.hovered, "igIsItemHovered") ||
-            !load(ui.focused, "igIsItemFocused") ||
             !load(ui.tooltip, "igBeginTooltip") ||
             !load(ui.endTooltip, "igEndTooltip") ||
             !load(ui.disable, "igBeginDisabled") ||
@@ -807,6 +984,7 @@ namespace VPC
             return;
         }
         ui.swatch = reinterpret_cast<decltype(ui.swatch)>(::GetProcAddress(m, "igColorButton"));
+        ui.headers = reinterpret_cast<decltype(ui.headers)>(::GetProcAddress(m, "igTableHeadersRow"));
         edit = startup = GetConfig();
         add("Vanilla Plus Controls/Settings", &DrawMenuPanel);
         logger::info("Registered F1 settings menu with SKSEMenuFramework");

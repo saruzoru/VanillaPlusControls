@@ -25,10 +25,15 @@ namespace VPC::PlayerStep
 			float far_[21];
 		};
 
-		constexpr StepClip kClips[9]{
+		constexpr StepClip kClips[]{
 #include "step_clips.inc"
+#include "dodge3_clips.inc"
 		};
 		constexpr int kForward = 0, kForwardMirrored = 8;
+
+		constexpr int kMixed = 9, kHop = 11, kMixedEnd = 14;
+		static_assert(std::size(kClips) == kMixedEnd);
+		constexpr float kRollWithin = 60.0f;
 		constexpr float kForwardRate = 0.835f;
 		constexpr float kClipLength = 20.0f / 30.0f;
 		constexpr float kStops = 17.0f / 30.0f;
@@ -46,11 +51,11 @@ namespace VPC::PlayerStep
 			return std::lerp(knot(i), knot(i + 1), x - static_cast<float>(i));
 		}
 
-		int NearestClip(float angle, float& rest)
+		int NearestClip(float angle, float& rest, int from = 0, int to = 8)
 		{
-			int best = 0;
+			int best = from;
 			rest = 10.0f;
-			for (int i = 0; i < 8; ++i) {
+			for (int i = from; i < to; ++i) {
 				const float off = WrapPi(angle - kClips[i].angle * kDeg);
 				if (std::abs(off) < std::abs(rest)) {
 					rest = off;
@@ -91,6 +96,7 @@ namespace VPC::PlayerStep
 			float When(float clipAt) const { return (clipAt - skip) / Rate(); }
 			float Speed(float clipAt) const { return ClipSpeed(Clip(), clipAt) * Rate(); }
 			float OnFrom() const { return When(onFrom); }
+			float Free() const { return clip >= kHop ? 0.40f : 0.36f; }
 		};
 		std::mutex g_mutex;
 		State g_state;
@@ -138,7 +144,18 @@ namespace VPC::PlayerStep
 		}
 	}
 
-	bool Wanted() { return GetConfig().playerDodgeStyle == 1; }
+	bool Wanted() { return GetConfig().playerDodgeStyle == 1 || GetConfig().playerDodgeStyle == 3; }
+
+	bool Rolls(RE::PlayerCharacter* pc, float dirX, float dirY)
+	{
+		const int style = GetConfig().playerDodgeStyle;
+		if (style != 3 || !pc) return style != 1;
+		const auto* st = pc->AsActorState();
+		if (st && st->IsSneaking()) return true;
+		float front = pc->GetAngleZ(), enemy = 0.0f;
+		if (TDMBuiltin::TurnsFreely() && EnemyHeading(pc, enemy)) front = enemy;
+		return std::abs(WrapPi(std::atan2(dirX, dirY) - front)) < kRollWithin * kDeg;
+	}
 
 	void Start(RE::PlayerCharacter* pc, float dirX, float dirY)
 	{
@@ -160,7 +177,8 @@ namespace VPC::PlayerStep
 		float enemy = 0.0f;
 		const bool free = TDMBuiltin::TurnsFreely(), faces = free && EnemyHeading(pc, enemy);
 		float rest = 0.0f;
-		s.clip = NearestClip(WrapPi(heading - (faces ? enemy : s.yaw)), rest);
+		const bool mixed = GetConfig().playerDodgeStyle == 3;
+		s.clip = NearestClip(WrapPi(heading - (faces ? enemy : s.yaw)), rest, mixed ? kMixed : 0, mixed ? kMixedEnd : 8);
 
 		if (s.clip == kForward) {
 			static bool s_left = false;
@@ -251,7 +269,7 @@ namespace VPC::PlayerStep
 	float LandsAt()
 	{
 		const auto s = Read();
-		return std::max(0.20f, s.When(0.36f));
+		return std::max(0.20f, s.When(s.Free()));
 	}
 
 	void Velocity(float& x, float& y, float& gameShare)
@@ -295,7 +313,7 @@ namespace VPC::PlayerStep
 	{
 		std::lock_guard lk(g_mutex);
 		auto& s = g_state;
-		if (!s.active || s.abort || (attacking && s.t > s.When(0.36f))) return false;
+		if (!s.active || s.abort || (attacking && s.t > s.When(s.Free()))) return false;
 
 		if (s.t >= Length(s) && !(s.turning && hasWanted && s.t < 1.0f && std::abs(WrapPi(wanted - yaw)) > 1.0f * kDeg)) return false;
 		if (s.go > 0.5f && hasWanted) {
@@ -715,7 +733,7 @@ namespace VPC::PlayerStep
 		};
 		if (s.abort) cut("he lost his footing");
 		else if (c.busy) cut("another animation");
-		else if (c.inAir && at > 0.36f) cut("in the air");
+		else if (c.inAir && at > s.Free()) cut("in the air");
 		else if (c.attacking && t > 0.20f && (p.calm || t > 0.30f)) {
 			if (!p.cutting) p.swing = true;
 			cut("an attack");

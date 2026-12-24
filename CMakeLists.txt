@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.25)
-project(VanillaPlusControls VERSION 1.2.12 LANGUAGES CXX)
+project(VanillaPlusControls VERSION 2.1.0 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 23)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -32,7 +32,9 @@ set(SOURCES
     src/inject/hkx_packfile.cpp
     src/inject/graph_graft.cpp
     src/inject/behavior_inject.cpp
+    src/inject/beast_graft.cpp
     src/config.cpp
+    src/custom_keys.cpp
     src/settings_menu.cpp
     src/havok_clip_replacer.cpp
     src/havok_ctx_call.cpp
@@ -50,6 +52,25 @@ set(SOURCES
     src/beast_first_person.cpp
     src/equip_trace.cpp
     src/beast_hands.cpp
+    src/hold_gate.cpp
+    src/air_jump.cpp
+    src/plain_jumps.cpp
+    src/sneak_roll.cpp
+    src/staff_clear.cpp
+    src/grip.cpp
+    src/beast_combat.cpp
+    src/attack_compat.cpp
+    src/beast_attack.cpp
+    src/beast_moves.cpp
+    src/hold_clip.cpp
+    src/mounted_left_swing.cpp
+    src/pack_order.cpp
+    src/beast_jump.cpp
+    src/beast_arms.cpp
+    src/mounted_first_person.cpp
+    src/mounted_arms.cpp
+    src/mounted_casting.cpp
+    src/mounted_hood_palette.cpp
 )
 
 add_library(${PROJECT_NAME} SHARED ${SOURCES})

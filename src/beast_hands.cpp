@@ -7,6 +7,7 @@
 #include "human_body.h"
 
 #include "config.h"
+#include "grip.h"
 #include "offsets.h"
 
 namespace VPC::BeastHands
@@ -236,14 +237,13 @@ namespace VPC::BeastHands
 			const int n = ClearStaleWornMarks(pc, "after loading");
 			if (n == 0 && cfg.logDiagnostics) logger::info("Beast form hands: after loading: no stale worn marks");
 		}
+		if (Grip::IsTwoHanded()) return;
 		g_right = Restorable(pc->GetEquippedObject(false));
 		g_left = Restorable(pc->GetEquippedObject(true));
 	}
 
 	void OnDataLoaded()
 	{
-		if (!GetConfig().restoreHandsAfterBeastForm) return;
-
 		const std::uintptr_t site = RELOCATION_ID(37945, 38901).address() + REL::Relocate(0x138, 0x1B9);
 		const auto* code = reinterpret_cast<const std::uint8_t*>(site);
 		if (code[0] != 0xE8) {

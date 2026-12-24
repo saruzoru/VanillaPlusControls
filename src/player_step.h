@@ -12,6 +12,8 @@ namespace VPC::PlayerStep
 {
 	bool Wanted();
 
+	bool Rolls(RE::PlayerCharacter* pc, float dirX, float dirY);
+
 	void Start(RE::PlayerCharacter* pc, float dirX, float dirY);
 	void Tick(RE::PlayerCharacter* pc, float dt);
 	void Abort();

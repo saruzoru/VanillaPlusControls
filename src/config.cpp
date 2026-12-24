@@ -3,7 +3,9 @@
 
 #include "settings_fields.h"
 #include "human_body.h"
+#include "attack_compat.h"
 #include "config.h"
+#include "hold_gate.h"
 #include "blocking_combat.h"
 #include "dual_mounted.h"
 #include "movement_sprint_jump.h"
@@ -41,6 +43,24 @@ namespace VPC
 	Config& GetConfig() noexcept { return g_config; }
 	ExternalMods& GetExternalMods() noexcept { return g_external; }
 
+	static bool CanDodge(HMODULE a_dll)
+	{
+		if (!a_dll || REL::Module::get().version() < REL::Version(1, 6, 1130, 0)) return a_dll != nullptr;
+		constexpr std::uint8_t old[]{ 0x41, 0x84, 0xB7, 0x18, 0x01, 0x00, 0x00, 0x0F, 0x84 };
+		const auto* base = reinterpret_cast<const std::uint8_t*>(a_dll);
+		const auto* nt = reinterpret_cast<const IMAGE_NT_HEADERS64*>(base + reinterpret_cast<const IMAGE_DOS_HEADER*>(base)->e_lfanew);
+		const auto* section = IMAGE_FIRST_SECTION(nt);
+		for (WORD i = 0; i < nt->FileHeader.NumberOfSections; ++i, ++section) {
+			if (!(section->Characteristics & IMAGE_SCN_MEM_EXECUTE)) continue;
+			const auto* code = base + section->VirtualAddress;
+			const auto* end = code + section->Misc.VirtualSize;
+			if (std::search(code, end, std::begin(old), std::end(old)) == end) continue;
+			logger::warn("TK Dodge RE: this build cannot dodge on game version {} (it was made for versions before 1.6.1130). Sneak dodges with VPC", REL::Module::get().version().string("."));
+			return false;
+		}
+		return true;
+	}
+
 	void DetectExternalMods()
 	{
 		g_external.hasTDM = GetModuleHandleW(L"TrueDirectionalMovement.dll") != nullptr;
@@ -50,6 +70,7 @@ namespace VPC
 		g_external.hasSvimex = GetModuleHandleW(L"Svimex.dll") != nullptr;
 		g_external.hasMenuFramework = GetModuleHandleW(L"SKSEMenuFramework.dll") != nullptr;
 		g_external.hasSkyParkour = GetModuleHandleW(L"SkyParkourNG.dll") != nullptr;
+		g_external.hasOtherDodge = CanDodge(GetModuleHandleW(L"TK_Dodge_RE.dll"));
 		logger::info("Crouch slide: {}", g_external.hasSkyParkour ? "left to SkyParkour" : "built in");
 
 		logger::info("External modules: TDM={} (builtin={}) | OAR={} DAR={} (builtinReplacer={}) | SinkOrSwim={} | Svimex={} | MenuFramework={}",
@@ -205,21 +226,7 @@ namespace VPC
 
 	void ApplyPowerAttackSettings()
 	{
-		auto* controls = RE::PlayerControls::GetSingleton();
-		auto* handler = controls ? controls->attackBlockHandler : nullptr;
-		if (!handler) return;
-
-		static RE::AttackBlockHandler* configuredHandler = nullptr;
-		static float defaultInitial = 0.0f;
-		static float defaultSubsequent = 0.0f;
-		if (configuredHandler != handler) {
-			configuredHandler = handler;
-			defaultInitial = handler->GetRuntimeData().initialPowerAttackDelay;
-			defaultSubsequent = handler->GetRuntimeData().subsequentPowerAttackDelay;
-		}
-		const auto& c = g_config;
-		handler->GetRuntimeData().initialPowerAttackDelay = c.enabled && c.holdAttack ? c.initialPowerAttackDelay : defaultInitial;
-		handler->GetRuntimeData().subsequentPowerAttackDelay = c.enabled && c.holdAttack ? c.subsequentPowerAttackDelay : defaultSubsequent;
+		HoldGate::OnSettings();
 	}
 
 	void ApplyAutoAimSettings()
@@ -247,9 +254,9 @@ namespace VPC
 	{
 		const auto& c = g_config;
 		const bool eff = c.enabled && c.enableLeaning;
-		const float fpMult = eff ? c.leanMultiplier1stPerson : 0.0f;
+		const float fpMult = eff && c.cameraMovement ? c.leanMultiplier1stPerson : 0.0f;
 		const float tpMult = eff ? c.leanMultiplier3rdPerson : 0.0f;
-		const float noiseMult = (c.enabled && c.jumpOverhaulEnabled) ? c.cameraNoiseMult1stPerson : 0.0f;
+		const float noiseMult = (c.enabled && c.jumpOverhaulEnabled && c.cameraMovement) ? c.cameraNoiseMult1stPerson : 0.0f;
 
 		if (auto* pc = RE::PlayerCharacter::GetSingleton()) {
 			auto setAllFloat = [&](const RE::BSFixedString& varName, float val) {
@@ -298,7 +305,10 @@ namespace VPC
 		setGlob(Forms::GLOB_H2HDB_DWEnable, c.dualWieldBlockMode == 0 ? 0.0f : 1.0f);
 		setGlob(Forms::GLOB_H2HDB_DWBack, c.dualWieldBlockMode == 2 ? 1.0f : 0.0f);
 
-		setGlob(Forms::GLOB_DualWieldAddonGlobal, (c.dualWieldAddon && c.dualWieldControls && c.dualWieldAlternation != 0) ? 1.0f : -1.0f);
+		setGlob(Forms::GLOB_DualWieldAddonGlobal, (c.dualWieldAddon && c.dualWieldControls && c.dualWieldAlternation != 0 && !AttackCompat::OtherAttacks()) ? 1.0f : -1.0f);
+
+		setGlob(Forms::GLOB_DualWieldAddonVampire, 0.0f);
+		setGlob(Forms::GLOB_DualWieldAddonWerewolf, 0.0f);
     }
 
     void SyncESPGlobals()
@@ -316,10 +326,9 @@ namespace VPC
         if (master || old.noStaminaOutsideCombat != updated.noStaminaOutsideCombat)
             Blocking::ResetStamina();
         if (master || old.holdAttack != updated.holdAttack ||
-            old.initialPowerAttackDelay != updated.initialPowerAttackDelay ||
-            old.subsequentPowerAttackDelay != updated.subsequentPowerAttackDelay)
+            old.initialPowerAttackDelay != updated.initialPowerAttackDelay)
             ApplyPowerAttackSettings();
-        if (master || old.enableLeaning != updated.enableLeaning || old.enableLeaningNPC != updated.enableLeaningNPC ||
+        if (master || old.cameraMovement != updated.cameraMovement || old.enableLeaning != updated.enableLeaning || old.enableLeaningNPC != updated.enableLeaningNPC ||
             old.leanMultiplier1stPerson != updated.leanMultiplier1stPerson || old.leanMultiplier3rdPerson != updated.leanMultiplier3rdPerson ||
             old.tdmMaxLeaningStrength != updated.tdmMaxLeaningStrength || old.jumpOverhaulEnabled != updated.jumpOverhaulEnabled ||
             old.cameraNoiseMult1stPerson != updated.cameraNoiseMult1stPerson)

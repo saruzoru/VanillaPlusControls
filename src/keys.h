@@ -43,6 +43,8 @@ namespace VPC::Keys
 		}
 	}
 
+	inline bool LetGo(const RE::ButtonEvent& a_ev) { return a_ev.Value() == 0.0f && a_ev.HeldDuration() >= 0.0f; }
+
 	inline bool IsPadCode(int code) { return code >= kPadFirst && code <= kPadLast; }
 
 	inline constexpr const char* kPadNames[] = { "None", "D-pad up", "D-pad down", "D-pad left", "D-pad right", "Start", "Back",

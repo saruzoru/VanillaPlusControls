@@ -17,7 +17,11 @@ namespace VPC::Movement
 
 	bool IsSprintFree(RE::PlayerCharacter* pc);
 	bool IsSprintHeld();
+	bool SprintTapWaits();
 	float SecondsSinceJumpAsked();
+
+	void DispatchJump(RE::PlayerCharacter* pc, RE::PlayerInputHandler* handler, RE::ButtonEvent* ev, RE::PlayerControlsData* data);
+	void PressJump(RE::PlayerInputHandler* handler, RE::INPUT_DEVICE device, std::uint32_t code);
 	bool IsShouting();
 
 	void BlockSprintUntilRelease(RE::PlayerCharacter* pc);

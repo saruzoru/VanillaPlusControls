@@ -6,6 +6,11 @@
 #include "havok_pose_engine.h"
 #include "offsets.h"
 
+namespace VPC::PoseEngine
+{
+	float TurnTrace(int i);
+}
+
 namespace VPC::LandingTrace
 {
 	void Update(float dt)
@@ -28,7 +33,7 @@ namespace VPC::LandingTrace
 		const bool air = Offsets::InMidair(pc);
 		if ((air || jumpState) && !s_was) ++s_jump;
 		s_was = air || jumpState;
-		if (s_was) s_left = 1.5f;
+		if (const auto* st = pc->AsActorState(); s_was || (st && st->GetAttackState() >= RE::ATTACK_STATE_ENUM::kBowDraw && st->GetAttackState() <= RE::ATTACK_STATE_ENUM::kBowFollowThrough)) s_left = 1.5f;
 		if (s_left <= 0.0f) return;
 		s_left -= dt;
 
@@ -45,7 +50,7 @@ namespace VPC::LandingTrace
 		};
 		const auto put = [&](const RE::NiPoint3& q) { s_text += std::format("{:.2f},{:.2f},{:.2f},", q.x, q.y, q.z); };
 		if (s_text.empty() && s_size == 0) {
-			s_text = "t,dt,jump,air,jumpstate,state,support,vx,vy,vz,nx,ny,nz,cx,cy,cz,px,py,pz,rx,ry,rz,hx,hy,hz,sx,sy,sz,ex,ey,ez,lx,ly,lz,fx,fy,fz,camx,camy,camz,camyaw,campitch,wall,cyaw,cpitch,croll,syaw,spitch,sroll,eyaw,epitch,eroll,yaw,seen,reach,landin,ax,ay,az,bx,by,bz,kx,ky,kz,mx,my,mz,ux,uy,uz,wx,wy,wz\n";
+			s_text = "t,dt,jump,air,jumpstate,state,support,vx,vy,vz,nx,ny,nz,cx,cy,cz,px,py,pz,rx,ry,rz,hx,hy,hz,sx,sy,sz,ex,ey,ez,lx,ly,lz,fx,fy,fz,camx,camy,camz,camyaw,campitch,wall,cyaw,cpitch,croll,syaw,spitch,sroll,eyaw,epitch,eroll,yaw,seen,reach,landin,ax,ay,az,bx,by,bz,kx,ky,kz,mx,my,mz,ux,uy,uz,wx,wy,wz,r0,r1,r2,g0,g1,g2,u0,u1,u2,bow,attack,blend\n";
 		}
 		s_text += std::format("{:.4f},{:.4f},{},{},{},{},{},", s_time, dt, s_jump, air ? 1 : 0, jumpState ? 1 : 0, static_cast<int>(ctl->context.currentState), static_cast<int>(ctl->surfaceInfo.supportedState.get()));
 		s_text += std::format("{:.1f},{:.1f},{:.1f},{:.3f},{:.3f},{:.3f},", vf[0] * k, vf[1] * k, vf[2] * k, nf[0], nf[1], nf[2]);
@@ -78,6 +83,10 @@ namespace VPC::LandingTrace
 		put(at("NPC R Calf [RClf]"));
 		put(at("NPC L Forearm [LLar]"));
 		put(at("NPC R Forearm [RLar]"));
+		for (int i = 0; i < 10; ++i) s_text += std::format("{:.1f},", PoseEngine::TurnTrace(i));
+		float blend = 0.0f;
+		pc->GetGraphVariableFloat("fJumpUpperBodyBlend", blend);
+		s_text += std::format("{},{:.2f},", pc->AsActorState() ? static_cast<int>(pc->AsActorState()->GetAttackState()) : 0, blend);
 		s_text.back() = '\n';
 		if (s_left > 0.0f && s_text.size() < 200'000) return;
 		if (!s_file.is_open()) {

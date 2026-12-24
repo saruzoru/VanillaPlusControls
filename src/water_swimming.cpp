@@ -5,10 +5,15 @@
 #include "human_body.h"
 
 #include "blocking_combat.h"
+#include "beast_combat.h"
+#include "beast_jump.h"
+#include "beast_moves.h"
 #include "config.h"
+#include "custom_keys.h"
 #include "dodge_sneak.h"
 #include "havok_pose_engine.h"
 #include "offsets.h"
+#include "plain_jumps.h"
 
 namespace VPC::Water
 {
@@ -68,6 +73,7 @@ namespace VPC::Water
 		FnSetWeaponBonesDrawn g_origSetWeaponBonesDrawn{ nullptr };
 		bool g_swimUpHeld{ false };
 		bool g_swimDownHeld{ false };
+		bool g_swimUpKey{ false }, g_swimDownKey{ false };
 		std::atomic<RE::bhkCharacterController*> g_depthController{};
 		std::atomic<float> g_depthSpeed{};
 		std::atomic<bool> g_depthFloorBlocked{ false };
@@ -193,7 +199,10 @@ namespace VPC::Water
 				return false;
 			}
 			if (Blocking::ShouldDropPlayerBlockReaction(a_event.c_str())) return false;
-			return g_origNotifyGraph(a_this, a_event);
+			if (BeastCombat::ShouldDropGraphEvent(a_event.c_str())) return false;
+			const bool accepted = BeastMoves::Notify(g_origNotifyGraph, a_this, a_event);
+			BeastJump::NoteGraphEvent(a_event.c_str(), accepted);
+			return accepted;
 		}
 
 		const char* SwitchModeName(SwitchMode a_mode)
@@ -1105,7 +1114,7 @@ namespace VPC::Water
 				st->GetLifeState() == RE::ACTOR_LIFE_STATE::kAlive &&
 				st->GetSitSleepState() == RE::SIT_SLEEP_STATE::kNormal &&
 				st->GetKnockState() == RE::KNOCK_STATE_ENUM::kNormal;
-			if (!cfg.enabled || !cfg.earlyLedgeFall || !eligible) {
+			if (!cfg.enabled || !cfg.earlyLedgeFall || !PlainJumps::Animations() || !eligible) {
 				g_ledgeFall = LedgeFallState{};
 				return;
 			}
@@ -1195,49 +1204,57 @@ namespace VPC::Water
 			pc->NotifyAnimationGraph("JumpFall");
 		}
 
-		float SwimFloorDistance(RE::PlayerCharacter* player, float maxDist)
+		bool FirstHitAlongZ(RE::PlayerCharacter* player, float start, float end, const char* what, float& height)
 		{
 			auto* cell = player ? player->GetParentCell() : nullptr;
 			auto* world = cell ? cell->GetbhkWorld() : nullptr;
-			if (!world) return -1.0f;
+			if (!world) return false;
 
-			constexpr float kStartAbove = 32.0f;
 			const float scale = RE::bhkWorld::GetWorldScale();
 			const auto pos = player->GetPosition();
-			RE::bhkPickData pick;
-			pick.rayInput.from = RE::hkVector4(pos.x * scale, pos.y * scale, (pos.z + kStartAbove) * scale, 0.0f);
-			pick.rayInput.to = RE::hkVector4(pos.x * scale, pos.y * scale, (pos.z - maxDist) * scale, 0.0f);
-			RE::CFilter filter{};
-			player->GetCollisionFilterInfo(filter);
-			pick.rayInput.filterInfo.filter = (filter.filter & 0xFFFF0000u) | static_cast<std::uint32_t>(RE::COL_LAYER::kBiped);
-			{
-				RE::BSReadLockGuard lock(world->worldLock);
-				world->PickObject(pick);
+			const float way = end < start ? -1.0f : 1.0f;
+			for (int i = 0; i < 8 && (end - start) * way > 0.0f; ++i) {
+				RE::bhkPickData pick;
+				pick.rayInput.from = RE::hkVector4(pos.x * scale, pos.y * scale, start * scale, 0.0f);
+				pick.rayInput.to = RE::hkVector4(pos.x * scale, pos.y * scale, end * scale, 0.0f);
+				RE::CFilter filter{};
+				player->GetCollisionFilterInfo(filter);
+				pick.rayInput.filterInfo.filter = (filter.filter & 0xFFFF0000u) | static_cast<std::uint32_t>(RE::COL_LAYER::kBiped);
+				const RE::TESObjectREFR* who = nullptr;
+				{
+					RE::BSReadLockGuard lock(world->worldLock);
+					world->PickObject(pick);
+					if (pick.rayOutput.HasHit()) who = RE::TESHavokUtilities::FindCollidableRef(*pick.rayOutput.rootCollidable);
+				}
+				if (!pick.rayOutput.HasHit()) return false;
+				height = start + (end - start) * pick.rayOutput.hitFraction;
+				static int s_logs = 0;
+				if (GetConfig().logDiagnostics && s_logs < 60 && (i || who == player)) {
+					++s_logs;
+					logger::info("Swim {}: {} at {:.0f} units from his feet ({:08X})", what, who == player ? "his own body" : "found", height - pos.z, who ? who->GetFormID() : 0);
+				}
+				if (who != player) return true;
+				start = height + 3.0f * way;
 			}
-			if (!pick.rayOutput.HasHit()) return -1.0f;
-			return pick.rayOutput.hitFraction * (maxDist + kStartAbove) - kStartAbove;
+			return false;
+		}
+
+		float SwimFloorDistance(RE::PlayerCharacter* player, float maxDist)
+		{
+			if (!player) return -1.0f;
+			constexpr float kStartAbove = 32.0f;
+			const float z = player->GetPositionZ();
+			float height = 0.0f;
+			return FirstHitAlongZ(player, z + kStartAbove, z - maxDist, "floor", height) ? z - height : -1.0f;
 		}
 
 		float SwimCeilingDistance(RE::PlayerCharacter* player, float maxDist)
 		{
-			auto* cell = player ? player->GetParentCell() : nullptr;
-			auto* world = cell ? cell->GetbhkWorld() : nullptr;
-			if (!world) return -1.0f;
+			if (!player) return -1.0f;
 			constexpr float kHeadHeight = 120.0f;
-			const float scale = RE::bhkWorld::GetWorldScale();
-			const auto pos = player->GetPosition();
-			RE::bhkPickData pick;
-			pick.rayInput.from = RE::hkVector4(pos.x * scale, pos.y * scale, (pos.z + kHeadHeight) * scale, 0.0f);
-			pick.rayInput.to = RE::hkVector4(pos.x * scale, pos.y * scale, (pos.z + kHeadHeight + maxDist) * scale, 0.0f);
-			RE::CFilter filter{};
-			player->GetCollisionFilterInfo(filter);
-			pick.rayInput.filterInfo.filter = (filter.filter & 0xFFFF0000u) | static_cast<std::uint32_t>(RE::COL_LAYER::kBiped);
-			{
-				RE::BSReadLockGuard lock(world->worldLock);
-				world->PickObject(pick);
-			}
-			if (!pick.rayOutput.HasHit()) return -1.0f;
-			return pick.rayOutput.hitFraction * maxDist;
+			const float from = player->GetPositionZ() + kHeadHeight;
+			float height = 0.0f;
+			return FirstHitAlongZ(player, from, from + maxDist, "ceiling", height) ? height - from : -1.0f;
 		}
 
 		void HookedSetWeaponBonesDrawn(RE::PlayerCharacter* pc, RE::TESObjectWEAP* weap, bool a_draw, bool a_leftHand)
@@ -1285,7 +1302,7 @@ namespace VPC::Water
 
 			auto* map = RE::ControlMap::GetSingleton();
 			const bool canMove = map && map->IsMovementControlsEnabled();
-			int direction = canMove ? (int(g_swimUpHeld) - int(g_swimDownHeld)) : 0;
+			int direction = canMove ? (int(g_swimUpHeld || g_swimUpKey) - int(g_swimDownHeld || g_swimDownKey)) : 0;
 
 			(void)upOnly;
 			static float s_downTime = 0.0f;
@@ -1682,6 +1699,9 @@ namespace VPC::Water
 						(cm && (dev == RE::INPUT_DEVICE::kKeyboard || dev == RE::INPUT_DEVICE::kGamepad) &&
 						 cm->GetMappedKey(us->sneak, dev) == code));
 
+					if (isJumpBtn && CustomKeys::Set(CustomKeys::Action::kSwimUp, dev)) isJumpBtn = false;
+					if (isSneakBtn && CustomKeys::Set(CustomKeys::Action::kSwimDown, dev)) isSneakBtn = false;
+
 					if (isJumpBtn) g_swimUpHeld = btn->IsPressed();
 					if (isSneakBtn) g_swimDownHeld = btn->IsPressed();
 
@@ -1777,6 +1797,7 @@ namespace VPC::Water
 	{
 		g_swimUpHeld = false;
 		g_swimDownHeld = false;
+		g_swimUpKey = g_swimDownKey = false;
 		g_depthSpeed.store(0.0f);
 		g_depthController.store(nullptr);
 		g_depthFloorBlocked.store(false);
@@ -1940,7 +1961,13 @@ namespace VPC::Water
 
 	int SwimVerticalInput()
 	{
-		return g_swimUpHeld ? 1 : g_swimDownHeld ? -1 : 0;
+		return g_swimUpHeld || g_swimUpKey ? 1 : g_swimDownHeld || g_swimDownKey ? -1 : 0;
+	}
+
+	void SwimKeys(bool a_up, bool a_down)
+	{
+		g_swimUpKey = a_up;
+		if (!std::exchange(g_swimDownKey, a_down) && a_down) OnSneakPressedInWater();
 	}
 
 	bool ShouldSwallowSneak()

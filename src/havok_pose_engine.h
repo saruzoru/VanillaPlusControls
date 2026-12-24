@@ -17,9 +17,10 @@ namespace VPC::PoseEngine
 		bool isSprinting{ false };
 		bool isBlocking{ false };
 		bool isAttacking{ false };
+		bool bowAim{ false };
+		bool bowOver{ false };
 		bool guardHeld{ false };
 		bool isMounted{ false };
-		bool isCastingMounted{ false };
 		bool isSwimming{ false };
 		bool isWeaponDrawn{ false };
 		bool weaponOut{ false };
@@ -38,6 +39,7 @@ namespace VPC::PoseEngine
 		float dodgeWindup{ 0.0f };
 		bool dodgeIsSlide{ false };
 		bool dodgeIsStep{ false };
+		bool dodgeFromSneak{ false };
 		bool dodgeToSneak{ false };
 		float dodgeBlendOutStart{ -1.0f };
 		float dodgeBlendOutDur{ 0.30f };
@@ -47,7 +49,6 @@ namespace VPC::PoseEngine
 
 		float swimClock{ 0.0f };
 
-		float aimPitchRad{ 0.0f };
 		std::uint8_t castHands{ 0 };
 		bool castDual{ false };
 		float castArmWeight[2]{};
@@ -73,6 +74,7 @@ namespace VPC::PoseEngine
 		float bowRunArmWeight{ 0.0f };
 		bool poseBusy{ false };
 		bool poseTaken{ false };
+		bool rideFree{ false };
 		bool jumpArmFists{ false };
 		float airAttackLegWeight{ 0.0f };
 		bool inJumpState{ false };
@@ -117,6 +119,7 @@ namespace VPC::PoseEngine
 		float swimSprintTime{ -1.0f };
 		bool drawnSprintOneSpell{ false };
 		bool playableRace{ true };
+		bool beastForm{ false };
 		float hopPhase{ -1.0f };
 		float hopWeight{ 0.0f };
 		bool swimLook{ false };
@@ -129,6 +132,8 @@ namespace VPC::PoseEngine
 	void RequestGraphCrossFade(RE::FormID formID, float duration = 0.15f);
 
 	bool WeaponBashIsOne();
+	bool OwnBash();
+	bool OtherDual();
 
 	void RequestHoldRaise(RE::FormID formID, float duration);
 
@@ -139,6 +144,12 @@ namespace VPC::PoseEngine
 	float SwingTwist();
 	bool GetRunCoverStride(float& phase, float& left, float& right);
 	bool GetBashStride(float& phase, float& left, float& right);
+	void NoteBashAsked();
+	void NoteBashPressed();
+	void NoteBashOver();
+	bool BashAfterPress();
+	std::uint32_t BashStrikes();
+	float BashWindUpAge();
 	bool BashRuns();
 	bool BashWindsUp();
 	bool ShieldChargeRuns();
@@ -164,6 +175,10 @@ namespace VPC::PoseEngine
 
 	void RequestHoldLower(float duration);
 	void ResetState();
+
+	std::string DodgeBodyFault(RE::Actor* actor);
+
+	bool DodgeClipsThere(RE::Actor* actor);
 	void PublishMainThreadSnapshot(float dt);
 	void UpdateActorSnapshot(const ActorPoseRequest& req);
 	bool TryGetSnapshot(RE::FormID formID, ActorPoseRequest& out);

@@ -6,6 +6,22 @@
 
 namespace VPC::BeastFirstPerson
 {
+	void ResolveEarly();
+	void Install();
+	void OnDataLoaded();
+	void OnGameLoaded();
+	void OnGameStarted(bool newGame);
+	void OnSaveGame();
+
+	void UpdateView(float dt);
 	void Update(float dt);
 	void ResetState();
+
+	bool Active();
+	bool Changing();
+	const char* LeftTo();
+
+	void NoteHit(bool power);
+
+	void NoteClip(const RE::hkbClipGenerator* clip, const RE::hkbContext& ctx);
 }

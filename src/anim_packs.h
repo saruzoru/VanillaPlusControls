@@ -4,6 +4,8 @@
 #pragma once
 #include "pch.h"
 
+#include "path_text.h"
+
 #include <regex>
 
 namespace VPC::AnimPacks
@@ -15,11 +17,43 @@ namespace VPC::AnimPacks
 		return std::string(std::istreambuf_iterator<char>(f), std::istreambuf_iterator<char>());
 	}
 
+	inline std::string_view Head(std::string_view text) { return text.substr(0, text.find('[')); }
+
+	inline bool Whole(std::string_view text)
+	{
+		int depth = 0;
+		bool quoted = false;
+		for (std::size_t i = 0; i < text.size() && text[i] != '\0'; ++i) {
+			const char c = text[i];
+			if (quoted) {
+				if (c == '\\') ++i;
+				else if (c == '"') quoted = false;
+			} else if (c == '"') {
+				quoted = true;
+			} else if (c == '{' || c == '[') {
+				++depth;
+			} else if ((c == '}' || c == ']') && --depth <= 0) {
+				return depth == 0;
+			}
+		}
+		return false;
+	}
+
+	inline bool SetAside(const std::filesystem::path& dir)
+	{
+		std::error_code ec;
+		std::filesystem::rename(dir / "user.json", dir / "user.json.bad", ec);
+		if (ec) return false;
+		logger::warn("Animation packs: {}/{} had a user.json that cannot be read, set aside as user.json.bad", PathText::Utf8(dir.parent_path().filename()), PathText::Utf8(dir.filename()));
+		return true;
+	}
+
 	inline std::optional<bool> DisabledIn(const std::string& text)
 	{
 		static const std::regex re(R"re("disabled"\s*:\s*(true|false))re");
+		const std::string head(Head(text));
 		std::smatch m;
-		if (!std::regex_search(text, m, re)) return std::nullopt;
+		if (!std::regex_search(head, m, re)) return std::nullopt;
 		return m[1].str() == "true";
 	}
 
@@ -32,25 +66,57 @@ namespace VPC::AnimPacks
 		return DisabledIn(ReadText(dir / "config.json")).value_or(false);
 	}
 
+	inline std::string WithDisabled(std::string text, bool disabled)
+	{
+		static const std::regex re(R"re("disabled"\s*:\s*(true|false))re");
+		const std::string value = disabled ? "\"disabled\": true" : "\"disabled\": false";
+		const std::string head(Head(text));
+		if (std::regex_search(head, re)) return std::regex_replace(head, re, value, std::regex_constants::format_first_only) + text.substr(head.size());
+		const auto brace = text.find('{');
+		if (brace == std::string::npos) return {};
+		text.insert(brace + 1, "\n    " + value + ",");
+		return text;
+	}
+
 	inline bool SetSubmodDisabled(const std::filesystem::path& dir, bool disabled)
 	{
 		std::error_code ec;
-		std::string text = std::filesystem::exists(dir / "user.json", ec) ? ReadText(dir / "user.json") : std::string();
-		if (text.empty()) text = ReadText(dir / "config.json");
-		if (text.empty()) return false;
-		static const std::regex re(R"re("disabled"\s*:\s*(true|false))re");
-		const std::string value = disabled ? "\"disabled\": true" : "\"disabled\": false";
-		if (std::regex_search(text, re)) {
-			text = std::regex_replace(text, re, value, std::regex_constants::format_first_only);
-		} else {
-			const auto brace = text.find('{');
-			if (brace == std::string::npos) return false;
-			text.insert(brace + 1, "\n    " + value + ",");
+		const auto user = dir / "user.json", backup = dir / "user.json.vpcbak";
+		std::string old = ReadText(user);
+		bool cutOff = false;
+		if (!Whole(old)) {
+			const bool broken = !old.empty();
+			old = ReadText(backup);
+			cutOff = Whole(old);
+			if (!cutOff) {
+				old.clear();
+				if (broken) SetAside(dir);
+			}
 		}
-		std::ofstream out(dir / "user.json", std::ios::binary | std::ios::trunc);
-		if (!out) return false;
-		out << text;
-		return static_cast<bool>(out);
+		const std::string text = WithDisabled(old.empty() ? ReadText(dir / "config.json") : old, disabled);
+		if (text.empty()) return false;
+		const auto write = [](const std::filesystem::path& p, const std::string& s) {
+			std::ofstream out(p, std::ios::binary | std::ios::trunc);
+			out << s;
+			out.close();
+			return out.good();
+		};
+		if (!old.empty() && !cutOff && !write(backup, old)) {
+			std::filesystem::remove(backup, ec);
+			return false;
+		}
+		if (!write(user, text)) return false;
+		std::filesystem::remove(backup, ec);
+		return true;
+	}
+
+	inline bool RestoreSubmod(const std::filesystem::path& dir)
+	{
+		std::error_code ec;
+		const auto config = ReadText(dir / "config.json");
+		if (!config.empty() && !std::filesystem::exists(dir / "user.json.vpcbak", ec) && !DisabledIn(config).value_or(false) &&
+			ReadText(dir / "user.json") == WithDisabled(config, true) && std::filesystem::remove(dir / "user.json", ec)) return true;
+		return SetSubmodDisabled(dir, false);
 	}
 
 	struct Pack
@@ -68,23 +134,23 @@ namespace VPC::AnimPacks
 			{ "Data/meshes/actors/character/_1stperson/animations/OpenAnimationReplacer", true } };
 		for (const auto& [root, fp] : roots) {
 			std::error_code ec;
-			if (!std::filesystem::is_directory(root, ec)) continue;
-			for (const auto& pack : std::filesystem::directory_iterator(root, ec)) {
-				if (!pack.is_directory()) continue;
-				const std::string packName = pack.path().filename().string();
-				if (!packName.starts_with("VanillaPlusControls")) continue;
+			for (std::filesystem::directory_iterator it(root, ec), end; !ec && it != end; it.increment(ec)) {
+				const auto& pack = *it;
+				std::error_code ignore, ec2;
+				const std::string packName = PathText::Utf8(pack.path().filename());
+				if (!packName.starts_with("VanillaPlusControls") || !pack.is_directory(ignore)) continue;
 				std::string shortName = packName.substr(std::string_view("VanillaPlusControls").size());
 				if (shortName.starts_with(" - ")) shortName = shortName.substr(3);
 				Pack p;
 				p.label = shortName;
 				p.firstPerson = fp;
-				for (const auto& e : std::filesystem::recursive_directory_iterator(pack.path(), ec)) {
-					if (!e.is_regular_file()) continue;
-					auto fn = e.path().filename().string();
+				for (std::filesystem::recursive_directory_iterator e(pack.path(), ec2); !ec2 && e != std::filesystem::recursive_directory_iterator(); e.increment(ec2)) {
+					if (!e->is_regular_file(ignore)) continue;
+					auto fn = PathText::Utf8(e->path().filename());
 					std::ranges::transform(fn, fn.begin(), [](unsigned char ch) { return static_cast<char>(std::tolower(ch)); });
 					if (fn != "config.json") continue;
-					if (ReadText(e.path()).find("\"priority\"") == std::string::npos) continue;
-					p.submods.push_back(e.path().parent_path());
+					if (ReadText(e->path()).find("\"priority\"") == std::string::npos) continue;
+					p.submods.push_back(e->path().parent_path());
 				}
 				if (!p.submods.empty()) out.push_back(std::move(p));
 			}

@@ -15,12 +15,22 @@ namespace VPC::DualMounted
 	bool IsLeftFistHold();
 	void Update();
 	void ResetHold();
+	void AfterFreeze(RE::PlayerCharacter* a_pc);
 	void UpdateHold(float dt);
+
+	void BlockKey(RE::PlayerCharacter* a_pc, bool a_down, RE::INPUT_DEVICE a_device, std::uint32_t a_code);
+	void AttackKey(RE::PlayerCharacter* a_pc, bool a_both, bool a_down, RE::INPUT_DEVICE a_device, std::uint32_t a_code);
+
+	bool MouseSwapped(const RE::ButtonEvent& a_ev);
+	bool BothHandsKey();
 	bool IsHoldingAttack();
+	bool BeginHeavyJump(RE::PlayerCharacter* a_pc);
+	void PressReadyWeapon(RE::PlayerInputHandler* a_handler, RE::INPUT_DEVICE a_device, std::uint32_t a_code);
 	bool IsReleasingHold();
 
 	int HoldGait();
 	float HoldMoveSpeed();
+	bool HoldWalk(float& way);
 
 	bool BowAimSprintable(RE::PlayerCharacter* a_pc);
 	bool IsBowSprinting();
@@ -28,6 +38,8 @@ namespace VPC::DualMounted
 	void NoteSprintClipStarted();
 
 	bool IsBowSprintCarry();
+
+	bool IsBowShotOver();
 
 	bool BlockSprintable(RE::PlayerCharacter* a_pc);
 	bool IsBlockSprinting();

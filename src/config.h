@@ -19,6 +19,7 @@ namespace VPC
 		kRollAndStep = 0,
 		kSidestep = 1,
 		kRoll = 2,
+		kMixed = 3,
 	};
 
 	enum class TDMMode : std::int32_t
@@ -31,6 +32,7 @@ namespace VPC
 	{
 		bool enabled{ true };
 		bool logDiagnostics{ false };
+		bool fastWerewolfTransform{ false };
 		bool restoreHandsAfterBeastForm{ true };
 		bool equipTrace{ false };
 
@@ -81,7 +83,11 @@ namespace VPC
 		bool attackSteering{ true };
 		bool landingFix{ true };
 		bool fallLegs{ true };
+		bool cameraMovement{ true };
+		bool keepFirstPerson{ false };
 		bool smoothTransitions{ true };
+		bool vampireLordFirstPerson{ false };
+		bool werewolfFirstPerson{ false };
 		bool beastFirstPersonDraw{ true };
 		bool sosNPC{ true };
 
@@ -94,6 +100,13 @@ namespace VPC
 		std::int32_t padTargetLeft{ 0 };
 		std::int32_t padTargetRight{ 0 };
 		std::int32_t keyZoomModifier{ 42 };
+		std::int32_t keyBlock{ 0 }, padBlock{ 0 };
+		std::int32_t keyPowerAttack{ 0 }, padPowerAttack{ 0 };
+		std::int32_t keyBothAttack{ 0 }, padBothAttack{ 0 };
+		std::int32_t keyGrip{ 0 }, padGrip{ 0 };
+		std::int32_t keySlide{ 0 }, padSlide{ 0 };
+		std::int32_t keySwimUp{ 0 }, padSwimUp{ 0 };
+		std::int32_t keySwimDown{ 0 }, padSwimDown{ 0 };
 		bool targetLockMouseSwitch{ true };
 		std::int32_t targetLockMouseMode{ 1 };
 		bool targetLockWheelReverse{ false };
@@ -110,7 +123,12 @@ namespace VPC
 		bool sneakHoldSheathed{ true };
 		bool dodgeSheathedProcedural{ true };
 		bool dodgeUseGraph{ true };
+		bool sneakRoll{ true };
+		bool shoulderRolls{ true };
 		std::int32_t sneakStyle{ 1 };
+		std::int32_t otherDodge{ 1 };
+		bool dodgeOnSprint{ true };
+		float sprintTapTime{ 0.20f };
 		float rollIFrames{ 0.40f };
 
 		bool crouchSlide{ true };
@@ -143,6 +161,9 @@ namespace VPC
 		bool jumpOverhaulEnabled{ true };
 		bool allowSprintJump{ true };
 		bool jumpAttacks{ true };
+		bool beastJumpAttacks{ true };
+		bool beastJumpAnytime{ true };
+		bool beastAirPose{ true };
 		float bowRunArmSwing{ 0.4f };
 		bool calmFreeArm{ true };
 		float calmArmSwingKeep{ 0.30f };
@@ -153,6 +174,7 @@ namespace VPC
 		bool jumpSlideFix{ false };
 		bool customJumpLanding{ false };
 		bool earlyLedgeFall{ true };
+		bool jumpAnimations{ true };
 		std::int32_t maxAirJumps{ 1 };
 		float jumpHeightMult{ 1.00f };
 		float jumpInputBuffer{ 0.25f };
@@ -163,8 +185,10 @@ namespace VPC
 		bool blockSprint{ true };
 		bool bowDrawCancel{ true };
 		float bowCancelGrace{ 0.45f };
+		bool bowLandingTurn{ true };
 		bool bowDrawnSprint{ true };
 		float sprintCameraEase{ 0.30f };
+		bool staffPunchArm{ true };
 		bool steadyTorchArm{ true };
 		bool castArmAim{ true };
 		float castArmAimStrength{ 100.0f };
@@ -184,10 +208,24 @@ namespace VPC
 		float blockCancelBlend{ 0.14f };
 		bool attackCancelWithBlock{ true };
 		bool sheatheCancelsHold{ true };
+
+		bool gripSwitch{ false };
+		bool hideStanceSpellGlow{ true };
+		float oneHandAttackBonus{ 5.0f };
+		float twoHandAttackBonus{ 15.0f };
+		bool staffMelee{ true };
+		bool twoHandGrip{ false };
+		float gripHoldTime{ 0.30f };
+		float twoHandGripDamage{ 25.0f };
+		float twoHandGripSpeed{ 0.80f };
+		float staffMeleeDamage{ 14.0f };
+		float staffMeleeSpeed{ 0.70f };
+		bool rememberGrip{ true };
 		bool sneakAttackMove{ true };
 		bool attackMoveSlowdown{ true };
 		float attackMoveSpeedReduction{ 50.0f };
 		bool dualAttackMove{ true };
+		bool bashMotion{ true };
 		bool noStaminaOutsideCombat{ true };
 		bool shieldOfStamina{ true };
 		bool sosGuardBreak{ true };
@@ -216,8 +254,12 @@ namespace VPC
 		float sosNPCStaminaMult{ 1.00f };
 
 		bool holdAttack{ true };
+		bool packPowerAttacks{ true };
+		float chordWindow{ 0.15f };
+		bool packBlockStamina{ true };
 		float holdBlendTime{ 0.30f };
 		float holdRaiseTime{ 0.40f };
+		bool holdStride{ true };
 		bool holdRun{ false };
 		float holdSprintTorsoSteady{ 1.0f };
 		float holdSprintTurnMult{ 1.30f };
@@ -228,8 +270,8 @@ namespace VPC
 		float holdSprintStaminaMult{ 1.25f };
 		float initialPowerAttackDelay{ 0.15f };
 		float powerChargeSpeed{ 1.3f };
-		float subsequentPowerAttackDelay{ 9999.0f };
-		bool werewolfAlternateClaws{ false };
+		bool clawControls{ true };
+		bool clawsInTurn{ true };
 		bool dualWieldAddon{ true };
 		std::int32_t dualWieldBlockMode{ 1 };
 		std::int32_t unarmedBlockMode{ 1 };
@@ -241,8 +283,14 @@ namespace VPC
 		float dualWieldBlockDelay{ 0.20f };
 		std::int32_t dualWieldAlternation{ 2 };
 
+		std::int32_t animationPackOrder{ 0 };
+
 		bool mountedCasting{ true };
-		float mountedAttackSpeedMult{ 1.50f };
+		bool mountedLeftHand{ true };
+		float mountedAttackSpeedMult{ 1.35f };
+		bool mountedFirstPerson{ false };
+		bool mountedStartFirstPerson{ true };
+		float mountedViewBob{ 35.0f };
 
 		bool underwaterCombat{ true };
 		bool noBowUnderwater{ false };
@@ -284,6 +332,7 @@ namespace VPC
 		bool hasSvimex{ false };
 		bool hasMenuFramework{ false };
 		bool hasSkyParkour{ false };
+		bool hasOtherDodge{ false };
 
 		bool UseBuiltinTDM() const noexcept;
 		bool UseBuiltinClipReplacer() const noexcept { return !hasOAR && !hasDAR; }

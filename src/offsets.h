@@ -72,13 +72,13 @@ namespace VPC::Offsets
 		return (page.Protect & (PAGE_EXECUTE | PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY)) != 0;
 	}
 
-	inline bool IsNullsubOrHooked(std::uintptr_t site, bool allowHook, bool allowForeign = false) noexcept
+	inline bool IsNullsubOrHooked(std::uintptr_t site, bool allowHook, bool allowForeign = false, bool allowRet0 = false) noexcept
 	{
 		__try {
 			const auto dest = CallTarget(site);
 			if (!ExecutablePage(dest)) return false;
 			const auto* p = reinterpret_cast<const std::uint8_t*>(dest);
-			if (p[0] == 0xC3) return true;
+			if (p[0] == 0xC3 || (allowRet0 && p[0] == 0xC2 && p[1] == 0 && p[2] == 0)) return true;
 			if (!allowHook) return false;
 			if (p[0] == 0xE9 || (p[0] == 0xFF && p[1] == 0x25)) return true;
 
@@ -104,13 +104,16 @@ namespace VPC::Offsets
 			if (CallTarget(site) == draw) afterDraw = site + 5;
 		}
 		if (afterDraw && IsNullsubOrHooked(hint, true, true)) return hint;
-		std::uintptr_t match = 0;
-		for (auto site = std::max(afterDraw, hint - 0x180); site <= hint + 0x180; ++site) {
-			if (!IsNullsubOrHooked(site, false)) continue;
-			if (match) return 0;
-			match = site;
+		for (const bool ret0 : { false, true }) {
+			std::uintptr_t match = 0;
+			for (auto site = std::max(afterDraw, hint - 0x180); site <= hint + 0x180; ++site) {
+				if (!IsNullsubOrHooked(site, false, false, ret0)) continue;
+				if (match) return 0;
+				match = site;
+			}
+			if (match) return match;
 		}
-		return match;
+		return 0;
 	}
 
 	inline std::uintptr_t FindCallTo(std::uintptr_t hint, std::uintptr_t expected) noexcept

@@ -11,10 +11,15 @@ namespace VPC::ClipReplacer
 	void ResetState();
 
 	RE::hkaAnimationBinding* FindLoadedAnimation(const RE::hkbContext& ctx, std::string_view relHkxPath);
-	void ScheduleCustomClipPreload(RE::BShkbAnimationGraph& graph);
+	void KeepLoaded(const RE::hkbContext& ctx, std::string_view relHkxPath);
+	void ScheduleCustomClipPreload(RE::BShkbAnimationGraph& graph, bool a_player = false);
 	void PollPendingLoads();
 
+	bool DodgeClipsThere(RE::BShkbAnimationGraph& graph);
+
 	std::string GetBoundAnimationName(const RE::hkbContext& ctx, std::uint16_t bindingIndex);
+
+	bool CanPlayPack(const std::filesystem::path& submod, std::string& a_why);
 	void EvaluateClipReplacement(RE::hkbClipGenerator* clip, const RE::hkbContext& ctx, RE::Actor* actor);
 
 	struct SheathedSprint

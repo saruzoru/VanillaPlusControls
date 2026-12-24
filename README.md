@@ -1,8 +1,10 @@
 # Vanilla Plus Controls
 
-SKSE plugin for Skyrim Special Edition and Anniversary Edition: movement, target lock, dodging, sliding, held power attacks, dual wield blocking, mounted combat and swimming. No scripts and no Pandora or Nemesis run.
+SKSE plugin for movement, dodging, target lock, melee combat, riding, swimming and beast forms in Skyrim Special Edition and Anniversary Edition. No scripts or behavior generation required.
 
-This repository holds the plugin source. Animations, sounds and the runtime archive are not in it.
+[Download the complete mod](https://github.com/saruzoru/VanillaPlusControls/releases/latest). The source tree contains the plugin code and build tools.
+
+Grip switching and first-person views for horseback, Vampire Lord and werewolf are experimental. Each defaults to off. Werebears use the werewolf setting.
 
 ## Requirements
 

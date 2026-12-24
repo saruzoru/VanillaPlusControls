@@ -717,9 +717,6 @@ namespace VPC::BowGraphPatch
 		void RestoreSneakClones()
 		{
 			std::lock_guard lk(g_sneakCloneMutex);
-			for (const auto& [node, vbs] : g_sneakCloneVbs) {
-				if (ReadPtr(node + Off::kBindableVBS) == 0) SafeWritePtr(node + Off::kBindableVBS, vbs);
-			}
 			g_sneakCloneVbs.clear();
 		}
 

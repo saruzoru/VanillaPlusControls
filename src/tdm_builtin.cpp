@@ -677,7 +677,11 @@ namespace VPC::TDMBuiltin
 		{
 			auto* cam = RE::PlayerCamera::GetSingleton();
 			const bool povCamera = cam && (cam->IsInFirstPerson() || cam->IsInThirdPerson());
-			auto switchView = [cam] {
+			const auto* map = RE::ControlMap::GetSingleton();
+			const auto* controls = RE::PlayerControls::GetSingleton();
+			const bool may = map && map->IsPOVSwitchControlsEnabled() && controls && !controls->data.povScriptMode && !controls->data.povBeastMode;
+			auto switchView = [cam, may] {
+				if (!may) return;
 				if (cam->IsInFirstPerson()) cam->ForceThirdPerson();
 				else cam->ForceFirstPerson();
 			};
@@ -700,7 +704,7 @@ namespace VPC::TDMBuiltin
 				}
 				return true;
 			}
-			if (ev->IsUp()) {
+			if (ev->Value() == 0.0f) {
 				g_r3Tracking = false;
 				if (!g_r3TriggeredLock) {
 					if (cfg.r3TapLocks) ToggleTargetLock();
@@ -712,16 +716,21 @@ namespace VPC::TDMBuiltin
 			return true;
 		}
 
-		bool HandleGamepadPOV(RE::ButtonEvent* ev)
+		bool SharesPOV(RE::ButtonEvent* ev, const Config& cfg)
 		{
-			const auto& cfg = GetConfig();
 			if (!cfg.enabled || !GetExternalMods().UseBuiltinTDM() || !cfg.targetLockEnabled || !cfg.targetLockUsePOVSwitchGamepad || !ev ||
 				ev->GetDevice() != RE::INPUT_DEVICE::kGamepad) {
 				return false;
 			}
 			if (cfg.customKeys && cfg.padLock > 0) return false;
 			auto* ue = RE::UserEvents::GetSingleton();
-			if (!ue || ev->QUserEvent() != ue->togglePOV) return false;
+			return ue && ev->QUserEvent() == ue->togglePOV;
+		}
+
+		bool HandleGamepadPOV(RE::ButtonEvent* ev)
+		{
+			const auto& cfg = GetConfig();
+			if (!SharesPOV(ev, cfg)) return false;
 			static const RE::ButtonEvent* s_ev = nullptr;
 			static float s_held = -1.0f, s_value = -1.0f;
 			static bool s_taken = false;
@@ -779,7 +788,10 @@ namespace VPC::TDMBuiltin
 			{
 				if (!a_ev || !*a_ev || !GetConfig().enabled || !GetConfig().targetLockEnabled) return RE::BSEventNotifyControl::kContinue;
 				auto* ui = RE::UI::GetSingleton();
-				if (ui && ui->GameIsPaused()) return RE::BSEventNotifyControl::kContinue;
+				if (ui && ui->GameIsPaused()) {
+					g_zoomModHeld.store(false);
+					return RE::BSEventNotifyControl::kContinue;
+				}
 
 				const auto& cfg = GetConfig();
 				for (auto* ev = *a_ev; ev; ev = ev->next) {
@@ -903,9 +915,17 @@ namespace VPC::TDMBuiltin
 		}
 	}
 
+	bool LockTakesWheel(RE::ButtonEvent* ev) { return HandleLockWheel(ev); }
+
+	float HoldForView(RE::ButtonEvent* ev)
+	{
+		const auto& cfg = GetConfig();
+		return cfg.r3TapLocks && SharesPOV(ev, cfg) ? cfg.targetLockPOVHoldDuration : 0.0f;
+	}
+
 	bool GetLockMarker(float& x, float& y)
 	{
-		if (!g_markerVisible.load()) return false;
+		if (!g_markerVisible.load() || !GetConfig().enabled || !GetExternalMods().UseBuiltinTDM()) return false;
 		x = g_markerX.load();
 		y = g_markerY.load();
 		return true;
@@ -1226,6 +1246,15 @@ namespace VPC::TDMBuiltin
 		g_rsSwitchCooldown = std::max(0.0f, g_rsSwitchCooldown - dt);
 
 		if (!pc || !cam) return;
+
+		static float s_noMove = 0.0f;
+		const auto* mover = RE::PlayerControls::GetSingleton();
+		s_noMove = mover && std::hypot(mover->data.moveInputVec.x, mover->data.moveInputVec.y) < 0.01f ? s_noMove + dt : 0.0f;
+		if (s_noMove > 0.1f) {
+			g_rawMoveX = g_rawMoveY = 0.0f;
+			g_keyW = g_keyA = g_keyS = g_keyD = false;
+			g_hasDesiredYaw = false;
+		}
 
 		if (g_lockedTarget) {
 			auto tgt = g_lockedTarget.get();

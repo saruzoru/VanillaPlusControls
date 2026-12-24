@@ -17,6 +17,9 @@ namespace VPC::TDMBuiltin
 	RE::ActorHandle GetCurrentTargetLock();
 	bool SpellGuidancePoint(RE::NiPoint3& point);
 	bool IsDirectionalActive();
+
+	bool LockTakesWheel(RE::ButtonEvent* ev);
+	float HoldForView(RE::ButtonEvent* ev);
 	void GetAnalogMoveVector(float& outX, float& outY);
 	void ResetInputState();
 	bool TurnsFreely();
