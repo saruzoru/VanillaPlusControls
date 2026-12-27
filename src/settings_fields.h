@@ -351,14 +351,16 @@ namespace VPC::Settings
         VPC_FIELD("HoldAndDualWield", "iDualWieldAlternation", kInt, dualWieldAlternation, 0, 2, AttackSequence, "Switch hands on", "Choose which attacks alternate. The dedicated block layout alternates both.", Number),
 
         VPC_FIELD("MountedCombat", "bHorseFirstPerson", kBool, mountedFirstPerson, 0, 1, ExperimentalViews, "First person on horseback (Experimental)", "Use the view key or zoom in to see through the rider's eyes. Riding controls and animations stay in third person.", Number),
+        VPC_FIELD("General", "bBeastHeadCamera", kBool, beastHeadCamera, 0, 1, ExperimentalViews, "Beast head camera (Experimental)", "Use the beast's eyes with third-person controls and animations. Enable the forms you want below. Turn off to use the usual first-person view.", Number),
         VPC_FIELD("General", "bVampireLordFirstPerson", kBool, vampireLordFirstPerson, 0, 1, ExperimentalViews, "First person as Vampire Lord (Experimental)", "Use first person as a Vampire Lord on the ground and in flight.", Number),
         VPC_FIELD("General", "bWerewolfFirstPerson", kBool, werewolfFirstPerson, 0, 1, ExperimentalViews, "First person as werewolf (Experimental)", "Use first person as a werewolf or werebear.", Number),
-        VPC_FIELD("General", "bKeepFirstPerson", kBool, keepFirstPerson, 0, 1, ExperimentalViews, "Stay in first person (Experimental)", "Stay in first person through mounting, dismounting, transformations and reversions for the views enabled here.", Number),
+        VPC_FIELD("General", "bKeepFirstPerson", kBool, keepFirstPerson, 0, 1, ExperimentalViews, "Stay in first person (Experimental)", "Keep your view when mounting, dismounting or changing form. The beast head camera takes over after the transformation.", Number),
         VPC_FIELD("MountedCombat", "bMountedCasting", kBool, mountedCasting, 0, 1, Horseback, "Cast while riding", "Cast spells and use staffs from the saddle, each hand on its own button. Off: as in the unmodded game.", Number),
         VPC_FIELD("MountedCombat", "bMountedLeftHand", kBool, mountedLeftHand, 0, 1, Horseback, "Left-hand strikes", "With a weapon only in the left hand, that hand strikes from the saddle. Off: the empty right hand swings, as in the unmodded game.", Number),
         VPC_FIELD("MountedCombat", "fMountedAttackSpeedMult", kFloat, mountedAttackSpeedMult, 1.0f, 2.0f, Horseback, "Mounted attack speed", "Speed of mounted melee swings and windups.", Multiplier),
         VPC_FIELD("MountedCombat", "bMountedStartFirstPerson", kBool, mountedStartFirstPerson, 0, 1, Horseback, "Start in first person", "Mount in first person and the ride begins in it.", Number),
         VPC_FIELD("MountedCombat", "fMountedViewBob", kFloat, mountedViewBob, 0.0f, 100.0f, Horseback, "First-person bob", "How much the view moves with the rider's head.", Percent),
+        VPC_FIELD("MountedCombat", "fMountedEyeForward", kFloat, mountedEyeForward, 0.0f, 12.0f, Horseback, "Rider camera forward", "Lower values move the camera back toward the rider's head. Default 5. Use 8 for the previous position. Looking down keeps the neck clear.", Number),
 
         VPC_FIELD("UnderwaterAndSwimming", "bUnderwaterCombat", kBool, underwaterCombat, 0, 1, WaterControls, "Underwater combat", "Draw weapons, cast spells and attack while swimming.", Number),
         VPC_FIELD("UnderwaterAndSwimming", "bWaterAttackSlow", kBool, waterAttackSlow, 0, 1, WaterControls, "Slower attacks in water", "Your melee attacks are slower while wading or swimming.", Number),

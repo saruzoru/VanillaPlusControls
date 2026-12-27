@@ -10,6 +10,7 @@ namespace VPC::MountedFirstPerson
 	void OnPostPostLoad();
 	void OnDataLoaded();
 	void Update(float dt);
+	bool HeadViewAvailable();
 	void ResetState();
 
 	bool LookRay(RE::NiPoint3& eye, RE::NiPoint3& look);

@@ -199,15 +199,20 @@ namespace
         if (!edit.gripSwitch && f.offset != offsetof(Config, gripSwitch) &&
             (f.group == Group::GripControls || f.group == Group::StaffGrip || f.group == Group::WeaponGrip ||
              f.offset == offsetof(Config, keyGrip) || f.offset == offsetof(Config, padGrip))) return "Turn on Grip switch first.";
-        const bool horse = MountedFirstPerson::LeftTo() != nullptr, beast = BeastFirstPerson::LeftTo() != nullptr;
+        const bool horse = MountedFirstPerson::LeftTo() != nullptr;
+        const bool headAllowed = BeastFirstPerson::HeadStyleAllowed() && MountedFirstPerson::HeadViewAvailable();
+        const bool beast = BeastFirstPerson::LeftTo() != nullptr && !(headAllowed && edit.beastHeadCamera);
         const bool formEnabled = edit.werewolfFirstPerson || edit.vampireLordFirstPerson;
-        if (horse && (f.offset == offsetof(Config, mountedFirstPerson) || f.offset == offsetof(Config, mountedStartFirstPerson) || f.offset == offsetof(Config, mountedViewBob)))
+        const bool horseAdjust = f.offset == offsetof(Config, mountedStartFirstPerson) || f.offset == offsetof(Config, mountedViewBob) || f.offset == offsetof(Config, mountedEyeForward);
+        if (horse && (f.offset == offsetof(Config, mountedFirstPerson) || horseAdjust))
             return std::string_view(MountedFirstPerson::LeftTo()) == "Improved Camera" ? "Improved Camera handles this." : "Another mod handles this.";
         if (beast && (f.offset == offsetof(Config, vampireLordFirstPerson) || f.offset == offsetof(Config, werewolfFirstPerson) ||
-            f.offset == offsetof(Config, beastFirstPersonDraw))) return "Another mod handles this.";
-        if (!edit.mountedFirstPerson && (f.offset == offsetof(Config, mountedStartFirstPerson) || f.offset == offsetof(Config, mountedViewBob)))
+            f.offset == offsetof(Config, beastFirstPersonDraw))) return headAllowed ? "Another mod handles this. Turn on Beast head camera to use the third-person body." : "Another mod handles this.";
+        if (!edit.mountedFirstPerson && horseAdjust)
             return "Turn on first person on horseback first.";
         if (!formEnabled && f.offset == offsetof(Config, beastFirstPersonDraw)) return "Turn on first person for a beast form first.";
+        if (f.offset == offsetof(Config, beastHeadCamera) && !headAllowed) return "The head camera is unavailable.";
+        if (f.offset == offsetof(Config, beastFirstPersonDraw) && edit.beastHeadCamera && headAllowed) return "The head camera uses the beast's own claws.";
         if (f.offset == offsetof(Config, keepFirstPerson) && (horse || !edit.mountedFirstPerson) && (beast || !formEnabled))
             return horse && beast ? "Another mod handles this." : "Turn on first person for a horse or beast form first.";
         if (!edit.cameraMovement && (f.offset == offsetof(Config, blockImpactShake) || f.offset == offsetof(Config, blockImpactShakeStrength) ||
@@ -725,8 +730,8 @@ namespace
         bool dirty = false;
         if (!filtering && selected == Page::QuickSettings) {
             dirty |= Quick("Basics", { offsetof(Config, enabled), offsetof(Config, cameraMovement) });
-            dirty |= Quick("First person", { offsetof(Config, mountedFirstPerson), offsetof(Config, vampireLordFirstPerson),
-                offsetof(Config, werewolfFirstPerson), offsetof(Config, keepFirstPerson) });
+            dirty |= Quick("First person", { offsetof(Config, mountedFirstPerson), offsetof(Config, beastHeadCamera),
+                offsetof(Config, vampireLordFirstPerson), offsetof(Config, werewolfFirstPerson), offsetof(Config, keepFirstPerson) });
             Note("Hover over a setting for details. Changes save automatically.");
             dirty |= Quick("Movement and dodge", { offsetof(Config, classicSprinting), offsetof(Config, exitSneakOnSprint),
                 offsetof(Config, dodgeEnabled), offsetof(Config, playerDodgeStyle), offsetof(Config, dodgeOnSprint), offsetof(Config, sneakHoldTime),

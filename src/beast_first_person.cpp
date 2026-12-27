@@ -10,6 +10,7 @@
 #include "beast_view_link.h"
 #include "config.h"
 #include "havok_clip_replacer.h"
+#include "mounted_first_person.h"
 #include "offsets.h"
 #include "tdm_builtin.h"
 
@@ -109,6 +110,7 @@ namespace VPC::BeastFirstPerson
 		FnTranslation g_origTranslation{ nullptr };
 
 		const char* g_otherMod{ nullptr };
+		bool g_headBlocked{};
 		std::atomic_bool g_watchClips{ false };
 		std::atomic_bool g_holdThirdPerson{ false };
 		std::atomic_int g_heldThirdPerson{ 0 };
@@ -427,9 +429,22 @@ namespace VPC::BeastFirstPerson
 			}
 		}
 
+		bool ArmReplacer(std::string_view name)
+		{
+			for (std::string_view known : { "Enable 1st Person For W&V.esp", "1st Person Beast Form - Growl Races.esp", "1st Person Beast Form - Merge Patch.esp" }) {
+				if (name.size() == known.size() && ContainsNoCase(name, known)) return true;
+			}
+			return false;
+		}
+
+		int HeadForms()
+		{
+			return GetConfig().beastHeadCamera && HeadStyleAllowed() && MountedFirstPerson::HeadViewAvailable() ? EnabledForms() : 0;
+		}
+
 		int WantedForms()
 		{
-			return g_installed && g_swapGraph && !g_otherMod ? EnabledForms() : 0;
+			return g_installed && g_swapGraph && !g_otherMod && !HeadForms() ? EnabledForms() : 0;
 		}
 
 		bool Ours(RE::PlayerCharacter* pc, const Graphs& g)
@@ -637,6 +652,98 @@ namespace VPC::BeastFirstPerson
 		{
 			bool synced = false;
 			return pc->IsInKillMove() || (pc->GetGraphVariableBool("bIsSynced", synced) && synced);
+		}
+
+		struct HeadChoice
+		{
+			int form{}, entering{};
+			bool want{}, wasFirst{}, redirected{};
+			float wait{};
+
+			void PrepShift(int to, bool first)
+			{
+				entering = first || wasFirst ? to : 0;
+				wait = 0.0f;
+			}
+
+			bool Update(float dt, int allowed, int body, bool human, bool first, bool ready, bool keep, bool carry)
+			{
+				if (!allowed || (body && !(allowed & body)) || (form && !(allowed & form))) {
+					*this = {};
+					return false;
+				}
+				if (!keep) entering = 0;
+				if (body) {
+					if (form != body) want = entering == body;
+					if (carry) want = true;
+					form = body;
+					wasFirst = false;
+					entering = 0;
+					wait = 0.0f;
+					return false;
+				}
+				if (form) {
+					const bool restore = keep && want && !first;
+					if (restore && (wait += dt) < 5.0f) {
+						if (!human || !ready) return false;
+						*this = {};
+						return true;
+					}
+					*this = {};
+				}
+				if (entering && (wait += dt) > 15.0f) entering = 0;
+				wasFirst = human && first && keep;
+				return false;
+			}
+		};
+		HeadChoice g_head;
+		std::atomic_int g_headReady{};
+		std::atomic_bool g_headVisible{};
+
+		void ResetHead()
+		{
+			g_headReady.store(0);
+			g_headVisible.store(false);
+			g_head = {};
+		}
+
+		bool FreeView(const RE::PlayerCamera* cam, const RE::PlayerControls* controls)
+		{
+			if (!cam || !cam->currentState || !cam->IsInThirdPerson() || !controls || controls->data.povScriptMode) return false;
+			const auto* third = static_cast<const RE::ThirdPersonState*>(cam->currentState.get());
+			const auto* map = RE::ControlMap::GetSingleton();
+			if (third->toggleAnimCam && third->animatedBoneName.c_str() && *third->animatedBoneName.c_str()) return false;
+			return map && map->IsPOVSwitchControlsEnabled() && map->IsLookingControlsEnabled() && map->IsMovementControlsEnabled();
+		}
+
+		void UpdateHead(float dt, RE::PlayerCharacter* pc, RE::PlayerCamera* cam, const RE::PlayerControls* controls,
+			const Graphs& g, bool first, bool settled, bool scene, bool carry)
+		{
+			const int allowed = HeadForms();
+			if (!allowed || pc->IsDead() || pc->IsOnMount() || (g_view.foreign && !g_otherMod)) {
+				if (g_head.form || g_head.entering || g_head.wasFirst) ResetHead();
+				return;
+			}
+			const auto* st = pc->AsActorState();
+			const bool ready = g.active == 0 && !scene && !g_change.Busy() && st && !st->IsBleedingOut() &&
+				st->GetKnockState() == RE::KNOCK_STATE_ENUM::kNormal && st->GetSitSleepState() == RE::SIT_SLEEP_STATE::kNormal &&
+				FreeView(cam, controls);
+			const bool race = BeastCombat::IsBeast(pc);
+			const int body = g.form && race && pc->Is3DLoaded() && BeastCombat::IsWolf(pc) == (*g.form != Form::kLord) ? FormBit(*g.form) : 0;
+			const bool human = g.pair && !g.form && !race && pc->Is3DLoaded();
+			const bool back = g_head.Update(dt, allowed, body, human, first, ready && !controls->data.povBeastMode,
+				GetConfig().keepFirstPerson, carry);
+
+			if (!first) g_head.redirected = false;
+			if (body && body == g_head.form && first && cam->IsInFirstPerson() && !scene && !controls->data.povScriptMode && !g_change.Busy()) {
+				if (!g_head.redirected) g_head.want = carry || !g_headReady.load() || !g_head.want;
+				g_head.redirected = true;
+				cam->ForceThirdPerson();
+			}
+			const bool eligible = settled && ready && body && g_head.form == body;
+			g_headReady.store(eligible ? body : 0);
+			g_headVisible.store(eligible && g_head.want);
+			if (back) cam->ForceFirstPerson();
 		}
 
 		std::optional<BeastArms::V3> CastingArm(RE::PlayerCharacter* pc, int hand)
@@ -1306,7 +1413,9 @@ namespace VPC::BeastFirstPerson
 			                   !controls->data.povScriptMode && pc->Get3D(true) && pc->Get3D(true) != pc->Get3D(false);
 
 			if (const int passed = g_letThrough.exchange(0)) {
-				if (GetConfig().keepFirstPerson && first) {
+				if (GetConfig().keepFirstPerson && (HeadForms() & passed)) {
+					g_head.PrepShift(passed, first);
+				} else if (GetConfig().keepFirstPerson && first) {
 					logger::info("Beast first person: {} change is shown in third person: possible {}, human {}, active animations {}, down {}, controls {} {}, view held by a script {}, mounted {}", passed == kLord ? "vampire lord" : "werewolf", (allowed & passed) != 0, human, g.active, dead,
 						map && map->IsMovementControlsEnabled(), map && map->IsLookingControlsEnabled(), controls->data.povScriptMode, pc->IsOnMount());
 				}
@@ -1411,6 +1520,22 @@ namespace VPC::BeastFirstPerson
 	bool Active() { return g_view.active; }
 	bool Changing() { return g_changing.load() != 0; }
 	const char* LeftTo() { return g_otherMod; }
+	bool HeadStyleAllowed() { return !g_headBlocked && !REL::Module::IsVR(); }
+
+	bool HeadViewReady()
+	{
+		const int form = g_headReady.load();
+		return form && (HeadForms() & form) && FreeView(RE::PlayerCamera::GetSingleton(), RE::PlayerControls::GetSingleton());
+	}
+
+	bool HeadViewWanted() { return g_headVisible.load() && HeadViewReady(); }
+
+	void ToggleHeadView()
+	{
+		if (!HeadViewReady()) return;
+		g_head.want = !g_head.want;
+		g_headVisible.store(g_head.want);
+	}
 
 	void ResolveEarly()
 	{
@@ -1431,7 +1556,10 @@ namespace VPC::BeastFirstPerson
 	{
 		if (REL::Module::IsVR()) return;
 		for (const wchar_t* dll : { L"ImprovedCameraSE.dll", L"ImprovedCameraSE-NG.dll", L"ImprovedCameraAE.dll", L"ImprovedCamera.dll" }) {
-			if (::GetModuleHandleW(dll)) g_otherMod = "Improved Camera";
+			if (::GetModuleHandleW(dll)) {
+				g_otherMod = "Improved Camera";
+				g_headBlocked = true;
+			}
 		}
 		if (!g_swapGraph) return;
 
@@ -1458,9 +1586,11 @@ namespace VPC::BeastFirstPerson
 				const bool first = ContainsNoCase(name, "1st person") || ContainsNoCase(name, "first person") || ContainsNoCase(name, "firstperson");
 				const bool beast = ContainsNoCase(name, "w&v") || ContainsNoCase(name, "beast") || ContainsNoCase(name, "werewolf") || ContainsNoCase(name, "vampire");
 				if (!first || !beast) continue;
-				static const std::string s_name(name);
-				g_otherMod = s_name.c_str();
-				break;
+				if (!ArmReplacer(name)) g_headBlocked = true;
+				if (!g_otherMod) {
+					static const std::string s_name(name);
+					g_otherMod = s_name.c_str();
+				}
 			}
 		}
 		if (!g_installed) return;
@@ -1473,6 +1603,7 @@ namespace VPC::BeastFirstPerson
 
 	void OnGameLoaded()
 	{
+		ResetHead();
 		if (g_view.active) {
 			auto* pc = RE::PlayerCharacter::GetSingleton();
 			HandBack(pc);
@@ -1535,7 +1666,10 @@ namespace VPC::BeastFirstPerson
 		auto* pc = RE::PlayerCharacter::GetSingleton();
 		auto* cam = RE::PlayerCamera::GetSingleton();
 		auto* controls = RE::PlayerControls::GetSingleton();
-		if (!pc || !cam || !controls) return;
+		if (!pc || !cam || !controls) {
+			ResetHead();
+			return;
+		}
 		if (g_locked.load() && (!g_lockedAside.load() || Now() - g_lockedAt.load() > 1000)) {
 			g_locked.store(false);
 			controls->data.povBeastMode = false;
@@ -1570,6 +1704,11 @@ namespace VPC::BeastFirstPerson
 		}
 
 		const bool settled = beast && v.settle > (v.wasHuman && !v.loaded && !v.quick ? 2.5f : 0.5f);
+		if (settled && !g_otherMod && (HeadForms() & FormBit(*g.form)) && !v.checked && pc->Get3D(true)) {
+			v.checked = true;
+			v.foreign = BeastArms::Model::OthersHaveArms(pc);
+		}
+		const bool carryHead = first && v.shown && v.povOpened;
 		if (settled && enabled && v.loaded && first && !ours && !g_otherMod && controls->data.povBeastMode && !BeastArms::Model::OthersHaveArms(pc)) {
 			cam->ForceThirdPerson();
 			logger::info("Beast first person: loaded in first person with the view key locked, third person now");
@@ -1581,7 +1720,8 @@ namespace VPC::BeastFirstPerson
 			static int s_logs = 0;
 			if (Log(s_logs, 40)) {
 				logger::info("Beast first person: who shows it for this {}: {}", FormName(*g.form),
-					g_otherMod ? std::format("{}, VPC stays out of it", g_otherMod) : !g_installed || !g_swapGraph ? "nobody, not possible in this game version" : !enabled ? "nobody, first person switched off for this form" :
+					(HeadForms() & FormBit(*g.form)) && (!v.foreign || g_otherMod) ? "VPC, third-person animations at eye level" :
+					g_otherMod ? std::format("{}, VPC stays out of it", g_otherMod) : !enabled ? "nobody, first person switched off for this form" : !g_installed || !g_swapGraph ? "nobody, not possible in this game version" :
 					v.foreign || BeastArms::Model::OthersHaveArms(pc) ? "the first-person arms of another mod on this body, VPC stays out of it" : std::format("VPC, camera movement {}", cfg.cameraMovement ? "on" : "off"));
 			}
 		}
@@ -1650,6 +1790,7 @@ namespace VPC::BeastFirstPerson
 		} else {
 			v.wrongFor = 0;
 		}
+		UpdateHead(dt, pc, cam, controls, g, first, settled, scene, carryHead);
 	}
 
 	void NoteClip(const RE::hkbClipGenerator* clip, const RE::hkbContext& ctx)
@@ -1769,7 +1910,7 @@ namespace VPC::BeastFirstPerson
 			ResetState();
 			return;
 		}
-		if (!BeastCombat::IsBeast(pc) || !(enabled & (BeastCombat::IsWolf(pc) ? kWolf : kLord))) {
+		if (!BeastCombat::IsBeast(pc) || !((enabled & ~HeadForms()) & (BeastCombat::IsWolf(pc) ? kWolf : kLord))) {
 			ResetState();
 			return;
 		}

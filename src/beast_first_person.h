@@ -21,6 +21,11 @@ namespace VPC::BeastFirstPerson
 	bool Changing();
 	const char* LeftTo();
 
+	bool HeadStyleAllowed();
+	bool HeadViewReady();
+	bool HeadViewWanted();
+	void ToggleHeadView();
+
 	void NoteHit(bool power);
 
 	void NoteClip(const RE::hkbClipGenerator* clip, const RE::hkbContext& ctx);

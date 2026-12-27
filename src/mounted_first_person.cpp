@@ -4,6 +4,8 @@
 #include "mounted_first_person.h"
 
 #include "beast_arms_skin.h"
+#include "beast_combat.h"
+#include "beast_first_person.h"
 #include "config.h"
 #include "mounted_change_core.h"
 #include "mounted_hood_palette.h"
@@ -173,6 +175,7 @@ namespace VPC::MountedFirstPerson
 			static State* s = new State;
 			return *s;
 		}
+		State* g_beastPicture = nullptr;
 
 		using FnUpdate = void (*)(RE::HorseCameraState*, RE::BSTSmartPointer<RE::TESCameraState>&);
 		using FnButton = void (*)(RE::PlayerInputHandler*, RE::ButtonEvent*, RE::PlayerControlsData*);
@@ -380,7 +383,8 @@ namespace VPC::MountedFirstPerson
 
 		RE::NiPoint3 EyeAt(const State& s, const Frame& f, const V3& head)
 		{
-			const auto eye = f.Out(Add(head, s.glide.off)) + ToNi(Scale(EyeOffset(s.yaw, 0.0f), s.scale));
+			const auto offset = RiderEyeOffset(s.yaw, s.pitch, GetConfig().mountedEyeForward);
+			const auto eye = f.Out(Add(head, s.glide.off)) + ToNi(Scale(offset, s.scale));
 			if (s.changing <= 0.0f || !s.mount) return eye;
 			const V3 at = f.In(eye);
 			return f.Out(MountedView::Lerp(at, Scale(ClearOfHorse(Scale(at, 1.0f / f.size)), f.size), Smooth01(s.changing)));
@@ -436,7 +440,7 @@ namespace VPC::MountedFirstPerson
 			return std::isfinite(f) ? f : fallback;
 		}
 
-		void CollectPieces(State& s, RE::PlayerCharacter* pc);
+		void CollectPieces(State& s, RE::PlayerCharacter* pc, bool beast = false);
 
 		void HookedUpdate(RE::HorseCameraState* self, RE::BSTSmartPointer<RE::TESCameraState>& next)
 		{
@@ -575,7 +579,7 @@ namespace VPC::MountedFirstPerson
 			return type >= RE::BSGeometry::Type::kTriShape && type <= RE::BSGeometry::Type::kMultiStreamInstanceTriShape;
 		}
 
-		void CollectPieces(State& s, RE::PlayerCharacter* pc)
+		void CollectPieces(State& s, RE::PlayerCharacter* pc, bool beast)
 		{
 			auto& [pieces, skins, rigid] = s.parts;
 			std::vector<Piece> known;
@@ -599,7 +603,7 @@ namespace VPC::MountedFirstPerson
 				pieces.push_back(std::move(piece));
 			};
 			add(face, true);
-			if (const auto& biped = pc->GetBiped(false)) {
+			if (const auto& biped = pc->GetBiped(false); biped && !beast) {
 				constexpr std::uint32_t kSlots[]{ RE::BIPED_OBJECTS::kHead, RE::BIPED_OBJECTS::kHair, RE::BIPED_OBJECTS::kLongHair, RE::BIPED_OBJECTS::kCirclet,
 					RE::BIPED_OBJECTS::kEars, RE::BIPED_OBJECTS::kModMouth };
 				const auto ofHead = [&](std::uint32_t i) { return std::ranges::find(kSlots, i) != std::end(kSlots); };
@@ -629,7 +633,8 @@ namespace VPC::MountedFirstPerson
 				auto at = trees.Find(skin, i);
 				for (int depth = 0; at && depth < 64; ++depth, at = Bones::Trees::Parent(at)) {
 					if (at.node) return underHead(at.node);
-					if (Bones::Trees::Name(at) == "NPC Head [Head]"sv) return true;
+					const auto name = Bones::Trees::Name(at);
+					if (name == "NPC Head [Head]"sv || (beast && name == "NPC Head"sv)) return true;
 				}
 				return false;
 			};
@@ -1068,22 +1073,113 @@ namespace VPC::MountedFirstPerson
 			MountedHoodPalette::Out();
 		}
 
+		void EndHeadView(State& view)
+		{
+			if (!view.root && !view.view && !view.camHeld && !view.crosshairHeld) return;
+			HoldSmoothCam(view, false);
+			view.in = 0.0f;
+			view.view = false;
+			view.filter = {};
+			view.parts = {};
+			view.piecesOf = nullptr;
+			view.root = nullptr;
+			view.head = nullptr;
+		}
+
+		bool BeastEye(const RE::NiTransform& head, bool wolf, bool bear, RE::NiPoint3& out)
+		{
+			if (!Finite(head.translate) || !(head.scale > 0.15f && head.scale < 5.0f)) return false;
+			const RE::NiPoint3 local = !wolf ? RE::NiPoint3{ -0.10f, 8.54f, 5.65f } :
+				bear ? RE::NiPoint3{ -0.11f, 10.91f, 5.82f } : RE::NiPoint3{ -0.10f, 9.86f, 5.83f };
+			out = head.translate + head.rotate * (local * head.scale);
+			return Finite(out) && out.GetDistance(head.translate) < 25.0f * head.scale;
+		}
+
+		bool PrepareHeadView(State& view, const State& ride)
+		{
+			auto* pc = RE::PlayerCharacter::GetSingleton();
+			auto* cam = RE::PlayerCamera::GetSingleton();
+			if (!pc || !cam || !cam->currentState || cam->currentState->id != RE::CameraState::kThirdPerson ||
+				pc->IsDead() || pc->IsInKillMove() || pc->IsOnMount() || Loading() || !BeastCombat::IsBeast(pc)) return false;
+			auto* camera = cam->cameraRoot.get();
+			auto* body = pc->Get3D(false);
+			if (!body || !camera || !Finite(camera->world.translate) || !Finite(body->world.translate)) return false;
+			if (body != view.root.get() || !view.head || !Attached(view, view.head.get())) {
+				EndHeadView(view);
+				static const auto* headName = new RE::BSFixedString("NPC Head [Head]");
+				static const auto* plainName = new RE::BSFixedString("NPC Head");
+				auto* head = body->GetObjectByName(*headName);
+				if (!head) head = body->GetObjectByName(*plainName);
+				if (!head || head == body) return false;
+				view.root.reset(body);
+				view.head.reset(head);
+				view.smoothCam = ride.smoothCam;
+				view.hideMouthEyes = ride.hideMouthEyes;
+			}
+			RE::NiPoint3 at{};
+			const bool wolf = BeastCombat::IsWolf(pc);
+			const auto* race = pc->GetRace();
+			const char* id = race && wolf ? race->GetFormEditorID() : nullptr;
+			const bool bear = id && std::ranges::search(std::string_view(id), "bear"sv,
+				[](unsigned char a, unsigned char b) { return std::tolower(a) == b; }).size() != 0;
+			if (!BeastEye(view.head->world, wolf, bear, at) || at.GetDistance(body->world.translate) > 500.0f * view.head->world.scale) return false;
+			const auto dt = std::clamp(RE::GetSecondsSinceLastFrame(), 0.0f, 0.1f);
+			const float angle = pc->GetAngleZ();
+			if (!std::isfinite(dt) || !std::isfinite(angle)) return false;
+			Frame frame{};
+			frame.at = body->world.translate;
+			frame.sine = std::sin(angle);
+			frame.cosine = std::cos(angle);
+			view.filter.Step(frame.In(at), GetConfig().cameraMovement ? 0.35f : 0.0f, dt, 12.0f);
+			view.eye = frame.Out(view.filter.out);
+			if (!Finite(view.eye)) return false;
+			view.scale = view.head->world.scale;
+			if (view.piecesOf != body || ++view.piecesAge >= 60 || Mark(view, pc) != view.mark) {
+				CollectPieces(view, pc, true);
+				view.mark = Mark(view, pc);
+			}
+			view.neck = view.head->world;
+			view.neck.scale = 0.002f;
+			view.hidden = true;
+			DrawIn(view, view.parts, view.neck);
+			if (!std::ranges::any_of(view.parts.skins, &Changed::in) && !std::ranges::any_of(view.parts.rigid, &Rigid::in)) {
+				AfterPicture(view);
+				return false;
+			}
+			if (!view.view && Logs(view)) logger::info("Beast head camera: {} third-person body", wolf ? "werewolf or werebear" : "Vampire Lord");
+			view.view = true;
+			view.in = 1.0f;
+			HoldSmoothCam(view, true);
+			Place(view, camera);
+			return true;
+		}
+
 		std::uintptr_t HookedDraw(std::uintptr_t a, std::uintptr_t b, std::uintptr_t c, std::uintptr_t d)
 		{
 			auto& s = S();
-			if (!Enabled(s) && s.in <= 0.0f && !s.seated && !s.decided && s.leaving == Leaving::kNo && !s.wholeOf) return g_origDraw(a, b, c, d);
 			struct Restore
 			{
 				State& state;
 				~Restore() { AfterPicture(state); }
-			} restore{ s };
+			};
+			const bool offHorse = s.in <= 0.0f && !s.seated && !s.decided && s.leaving == Leaving::kNo && !s.wholeOf;
+			if (offHorse && BeastFirstPerson::HeadViewWanted()) {
+				if (!g_beastPicture) g_beastPicture = new State;
+				if (PrepareHeadView(*g_beastPicture, s)) {
+					Restore finish{ *g_beastPicture };
+					return g_origDraw(a, b, c, d);
+				}
+			}
+			if (g_beastPicture) EndHeadView(*g_beastPicture);
+			if (!Enabled(s) && offHorse) return g_origDraw(a, b, c, d);
+			Restore restore{ s };
 			BeforePicture(s);
 			return g_origDraw(a, b, c, d);
 		}
 
 		std::uintptr_t HookedShadow(std::uintptr_t a, std::uintptr_t b, std::uintptr_t c, std::uintptr_t d)
 		{
-			auto& s = S();
+			auto& s = g_beastPicture && g_beastPicture->hidden ? *g_beastPicture : S();
 			if (!s.hidden && !s.gone) return g_origShadow(a, b, c, d);
 			auto& parts = s.hidden ? s.parts : s.whole;
 			const auto& point = s.hidden ? s.neck : s.point;
@@ -1224,6 +1320,8 @@ namespace VPC::MountedFirstPerson
 			site ? std::format("{:X}", site - base) : "not found: no shadow of the head", s.smoothCam != nullptr, s.hideMouthEyes);
 	}
 
+	bool HeadViewAvailable() { return S().ready && !S().aside; }
+
 	void Update(float dt)
 	{
 		auto& s = S();
@@ -1261,6 +1359,10 @@ namespace VPC::MountedFirstPerson
 
 	void ResetState()
 	{
+		if (g_beastPicture) {
+			AfterPicture(*g_beastPicture);
+			EndHeadView(*g_beastPicture);
+		}
 		auto& s = S();
 		AfterPicture(s);
 		EndLeaving(s, nullptr);

@@ -88,6 +88,7 @@ namespace VPC
 		bool smoothTransitions{ true };
 		bool vampireLordFirstPerson{ false };
 		bool werewolfFirstPerson{ false };
+		bool beastHeadCamera{ false };
 		bool beastFirstPersonDraw{ true };
 		bool sosNPC{ true };
 
@@ -291,6 +292,7 @@ namespace VPC
 		bool mountedFirstPerson{ false };
 		bool mountedStartFirstPerson{ true };
 		float mountedViewBob{ 35.0f };
+		float mountedEyeForward{ 5.0f };
 
 		bool underwaterCombat{ true };
 		bool noBowUnderwater{ false };

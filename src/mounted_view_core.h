@@ -19,6 +19,14 @@ namespace VPC::MountedView
 		return { std::sin(yaw) * ahead, std::cos(yaw) * ahead, kEyeUp };
 	}
 
+	inline V3 RiderEyeOffset(float yaw, float pitch, float forward)
+	{
+		const float level = std::isfinite(forward) ? std::clamp(forward, 0.0f, 12.0f) : 5.0f;
+		const float down = Smooth01((-pitch / kDeg - kSlideFrom) / (kSlideTo - kSlideFrom));
+		const float ahead = std::lerp(level, std::max(level, kEyeAhead), down);
+		return { std::sin(yaw) * ahead, std::cos(yaw) * ahead, kEyeUp };
+	}
+
 	struct EyeFilter
 	{
 		V3 slow{}, speed{}, out{};

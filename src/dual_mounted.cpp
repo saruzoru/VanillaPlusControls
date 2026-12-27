@@ -1962,16 +1962,18 @@ namespace VPC::DualMounted
 			{
 				SwingID id{};
 				bool power{}, dual{}, next{}, swung{}, hit{}, raised{};
+				RE::FormID takeoff{};
 			};
 			std::mutex mutex;
 			Action active{};
 			Event last{};
 			SwingID armed{};
 
-			void Arm(SwingID id, bool power, bool dual, bool next)
+			void Arm(SwingID id, bool power, bool dual, bool next, RE::FormID takeoff = 0)
 			{
 				std::lock_guard lock(mutex);
 				if (id != active.id) active = { id, power, dual, next };
+				if (!active.raised) active.takeoff = takeoff;
 				armed = id;
 			}
 			void Reset()
@@ -1997,9 +1999,10 @@ namespace VPC::DualMounted
 				if (entered) active.next = false;
 				return active.swung;
 			}
-			bool Raise()
+			bool Raise(RE::FormID* takeoff = nullptr)
 			{
 				std::lock_guard lock(mutex);
+				if (takeoff) *takeoff = active.takeoff;
 				return !active.power || !std::exchange(active.raised, true);
 			}
 
@@ -2231,6 +2234,15 @@ namespace VPC::DualMounted
 			if (GetConfig().logDiagnostics) logger::info("Hold decide: swing {} accepted ({})", id, power ? "power" : "tap");
 		}
 
+		RE::FormID HeavyTakeoff(RE::PlayerCharacter* pc)
+		{
+			if (!HeavyJumpWeapon(pc)) return 0;
+			bool jumping = false;
+			if (Movement::SecondsSinceJumpAsked() > 0.20f && !(pc->GetGraphVariableBool("bInJumpState", jumping) && jumping)) return 0;
+			const auto* item = pc->GetEquippedObject(false);
+			return item ? item->GetFormID() : 0;
+		}
+
 		bool SendGroundAttack(RE::PlayerCharacter* pc, RE::DEFAULT_OBJECT action, SwingID id, bool power = false, bool released = false)
 		{
 			if (AttackCompat::OtherAttacks()) return TryMeleeAction(pc, action);
@@ -2239,7 +2251,8 @@ namespace VPC::DualMounted
 			if (before.id != id || !(before.swung || before.raised)) {
 				if (!FollowUpWindow(pc, power)) return false;
 				const bool dual = action == RE::DEFAULT_OBJECT::kActionDualAttack || action == RE::DEFAULT_OBJECT::kActionDualPowerAttack;
-				g_swings.Arm(id, power, dual, pc->AsActorState()->GetAttackState() == RE::ATTACK_STATE_ENUM::kNextAttack);
+				g_swings.Arm(id, power, dual, pc->AsActorState()->GetAttackState() == RE::ATTACK_STATE_ENUM::kNextAttack,
+					power ? HeavyTakeoff(pc) : 0);
 				if (!TryMeleeAction(pc, action)) return false;
 			}
 			RecordAttack(pc, id, power, released);
@@ -2326,6 +2339,7 @@ namespace VPC::DualMounted
 		std::chrono::steady_clock::time_point g_pressT0{};
 		std::chrono::steady_clock::time_point g_holdStartTime{};
 		std::atomic_bool g_heavyJump{ false };
+		std::atomic_bool g_holdReleaseSent{ false };
 		std::atomic<RE::FormID> g_jumpHoldWeapon{ 0 };
 		std::atomic_bool g_holdUnwanted{ false };
 
@@ -2830,7 +2844,7 @@ namespace VPC::DualMounted
 					g_attackWinAt.store(std::chrono::steady_clock::now().time_since_epoch().count());
 				}
 
-				const bool keepCharge = g_heavyJump.load() && !g_releasing.load() && g_holdStarted.load() &&
+				const bool keepCharge = g_heavyJump.load() && !g_holdReleaseSent.load() && g_holdStarted.load() &&
 					ev->holder && ev->holder->IsPlayerRef() && ev->tag == "JLHA_HoldEnd";
 				if (keepCharge && cfg.logDiagnostics) logger::info("Heavy air: held through takeoff");
 				if (ev->tag == "JLHA_HoldStart" && !g_holdViews.Start(source)) {
@@ -2839,9 +2853,19 @@ namespace VPC::DualMounted
 				} else if (ev->tag == "JLHA_HoldStart") {
 					const bool unwanted = !HoldGate::Enabled();
 					const bool resumed = !unwanted && ev->holder && ev->holder->IsPlayerRef() && g_jumpHoldWeapon.load() != 0;
-					if (!resumed && !unwanted && ev->holder && ev->holder->IsPlayerRef() && !g_swings.Raise())
-						return RE::BSEventNotifyControl::kContinue;
+					if (!resumed && !unwanted && ev->holder && ev->holder->IsPlayerRef()) {
+						RE::FormID takeoff{};
+						if (!g_swings.Raise(&takeoff)) {
+							g_holdStarted.store(true);
+							return RE::BSEventNotifyControl::kContinue;
+						}
+						if (takeoff) {
+							g_jumpHoldWeapon.store(takeoff);
+							g_heavyJump.store(true);
+						}
+					}
 					if (!resumed) {
+						g_holdReleaseSent.store(false);
 						if (!g_holdStarted.load()) g_releasing.store(false);
 						g_releaseArmed.store(false);
 						g_holdStartTime = std::chrono::steady_clock::now();
@@ -4528,8 +4552,13 @@ namespace VPC::DualMounted
 			if (ground && g_lhHoldStage == 0 && (!FollowUpWindow(pc, true) ||
 				(q.recovery && pc->AsActorState()->GetAttackState() != RE::ATTACK_STATE_ENUM::kNone))) return;
 			const auto armPower = [&] {
+				if (!q.tried && !ground && (airCtrl || Offsets::InMidair(pc))) {
+					q.ground = false;
+					if (g_swings.armed && g_swings.armed != q.id) g_swings.Reset();
+				}
 				q.tried = true;
-				if (ground) g_swings.Arm(q.id, true, false, pc->AsActorState()->GetAttackState() == RE::ATTACK_STATE_ENUM::kNextAttack);
+				if (ground) g_swings.Arm(q.id, true, false, pc->AsActorState()->GetAttackState() == RE::ATTACK_STATE_ENUM::kNextAttack,
+					HeavyTakeoff(pc));
 			};
 			const bool chainAlt = q.chainAlt, offHand = q.offHand, alternateHold = q.alternateHold;
 			const bool alternate = q.alternate, dwVanillaSides = q.dwVanillaSides, unarmedBoth = q.unarmedBoth;
@@ -6871,16 +6900,27 @@ namespace VPC::DualMounted
 				if (st && st->GetAttackState() != RE::ATTACK_STATE_ENUM::kNone) s_attackSeen = now;
 				const bool noAttackInput = !g_attackButtons && !g_atkPending && !g_atkPower && !g_latkPending && !g_latkPower && g_tapRetry <= 0.0f;
 
+				if (g_powerReceipt.id && !g_heavyJump.load() && g_holdStarted.load() && HeavyTakeoff(pc)) BeginHeavyJump(pc);
 				if (const auto id = g_jumpHoldWeapon.load()) {
 					const auto* item = pc->GetEquippedObject(false);
 					const bool heavy = g_heavyJump.load();
 					const bool expired = !Offsets::InMidair(pc) && now - s_airSeen > std::chrono::milliseconds(115) &&
 						Movement::SecondsSinceJumpAsked() > 0.20f;
-					if (!item || item->GetFormID() != id || g_pressT0 > g_holdStartTime || !cfg.enabled ||
+					const bool invalid = !item || item->GetFormID() != id || g_pressT0 > g_holdStartTime || !cfg.enabled ||
 						(!heavy && (!cfg.holdRunSprint || !Movement::IsSprintHeld() || firstView)) ||
 						(heavy && (!HeavyJumpWeapon(pc) || !st || !st->IsWeaponDrawn() || st->IsStaggered() ||
 							st->IsSwimming() || pc->IsOnMount() || pc->IsDead() || pc->IsBlocking() || Dodge::IsDodging(pc))) ||
-						AttackCompat::HoldAside() || AttackCompat::AirAttackAside() || expired) {
+						AttackCompat::HoldAside() || AttackCompat::AirAttackAside();
+
+					if (!invalid && expired && heavy && !g_holdStarted.load() && st->GetAttackState() == RE::ATTACK_STATE_ENUM::kDraw &&
+						AttackCompat::SameHolds() && !PoseEngine::HoldReleaseActive()) {
+						const auto active = g_swings.Current();
+						if (active.id && active.id == g_lightCombo.id && active.raised && !active.swung) {
+							g_holdStarted.store(true);
+							if (cfg.logDiagnostics) logger::info("Heavy air: restored held swing {} at touchdown", active.id);
+						}
+					}
+					if (invalid || expired) {
 						g_jumpHoldWeapon.store(0);
 						g_heavyJump.store(false);
 					}
@@ -7449,11 +7489,15 @@ namespace VPC::DualMounted
 		}
 
 		MatchPowerRelease();
+		static SwingID s_released{};
+		if (g_releaseRequested && g_releaseFor == g_swings.armed) s_released = g_releaseFor;
+		if (s_released && s_released == g_swings.armed && g_holdStarted.load()) g_releaseRequested = true;
 		const bool inHoldState = g_holdStarted.load();
 		if (!inHoldState) {
 			g_releasing = false;
 		} else if (!g_releasing && (g_releaseRequested || g_holdUnwanted.load() || !g_attackButtons || !cfg.enabled || !cfg.holdAttack || Dodge::IsDodging(pc))) {
 			g_releasing = true;
+			s_released = g_swings.armed;
 			g_releaseElapsed = g_retryIn = 0.0f;
 			if (!g_holdUnwanted.load()) PoseEngine::RequestGraphCrossFade(pc->GetFormID(), 0.12f);
 		}
@@ -7468,8 +7512,10 @@ namespace VPC::DualMounted
 			} else if (g_retryIn <= 0.0f && (g_holdUnwanted.load() ||
 					   std::chrono::steady_clock::now() - g_holdStartTime >= std::chrono::milliseconds(
 						   static_cast<int>(400.0f / std::clamp(cfg.powerChargeSpeed, 1.0f, 3.0f))))) {
+				g_holdReleaseSent.store(true);
 				const bool left = pc->NotifyAnimationGraph("JLHA_ReleaseLeft");
 				const bool right = pc->NotifyAnimationGraph("JLHA_ReleaseRight");
+				if (!left && !right) g_holdReleaseSent.store(false);
 				if (cfg.logDiagnostics && g_heavyJump.load()) logger::info("Heavy air: release in air={} accepted={}", Offsets::InMidair(pc), left || right);
 				g_retryIn = 0.10f;
 			}

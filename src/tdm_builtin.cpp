@@ -4,6 +4,7 @@
 #include "player_step.h"
 #include "tdm_builtin.h"
 
+#include "beast_first_person.h"
 #include "config.h"
 #include "dodge_sneak.h"
 #include "dual_mounted.h"
@@ -714,9 +715,81 @@ namespace VPC::TDMBuiltin
 
 		bool HandleGamepadPOV(RE::ButtonEvent* ev);
 
+		bool ViewControl(RE::ButtonEvent* ev, const RE::BSFixedString& control)
+		{
+			const auto& name = ev->QUserEvent();
+			if (name == control) return true;
+			if ((name.c_str() && *name.c_str()) || !BeastFirstPerson::HeadViewReady()) return false;
+			const auto* map = RE::ControlMap::GetSingleton();
+			if (!map || Keys::KeyCode(*ev) == 0) return false;
+			const auto code = map->GetMappedKey(control, ev->GetDevice());
+			return code != 0xFFu && code == ev->GetIDCode();
+		}
+
+		struct HeadTap
+		{
+			int key{ -1 };
+			std::uint64_t at{};
+
+			bool Take(int code, bool down, bool up, float held, float limit, std::uint64_t now)
+			{
+				if (down) {
+					key = code;
+					at = now;
+				}
+				if (!up || code != key) return false;
+				key = -1;
+				return held >= 0.0f && held < limit && std::abs(static_cast<float>(now - at) * 0.001f - held) < 0.4f;
+			}
+		};
+		HeadTap g_headTap;
+
+		bool HeadZoom(bool in, bool down, bool shown, bool nearest)
+		{
+			if (!shown && !(in && nearest)) return false;
+			if (down && in != shown) BeastFirstPerson::ToggleHeadView();
+			return true;
+		}
+
+		bool HeadButton(RE::ButtonEvent* ev)
+		{
+			if (!ev || !BeastFirstPerson::HeadViewReady()) return false;
+			const auto* ue = RE::UserEvents::GetSingleton();
+			if (!ue) return false;
+			const bool pov = ViewControl(ev, ue->togglePOV);
+			const bool in = !pov && ViewControl(ev, ue->zoomIn);
+			if (!pov && !in && !ViewControl(ev, ue->zoomOut)) return false;
+			if (GetExternalMods().hasTDM && !GetExternalMods().UseBuiltinTDM()) {
+				if (pov && ev->GetDevice() == RE::INPUT_DEVICE::kGamepad) return false;
+				if (!pov && (!g_extTDM || g_extTDM->GetTargetLockState())) return false;
+			}
+			if (!GameplayKeysFree()) {
+				g_headTap = {};
+				return false;
+			}
+			const auto setting = [](const char* key, float fallback) {
+				auto* ini = RE::INISettingCollection::GetSingleton();
+				auto* v = ini ? ini->GetSetting(key) : nullptr;
+				const float value = v ? v->GetFloat() : fallback;
+				return std::isfinite(value) ? value : fallback;
+			};
+			if (pov) {
+				if (g_headTap.Take(Keys::KeyCode(*ev), ev->IsDown(), ev->Value() == 0.0f, ev->HeldDuration(),
+					setting("f1st3rdSwitchDelay:Camera", 0.25f), ::GetTickCount64())) BeastFirstPerson::ToggleHeadView();
+				return true;
+			}
+			const auto* map = RE::ControlMap::GetSingleton();
+			auto* cam = RE::PlayerCamera::GetSingleton();
+			if (!map || !map->IsWheelZoomControlsEnabled() || !cam || !cam->currentState || !cam->IsInThirdPerson()) return false;
+			if (ev->GetDevice() == RE::INPUT_DEVICE::kMouse && WheelBelongsToLock(GetConfig())) return true;
+			const auto* state = static_cast<const RE::ThirdPersonState*>(cam->currentState.get());
+			const bool nearest = std::min(state->targetZoomOffset, state->currentZoomOffset) <= setting("fMinCurrentZoom:Camera", -0.2f) + 0.02f;
+			return HeadZoom(in, ev->IsDown(), BeastFirstPerson::HeadViewWanted(), nearest);
+		}
+
 		void HookedThirdPersonButton(RE::PlayerInputHandler* self, RE::ButtonEvent* ev, RE::PlayerControlsData* data)
 		{
-			if (HandleGamepadPOV(ev) || HandleLockWheel(ev)) return;
+			if (HandleGamepadPOV(ev) || HandleLockWheel(ev) || HeadButton(ev)) return;
 			g_origThirdPersonButton(self, ev, data);
 		}
 
@@ -734,6 +807,10 @@ namespace VPC::TDMBuiltin
 			const auto* controls = RE::PlayerControls::GetSingleton();
 			const bool may = map && map->IsPOVSwitchControlsEnabled() && controls && !controls->data.povScriptMode && !controls->data.povBeastMode;
 			auto switchView = [cam, may] {
+				if (BeastFirstPerson::HeadViewReady()) {
+					if (GameplayKeysFree()) BeastFirstPerson::ToggleHeadView();
+					return;
+				}
 				if (!may) return;
 				if (cam->IsInFirstPerson()) cam->ForceThirdPerson();
 				else cam->ForceFirstPerson();
@@ -777,7 +854,7 @@ namespace VPC::TDMBuiltin
 			}
 			if (cfg.customKeys && cfg.padLock > 0) return false;
 			auto* ue = RE::UserEvents::GetSingleton();
-			return ue && ev->QUserEvent() == ue->togglePOV;
+			return ue && ViewControl(ev, ue->togglePOV);
 		}
 
 		bool HandleGamepadPOV(RE::ButtonEvent* ev)
@@ -797,8 +874,18 @@ namespace VPC::TDMBuiltin
 
 		void HookedTogglePOVButton(RE::PlayerInputHandler* self, RE::ButtonEvent* ev, RE::PlayerControlsData* data)
 		{
-			if (HandleGamepadPOV(ev)) return;
+			if (HandleGamepadPOV(ev) || HeadButton(ev)) return;
 			g_origTogglePOVButton(self, ev, data);
+		}
+
+		void HeadOnlyPOV(RE::PlayerInputHandler* self, RE::ButtonEvent* ev, RE::PlayerControlsData* data)
+		{
+			if (!HeadButton(ev)) g_origTogglePOVButton(self, ev, data);
+		}
+
+		void HeadOnlyThird(RE::PlayerInputHandler* self, RE::ButtonEvent* ev, RE::PlayerControlsData* data)
+		{
+			if (!HeadButton(ev)) g_origThirdPersonButton(self, ev, data);
 		}
 
 		void SteerProjectileTowardLock(RE::Projectile* proj, RE::NiPoint3& vel, std::int32_t aimType)
@@ -839,9 +926,15 @@ namespace VPC::TDMBuiltin
 			static LockKeyInputSink* GetSingleton() { static LockKeyInputSink s; return &s; }
 			RE::BSEventNotifyControl ProcessEvent(RE::InputEvent* const* a_ev, RE::BSTEventSource<RE::InputEvent*>*) override
 			{
-				if (!a_ev || !*a_ev || !GetConfig().enabled || !GetConfig().targetLockEnabled) return RE::BSEventNotifyControl::kContinue;
+				if (!a_ev || !*a_ev || !GetConfig().enabled) return RE::BSEventNotifyControl::kContinue;
+				const bool builtin = GetExternalMods().UseBuiltinTDM();
+				const auto* controls = BeastFirstPerson::HeadViewReady() ? RE::PlayerControls::GetSingleton() : nullptr;
+				const bool head = controls && (builtin || controls->data.povBeastMode);
+				const bool lock = GetConfig().targetLockEnabled && builtin;
+				if (!head && !lock) return RE::BSEventNotifyControl::kContinue;
 				auto* ui = RE::UI::GetSingleton();
 				if (ui && ui->GameIsPaused()) {
+					g_headTap = {};
 					g_zoomModHeld.store(false);
 					return RE::BSEventNotifyControl::kContinue;
 				}
@@ -850,6 +943,9 @@ namespace VPC::TDMBuiltin
 				for (auto* ev = *a_ev; ev; ev = ev->next) {
 					auto* btn = ev->AsButtonEvent();
 					if (!btn) continue;
+
+					if (head && !HandleGamepadPOV(btn) && !HandleLockWheel(btn)) HeadButton(btn);
+					if (!lock) continue;
 					const int code = Keys::KeyCode(*btn);
 					if (code == 0) continue;
 					if (cfg.customKeys && cfg.keyZoomModifier > 0 && code == cfg.keyZoomModifier) g_zoomModHeld.store(btn->Value() > 0.0f);
@@ -1110,13 +1206,21 @@ namespace VPC::TDMBuiltin
 
 	void RegisterInput()
 	{
-		if (!GetExternalMods().UseBuiltinTDM()) return;
+		if (!GetExternalMods().UseBuiltinTDM() && REL::Module::IsVR()) return;
 		if (auto* im = RE::BSInputDeviceManager::GetSingleton()) {
 			im->AddEventSink(LockKeyInputSink::GetSingleton());
 		}
 	}
 
-	void OnDataLoaded() {}
+	void OnDataLoaded()
+	{
+		if (REL::Module::IsVR() || GetExternalMods().UseBuiltinTDM() || g_origThirdPersonButton || g_origTogglePOVButton) return;
+
+		REL::Relocation<std::uintptr_t> pov{ RE::VTABLE_TogglePOVHandler[0] };
+		REL::Relocation<std::uintptr_t> third{ RE::VTABLE_ThirdPersonState[1] };
+		g_origTogglePOVButton = reinterpret_cast<FnProcessButton>(pov.write_vfunc(InputSlot(0x04), &HeadOnlyPOV));
+		g_origThirdPersonButton = reinterpret_cast<FnProcessButton>(third.write_vfunc(InputSlot(0x04), &HeadOnlyThird));
+	}
 
 	namespace
 	{
