@@ -86,8 +86,8 @@ namespace VPC
 		bool cameraMovement{ true };
 		bool keepFirstPerson{ false };
 		bool smoothTransitions{ true };
-		bool vampireLordFirstPerson{ false };
-		bool werewolfFirstPerson{ false };
+		bool vampireLordFirstPerson{ true };
+		bool werewolfFirstPerson{ true };
 		bool beastHeadCamera{ false };
 		bool beastFirstPersonDraw{ true };
 		bool sosNPC{ true };
@@ -292,8 +292,8 @@ namespace VPC
 		bool mountedLeftHand{ true };
 		bool mountedBlock{ true };
 		float mountedAttackSpeedMult{ 1.35f };
-		float mountedOneHandSpeed{ 0.93f };
-		bool mountedFirstPerson{ false };
+		float mountedOneHandSpeed{ 0.865f };
+		bool mountedFirstPerson{ true };
 		bool mountedStartFirstPerson{ true };
 		float mountedViewBob{ 35.0f };
 		float mountedEyeForward{ 5.0f };

@@ -26,7 +26,7 @@ namespace VPC::DualMounted
 
 	void SaddleGuard(RE::PlayerCharacter* a_pc, bool a_up);
 	void StopSaddleBlow(RE::PlayerCharacter* a_pc);
-	bool SaddleStrike(bool a_down, float a_held, RE::INPUT_DEVICE a_device, std::uint32_t a_code);
+	bool SaddleStrike(bool a_left, bool a_down, float a_held, RE::INPUT_DEVICE a_device, std::uint32_t a_code);
 	bool BlockReleaseKept();
 	bool IsHoldingAttack();
 	bool IsChargingMelee(RE::PlayerCharacter* a_pc);

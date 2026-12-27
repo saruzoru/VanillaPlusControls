@@ -7,9 +7,8 @@
 namespace VPC::MountedBlock
 {
 	void Install();
-	bool OnButton(RE::PlayerCharacter* pc, const RE::ButtonEvent* ev, bool right, bool left);
+	bool OnButton(RE::PlayerCharacter* pc, const RE::ButtonEvent* ev, bool left);
 	bool OnKey(RE::PlayerCharacter* pc, bool down);
-	void PassedBy(const RE::ButtonEvent& ev);
 	bool HasPress();
 	void Update(float dt);
 	void OnGamePaused();

@@ -19,20 +19,45 @@ namespace VPC::MountedBlock
 	namespace
 	{
 		constexpr float kSilent = 0.25f;
+		constexpr float kTogether = 0.12f;
+		constexpr float kRolled = 0.12f;
+		constexpr float kBrushed = 0.10f;
+		constexpr float kFound = 0.20f;
 		constexpr float kBroken = 1.3f;
 		constexpr float kDrawFor = 3.5f;
 
+		struct Button
+		{
+			bool down{ false };
+			bool seen{ false };
+			bool found{ false };
+			bool game{ true };
+			bool keep{ false };
+			bool struck{ false };
+			bool refused{ false };
+			bool late{ false };
+			float age{ 0.0f }, held{ 0.0f }, silent{ 0.0f }, wait{ 0.0f };
+			RE::INPUT_DEVICE device{};
+			std::uint32_t code{ 0 };
+		};
 		struct Data
 		{
 			Press press;
 			Strike strike;
 			RE::INPUT_DEVICE device{};
 			std::uint32_t code{ 0 };
-			bool mine{ false }, theirs{ false };
-			struct { bool down{ false }, swallow{ false }; float silent{ 0.0f }; } attack[2];
+			Button button[2];
+			bool both{ false };
+			bool fresh{ false };
+			bool ended{ false };
+			float bothFor{ 0.0f };
+			int rolls{ 0 };
+			float rollFor{ 0.0f };
 			float attackFor{ 1.0f };
-			float blockSilent{ 0.0f };
-			bool lapsed{ false };
+			float owed{ 0.0f };
+			bool blow{ false }, winds{ false };
+			float calm{ 1.0f };
+			int calmFrames{ 9 };
 			bool key{ false };
 			bool draw{ false };
 			float drawFor{ 0.0f }, askIn{ 0.0f };
@@ -102,16 +127,15 @@ namespace VPC::MountedBlock
 			return st && st->GetSitSleepState() == RE::SIT_SLEEP_STATE::kIsSitting;
 		}
 
-		bool Takes(RE::PlayerCharacter* pc, RE::INPUT_DEVICE device)
+		bool Takes(RE::PlayerCharacter* pc)
 		{
 			if (!On() || !Rides(pc)) return false;
 			const auto hands = HandsOf(pc);
-			return hands.arm >= 0 && hands.button && !CustomKeys::Set(CustomKeys::Action::kBlock, device);
+			return hands.arm >= 0 && hands.button;
 		}
 
 		const char* Obstacle(RE::PlayerCharacter* pc)
 		{
-			if (!On()) return "off";
 			if (!Rides(pc)) return "no horse";
 			const auto* st = pc->AsActorState();
 			if (st->IsBleedingOut() || st->GetKnockState() != RE::KNOCK_STATE_ENUM::kNormal) return "down";
@@ -139,6 +163,13 @@ namespace VPC::MountedBlock
 			bool attacking = false;
 			pc->GetGraphVariableBool("IsAttacking", attacking);
 			return attacking || pc->AsActorState()->GetAttackState() != RE::ATTACK_STATE_ENUM::kNone;
+		}
+
+		bool Keeps(const RE::PlayerCharacter* pc)
+		{
+			const auto* right = pc->GetEquippedObject(false);
+			const auto* weapon = right ? right->As<RE::TESObjectWEAP>() : nullptr;
+			return GetConfig().holdAttack && !(weapon && (weapon->IsBow() || weapon->IsCrossbow()));
 		}
 
 		void Raise(Data& s, RE::PlayerCharacter* pc, const Hands& hands)
@@ -213,7 +244,7 @@ namespace VPC::MountedBlock
 		void Draw(Data& s, RE::PlayerCharacter* pc, float dt, bool can)
 		{
 			if (!s.draw) return;
-			if (!can || Drawn(pc) || !(s.key || s.press.Ours()) || (s.drawFor += dt) > kDrawFor) {
+			if (!can || Drawn(pc) || !(s.key || s.both) || (s.drawFor += dt) > kDrawFor) {
 				s.draw = false;
 				return;
 			}
@@ -227,6 +258,73 @@ namespace VPC::MountedBlock
 			s.draw = !Drawn(pc);
 			s.drawFor = s.askIn = 0.0f;
 		}
+
+		void Together(Data& s, const RE::PlayerCharacter* pc, bool fresh)
+		{
+			s.both = true;
+			s.fresh = fresh;
+			s.ended = false;
+			s.bothFor = 0.0f;
+			s.rolls = 0;
+			for (auto& b : s.button) b.keep = true;
+			AskToDraw(s, pc);
+		}
+
+		void EndStrike(Data& s)
+		{
+			const int side = s.strike.Side();
+			if (s.strike.LetGo()) DualMounted::SaddleStrike(side == 1, false, s.strike.Held(), s.device, s.code);
+			for (auto& b : s.button) {
+				if (!std::exchange(b.late, false)) continue;
+				b.struck = false;
+				b.refused = true;
+				b.wait = 0.1f;
+			}
+		}
+
+		void Late(Data& s, float dt, bool free, bool strikes)
+		{
+			if (!s.strike.Busy() && free && strikes) {
+				for (int i = 0; i < 2; ++i) {
+					auto& b = s.button[i];
+					if (!b.down || !b.seen || b.keep || b.struck || s.button[1 - i].down || (b.wait -= dt) > 0.0f) continue;
+					if (!b.refused && (b.age < 0.25f || s.calm < 0.2f)) continue;
+					if (b.game) DualMounted::SaddleStrike(i == 1, false, b.age, b.device, b.code);
+					b.game = b.refused = false;
+					b.late = true;
+					s.device = b.device;
+					s.code = b.code;
+					s.strike.Ask(i);
+					break;
+				}
+			}
+			const int side = s.strike.Side();
+			auto& mine = s.button[side];
+			const bool held = mine.late && mine.down;
+			if (held && s.strike.Down() && !mine.struck && s.strike.Time() > 0.4f) {
+				s.strike.LetGo();
+				DualMounted::SaddleStrike(side == 1, false, s.strike.Held(), s.device, s.code);
+				mine.late = false;
+				mine.wait = 0.2f;
+				return;
+			}
+			switch (s.strike.Step(dt, free, held)) {
+			case Strike::Do::kPress:
+				if (DualMounted::SaddleStrike(side == 1, true, 0.0f, s.device, s.code)) {
+					DualMounted::SaddleStrike(side == 1, true, Strike::kHeld, s.device, s.code);
+					if (Logs(s)) logger::info("Mounted attack: {} button, {}, the blow after the last one", side ? "Block" : "Attack", held ? "still held" : "a short press");
+				}
+				break;
+			case Strike::Do::kHold:
+				DualMounted::SaddleStrike(side == 1, true, s.strike.Held(), s.device, s.code);
+				break;
+			case Strike::Do::kLetGo:
+				DualMounted::SaddleStrike(side == 1, false, s.strike.Held(), s.device, s.code);
+				break;
+			default:
+				break;
+			}
+		}
 	}
 
 	void Install()
@@ -237,77 +335,93 @@ namespace VPC::MountedBlock
 		g_origPopulate = Offsets::InstallVerifiedCall("HitPopulate", deal.address() + REL::Relocate(0x1B7, 0x1C6, 0x1B7), populate.address(), &HookedPopulate);
 	}
 
-	bool OnButton(RE::PlayerCharacter* pc, const RE::ButtonEvent* ev, bool right, bool left)
+	bool OnButton(RE::PlayerCharacter* pc, const RE::ButtonEvent* ev, bool left)
 	{
 		auto& s = S();
-		if (!pc || !ev || right == left) return false;
-		const bool up = Keys::LetGo(*ev);
-		if (right) {
-			const auto* names = RE::UserEvents::GetSingleton();
-			auto& a = s.attack[names && ev->QUserEvent() == names->leftAttack ? 1 : 0];
-			a.silent = 0.0f;
-			if (ev->IsDown()) {
-				a.down = true;
-				a.swallow = false;
-				s.attackFor = 0.0f;
-				s.press.Attack();
-				Lower(s, pc, "a blow");
-				return false;
-			}
-			const bool back = !a.down && !up && !a.swallow;
-			a.down = !up;
-			if (up) a.swallow = false;
-			if (back) s.press.Attack();
-			return a.swallow;
-		}
-
-		if (std::exchange(s.blockSilent, 0.0f) > kSilent) s.lapsed = true;
+		if (!pc || !ev || REL::Module::IsVR()) return false;
+		const int i = left ? 1 : 0;
+		auto &a = s.button[i], &other = s.button[1 - i];
 		if (ev->IsDown()) {
-			if (s.mine) s.press.Reset();
-			s.lapsed = false;
-			s.mine = Takes(pc, ev->GetDevice());
-			s.theirs = !s.mine;
-			if (!s.mine) return false;
-			s.device = ev->GetDevice();
-			s.code = ev->GetIDCode();
-			s.press.Down();
-			AskToDraw(s, pc);
-			return true;
-		}
-		if (s.mine && !s.press.Ours() && !Rides(pc)) s.mine = false;
-		if (s.theirs && s.lapsed && !up && Takes(pc, ev->GetDevice())) {
-			DualMounted::SaddleStrike(false, ev->HeldDuration(), ev->GetDevice(), ev->GetIDCode());
-			s.theirs = false;
-		}
-		if (s.theirs) {
-			if (up) s.theirs = false;
+			if (a.late) EndStrike(s);
+			if (s.rolls) s.rolls = 0;
+			a = {};
+			if (!Rides(pc)) return false;
+			a.down = a.seen = true;
+			a.device = ev->GetDevice();
+			a.code = ev->GetIDCode();
+			if (other.down && other.seen && Takes(pc)) {
+				a.game = false;
+				a.refused = true;
+				if (other.keep || other.age <= kTogether) {
+					Together(s, pc, !other.keep);
+				} else {
+					s.rolls = 1 + i;
+					s.rollFor = 0.0f;
+				}
+				return true;
+			}
+			if (s.strike.Down()) {
+				a.game = false;
+				a.refused = true;
+				return true;
+			}
+			s.strike.Drop();
+			a.refused = Blow(pc);
+			s.attackFor = 0.0f;
+			s.press.Attack();
+			Lower(s, pc, "a blow");
 			return false;
 		}
-		if (up) {
-			const bool tap = s.press.Up(GetConfig().dualWieldBlockDelay);
-			if (tap && !s.draw && !Obstacle(pc)) s.strike.Ask();
-			return std::exchange(s.mine, false);
+		a.silent = 0.0f;
+		if (Keys::LetGo(*ev)) {
+			const auto was = std::exchange(a, Button{});
+			s.rolls = 0;
+			if (s.both || was.game) Lower(s, pc, "let go");
+			if (std::exchange(s.both, false)) {
+				if ((s.fresh || other.age < was.age) && s.bothFor < kBrushed && other.down) {
+					other.keep = false;
+					if (s.ended || !other.struck) {
+						other.struck = false;
+						other.refused = true;
+					}
+				}
+			}
+			if (was.late) return true;
+			if (was.down && was.game && !was.keep && !was.struck && !was.refused) {
+				const auto held = HandsOf(pc).held;
+				if (was.held >= 0.05f || held == Held::kShield || held == Held::kTorch) s.owed = 0.15f;
+			}
+			const bool follows = was.game && left && FollowUps();
+			const bool lost = was.down && !was.keep && !was.struck && was.refused && !follows;
+			if (follows && was.down && !was.keep && !was.struck && was.refused) s.owed = 1.5f;
+			if (lost && Rides(pc) && Keeps(pc)) {
+				s.device = was.device;
+				s.code = was.code;
+				s.strike.Ask(i);
+			}
+			return !was.game;
 		}
-		if (s.mine && !pc->IsOnMount()) {
-			Lower(s, pc, "off the horse");
-			s.press.Reset();
-			s.mine = s.lapsed = false;
-			s.theirs = true;
-			return false;
+		if (!Rides(pc)) return !a.game || a.keep;
+		if (a.down && !a.seen && ev->HeldDuration() + 0.1f < a.age) {
+			if (a.late) EndStrike(s);
+			a = {};
 		}
-		if (!s.mine) {
-			if (!Takes(pc, ev->GetDevice())) return false;
-			s.mine = true;
-			s.device = ev->GetDevice();
-			s.code = ev->GetIDCode();
+		if (!a.down) {
+			const bool game = a.game, keep = a.keep;
+			a = {};
+			a.game = game;
+			a.keep = keep;
+			a.down = a.struck = true;
+			a.device = ev->GetDevice();
+			a.code = ev->GetIDCode();
 		}
-		if (s.press.Ours()) s.press.Seen();
-		else if (ev->HeldDuration() >= GetConfig().dualWieldBlockDelay) {
-			s.press.Found();
-			AskToDraw(s, pc);
-			for (const auto& a : s.attack) if (a.down && !a.swallow) s.press.Attack();
+		if (!std::exchange(a.seen, true)) a.found = true;
+		a.held = ev->HeldDuration();
+		if (a.found && other.found && other.down && other.seen && !s.both && !s.rolls && std::min(a.held, other.held) >= kFound && Takes(pc)) {
+			if (a.late || other.late) EndStrike(s);
+			Together(s, pc, false);
 		}
-		return true;
+		return !a.game || a.keep;
 	}
 
 	bool OnKey(RE::PlayerCharacter* pc, bool down)
@@ -319,15 +433,7 @@ namespace VPC::MountedBlock
 		return here;
 	}
 
-	void PassedBy(const RE::ButtonEvent& ev)
-	{
-		auto& s = S();
-		s.mine = s.lapsed = false;
-		s.theirs = !Keys::LetGo(ev);
-		s.blockSilent = 0.0f;
-	}
-
-	bool HasPress() { return S().mine; }
+	bool HasPress() { return S().button[1].down; }
 
 	void Update(float dt)
 	{
@@ -335,58 +441,88 @@ namespace VPC::MountedBlock
 		auto* pc = RE::PlayerCharacter::GetSingleton();
 		if (!pc) return;
 		const float step = std::clamp(dt, 0.0f, 0.05f);
-		if (DualMounted::BlockReleaseKept()) s.press.Seen();
-		for (auto& a : s.attack) {
-			if (a.down && (a.silent += step) > kSilent) a.down = a.swallow = false;
+		if (DualMounted::BlockReleaseKept()) s.button[1].silent = 0.0f;
+		for (auto& b : s.button) {
+			if (!b.down) continue;
+			b.age += dt;
+			if ((b.silent += step) <= kSilent) continue;
+			if (b.late) {
+				EndStrike(s);
+			} else if (std::exchange(b.game, false)) {
+				Lower(s, pc, "let go");
+				DualMounted::SaddleStrike(&b == &s.button[1], false, b.held, b.device, b.code);
+			}
+			b.down = s.both = false;
+			s.rolls = 0;
 		}
 		s.broken = g_broke.exchange(false) ? kBroken : std::max(0.0f, s.broken - step);
 		s.upFor += dt;
 		s.attackFor = std::min(1.0f, s.attackFor + step);
-		s.blockSilent += step;
 		const char* no = Obstacle(pc);
-		if (no && !s.raised && !s.press.Ours() && !s.key && !s.strike.Busy()) {
+		if (no && !s.raised && !s.both && !s.key && !s.strike.Busy()) {
+			s.blow = s.winds = false;
 			g_guard.store(0);
 			return;
 		}
 		const auto hands = HandsOf(pc);
+		if (s.rolls && (s.rollFor += step) >= kRolled) {
+			if (Takes(pc)) Together(s, pc, false);
+			s.rolls = 0;
+		}
+		if (s.both && !Rides(pc)) s.both = false;
+		s.bothFor += step;
 		Draw(s, pc, dt, !no && hands.arm >= 0);
 
 		Frame f;
 		f.dt = dt;
-		f.delay = GetConfig().dualWieldBlockDelay;
-		f.can = !no && hands.arm >= 0 && s.broken <= 0.0f && s.attackFor >= 0.1f && Drawn(pc);
+		f.can = !no && On() && hands.arm >= 0 && s.broken <= 0.0f && s.attackFor >= 0.1f && Drawn(pc);
 		f.blow = Blow(pc);
-		f.cast = MountedCasting::Casts();
-		f.breaks = GetConfig().attackCancelWithBlock;
-		f.key = s.key;
-		for (const auto& a : s.attack) f.attack = f.attack || (a.down && !a.swallow);
-		const Order order = s.press.Step(f);
-		if (order.stop) DualMounted::StopSaddleBlow(pc);
-		if (order.guard) {
-			for (auto& a : s.attack) a.swallow = a.down;
+		const bool winds = pc->AsActorState()->GetAttackState() == RE::ATTACK_STATE_ENUM::kDraw;
+		f.started = (f.blow && !std::exchange(s.blow, f.blow)) || (winds && !s.winds);
+		s.blow = f.blow;
+		s.winds = winds;
+		if (!f.blow && s.calm <= 0.0f) {
+			for (auto& b : s.button) {
+				if (!b.down || b.keep || !b.struck || !(b.game || b.late)) continue;
+				b.struck = false;
+				b.refused = true;
+				b.wait = 0.1f;
+			}
+		}
+		s.calm = f.blow ? 0.0f : std::min(1.0f, s.calm + step);
+		s.calmFrames = f.blow ? 0 : std::min(9, s.calmFrames + 1);
+		if (f.started) {
 			s.strike.Drop();
+			const bool theirs = std::exchange(s.owed, 0.0f) > 0.0f && !s.strike.Down();
+			for (auto& b : s.button) {
+				if (!b.down || b.keep || b.struck || !(b.game || b.late)) continue;
+				(theirs ? b.refused : b.struck) = true;
+			}
+		}
+		s.owed = std::max(0.0f, (s.calm < 0.2f ? s.owed : std::min(s.owed, 0.15f)) - step);
+		f.cast = MountedCasting::Casts();
+		f.breaks = GetConfig().attackCancelWithBlock || (s.both && winds);
+		f.key = s.key;
+		f.both = s.both;
+		for (const auto& b : s.button) f.attack = f.attack || (b.down && !b.keep && (b.game || b.late));
+		const Order order = s.press.Step(f);
+		if (order.stop) {
+			DualMounted::StopSaddleBlow(pc);
+			s.ended = true;
+		}
+		if (order.guard) {
+			if (s.strike.Down()) EndStrike(s);
+			s.strike.Drop();
+			for (auto& b : s.button) b.keep = b.keep || b.down;
 			Raise(s, pc, hands);
 		} else {
 			Lower(s, pc, no ? no : !f.can ? "hands not ready" : f.cast ? "a spell" : f.blow ? "a blow" : "let go");
 		}
 		Sprint(s, pc, !no);
 
-		switch (s.strike.Step(dt, f.can && (!f.blow || FollowUps()) && !f.cast && !order.guard && s.attackFor >= 0.15f)) {
-		case Strike::Do::kPress:
-			if (DualMounted::SaddleStrike(true, 0.0f, s.device, s.code)) {
-				DualMounted::SaddleStrike(true, Strike::kHeld, s.device, s.code);
-				if (Logs(s)) logger::info("Mounted block: a short press, the blow to the left");
-			}
-			break;
-		case Strike::Do::kHold:
-			DualMounted::SaddleStrike(true, s.strike.Held(), s.device, s.code);
-			break;
-		case Strike::Do::kLetGo:
-			DualMounted::SaddleStrike(false, s.strike.Held(), s.device, s.code);
-			break;
-		default:
-			break;
-		}
+		if (no && s.strike.Busy()) EndStrike(s);
+		const bool free = !no && Drawn(pc) && !f.blow && !f.cast && !order.guard && !s.both && s.broken <= 0.0f && s.calm >= 0.05f && s.calmFrames >= 2;
+		Late(s, step, free, Keeps(pc));
 		if (no && std::string_view(no) != "stagger") g_guard.store(0);
 		else Publish(pc, hands, order.guard, f.blow || f.cast || s.press.Yields());
 	}
@@ -396,9 +532,12 @@ namespace VPC::MountedBlock
 		auto& s = S();
 		if (auto* pc = RE::PlayerCharacter::GetSingleton()) Lower(s, pc, "menu");
 		s.press.Reset();
-		s.lapsed = true;
-		for (auto& a : s.attack) a.down = false;
-		s.key = s.draw = false;
+		s.both = s.key = s.draw = false;
+		s.rolls = 0;
+		for (auto& b : s.button) {
+			b.seen = false;
+			b.silent = 0.0f;
+		}
 	}
 
 	void Stop()
@@ -407,13 +546,10 @@ namespace VPC::MountedBlock
 		auto* pc = RE::PlayerCharacter::GetSingleton();
 		if (!pc) return;
 		Lower(s, pc, "switched off");
-		if (s.strike.LetGo()) DualMounted::SaddleStrike(false, s.strike.Held(), s.device, s.code);
+		EndStrike(s);
 		const int logs = s.logs;
-		const bool mine = s.mine, theirs = s.theirs;
 		s = {};
 		s.logs = logs;
-		s.mine = mine;
-		s.theirs = theirs;
 		g_guard.store(0);
 	}
 

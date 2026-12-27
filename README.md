@@ -4,9 +4,9 @@ SKSE plugin for movement, dodging, target lock, melee combat, riding, swimming a
 
 [Download the complete mod](https://github.com/saruzoru/VanillaPlusControls/releases/latest). The source tree contains the plugin code and build tools.
 
-Grip switching and first-person views for horseback, Vampire Lord and werewolf are experimental. Each defaults to off. Werebears use the werewolf setting. On horseback the camera follows the rider's eyes while Skyrim runs the usual third-person controls and animations. In F1 under Riding & forms, adjust Rider camera forward to move the viewpoint. The default is 5. Head turn limit sets how far you can look to each side. The default is 90. While the horse moves it is never more than 90.
+Grip switching is experimental and defaults to off. First-person views for horseback, Vampire Lord and werewolf are on by default. Werebears use the werewolf setting. On horseback the camera follows the rider's eyes while Skyrim runs the usual third-person controls and animations. In F1 under Riding & forms, adjust Rider camera forward to move the viewpoint. The default is 5. Head turn limit sets how far you can look to each side. The default is 90. While the horse moves it is never more than 90.
 
-Hold Block on a horse to guard with a shield, torch or melee weapon. A short press strikes to the left. The other hand holds the reins.
+On a horse Attack strikes to the right and Block to the left. Hold one to charge the blow, also when you press it during the blow before. Hold both together to guard with a shield, torch or melee weapon. The other hand holds the reins.
 
 Enable Beast head camera and choose werewolf or Vampire Lord to keep third-person animations and controls. Use the view key or zoom in. Turn the option off for the usual first-person view. The head camera follows the animated head after transformation. Replacer heads may place the eyes differently.
 

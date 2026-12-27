@@ -4839,7 +4839,6 @@ namespace VPC::DualMounted
 			const auto& cfg = GetConfig();
 			auto* pc = RE::PlayerCharacter::GetSingleton();
 			if (!cfg.enabled || !pc || !ev) {
-				if (const auto* names = RE::UserEvents::GetSingleton(); !cfg.enabled && ev && names && ev->QUserEvent() == names->leftAttack) MountedBlock::PassedBy(*ev);
 				if (!cfg.enabled && BeastAttack::HandBack(self, ev, data, pc, [](RE::PlayerInputHandler* s, RE::ButtonEvent* e, RE::PlayerControlsData* d, RE::PlayerCharacter*) { g_origAttackBlockProcess(s, e, d); })) return;
 				g_origAttackBlockProcess(self, ev, data);
 				return;
@@ -4942,10 +4941,7 @@ namespace VPC::DualMounted
 			bool isRightAtk = us && ue == us->rightAttack;
 			const bool offHand = isLeftAtk && g_offHand && g_made != Made::kKey;
 			if ((isRightAtk || isLeftAtk) && MountedCasting::OnButton(pc, ev, isRightAtk, isLeftAtk)) return;
-			if (isRightAtk || isLeftAtk) {
-				const bool strikes = isRightAtk || g_made == Made::kKey || keyGuards;
-				if (MountedBlock::OnButton(pc, ev, strikes, !strikes)) return;
-			}
+			if ((isRightAtk || isLeftAtk) && MountedBlock::OnButton(pc, ev, isLeftAtk)) return;
 
 			const bool dwVanillaSides = (cfg.dualWieldButtons == 0 || cfg.dualWieldButtons == 2 || keyGuards || g_made == Made::kKey) && CanDualWieldWeaponsNow(pc);
 
@@ -5713,9 +5709,9 @@ namespace VPC::DualMounted
 		if (GetConfig().logDiagnostics && s_logs++ < 60) logger::info("Mounted block: a blow ends for the guard (attack state {}, attackStop accepted={})", was, stop);
 	}
 
-	bool SaddleStrike(bool a_down, float a_held, RE::INPUT_DEVICE a_device, std::uint32_t a_code)
+	bool SaddleStrike(bool a_left, bool a_down, float a_held, RE::INPUT_DEVICE a_device, std::uint32_t a_code)
 	{
-		return SendButton(true, a_down, a_held, a_device, a_code, Made::kTap, true);
+		return SendButton(a_left, a_down, a_held, a_device, a_code, Made::kTap, true);
 	}
 
 	bool BlockReleaseKept() { return g_blkRelease.pending; }
