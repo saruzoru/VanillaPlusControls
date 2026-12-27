@@ -151,9 +151,9 @@ namespace VPC::CustomKeys
 		if (!a_pc) return;
 		const auto& of = [&](Action a) -> const Now& { return now[static_cast<int>(a)]; };
 		DualMounted::BlockKey(a_pc, of(Action::kBlock).down, of(Action::kBlock).device, of(Action::kBlock).id);
+		if (of(Action::kGrip).pressed) Grip::PressKey(a_pc, of(Action::kGrip).device, of(Action::kGrip).id);
 		DualMounted::AttackKey(a_pc, false, of(Action::kPowerAttack).down, of(Action::kPowerAttack).device, of(Action::kPowerAttack).id);
 		DualMounted::AttackKey(a_pc, true, of(Action::kBothAttack).down, of(Action::kBothAttack).device, of(Action::kBothAttack).id);
-		if (of(Action::kGrip).pressed) Grip::PressKey(a_pc, of(Action::kGrip).device, of(Action::kGrip).id);
 		if (of(Action::kSlide).pressed) Dodge::PressSlideKey(of(Action::kSlide).device, of(Action::kSlide).id);
 		Water::SwimKeys(of(Action::kSwimUp).down, of(Action::kSwimDown).down);
 	}

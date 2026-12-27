@@ -89,6 +89,7 @@ namespace VPC::Grip
 		struct Settle
 		{
 			bool on{ false };
+			bool melee{ false };
 			bool two{ false };
 			bool sawEquip{ false };
 			bool forced{ false };
@@ -130,6 +131,7 @@ namespace VPC::Grip
 			bool own{ false };
 			bool afterSwing{ false };
 			bool meleeTap{ false };
+			RE::FormID melee{};
 			bool two{ false }, fists{ false };
 			float duration{ 0.0f }, swingTime{ 0.0f }, recovery{ 0.0f }, age{ 0.0f };
 			std::array<RE::FormID, 2> hands{};
@@ -795,11 +797,15 @@ namespace VPC::Grip
 			++s.frames;
 			const bool types = (s.right < 0 || GraphInt(a_pc, "iRightHandType") == s.right) && (s.left < 0 || GraphInt(a_pc, "iLeftHandType") == s.left);
 			const bool equipping = GraphBool(a_pc, "IsEquipping");
+			if (SwingActive(a_pc)) {
+				s.on = false;
+				return;
+			}
 			if (equipping) {
 				s.sawEquip = true;
 				s.calm = 0;
 				if (types && s.outs < 40) {
-					const bool moving = s.t < 0.40f && s.outs < 30 && GraphInt(a_pc, "iSyncIdleLocomotion") > 0 &&
+					const bool moving = s.t < 0.40f && s.outs < 30 && (GraphInt(a_pc, "iSyncIdleLocomotion") > 0 || IsActorMoving(a_pc->AsActorState())) &&
 						!a_pc->AsActorState()->IsSprinting() && !Offsets::InMidair(a_pc);
 					++s.outs;
 					a_pc->NotifyAnimationGraph(moving ? "WeapEquip_OutMoving" : "WeapEquip_Out");
@@ -808,7 +814,13 @@ namespace VPC::Grip
 			} else if (types) {
 				++s.calm;
 				if (!s.sawEquip && !s.forced && s.calm >= 4 && ((s.right > 0 && s.right < 9) || (s.left > 0 && s.left < 9))) {
-					if (SwingActive(a_pc) || Barred(a_pc) || NotNow(a_pc, false, true)) {
+					const auto state = a_pc->AsActorState()->GetWeaponState();
+					if ((state == RE::WEAPON_STATE::kDrawing || state == RE::WEAPON_STATE::kWantToDraw) &&
+						!Barred(a_pc) && !GraphBool(a_pc, "IsUnequipping")) {
+						EndSettle(a_pc, true);
+						return;
+					}
+					if (Barred(a_pc) || NotNow(a_pc, false, true)) {
 						s.on = false;
 						return;
 					}
@@ -1225,6 +1237,16 @@ namespace VPC::Grip
 			LogPress(a_pc, a_key, std::format("{}, passed on to the game (weapon state was {})", a_how, was));
 		}
 
+		RE::FormID MeleeWeapon(RE::PlayerCharacter* pc)
+		{
+			if (IsTwoHanded()) {
+				const auto* w = Original(pc->GetEquippedObject(false));
+				return w && !IsStaffMelee() ? w->GetFormID() : 0;
+			}
+			Hand hand{};
+			return !g_fists && SingleWeapon(pc, hand) && !hand.weapon->IsStaff() ? hand.weapon->GetFormID() : 0;
+		}
+
 		bool TryHold(RE::PlayerCharacter* a_pc, Key& a_key)
 		{
 			const char* why = Barred(a_pc);
@@ -1247,6 +1269,11 @@ namespace VPC::Grip
 				a_key.why = "turned down, see the line before";
 				a_key.say = g_noSwap ? g_noSwap : "this weapon stays in one hand";
 				return true;
+			}
+			if (a_key.melee && g_settle.on && two != IsTwoHanded() && g_settle.hands == HeldForms(a_pc) &&
+				a_key.melee == MeleeWeapon(a_pc)) {
+				g_settle.melee = true;
+				DualMounted::RebindGrip(a_key.hands, g_settle.hands, !IsTwoHanded() && g_settle.hands[1] == a_key.melee);
 			}
 			a_key.why = a_key.say = nullptr;
 			return true;
@@ -1278,7 +1305,8 @@ namespace VPC::Grip
 				LogPress(a_pc, k, "already queued");
 				return;
 			}
-			NoteGrip(k, k.afterSwing ? "Queued until the attack ends" : g_settle.on ? "Queued until the weapon is ready" : "Queued");
+			k.melee = MeleeWeapon(a_pc);
+			NoteGrip(k, k.melee ? "Grip selected for next attack" : k.afterSwing ? "Queued until the attack ends" : g_settle.on ? "Queued until the weapon is ready" : "Queued");
 			g_request = k;
 			g_request.handler = nullptr;
 		}
@@ -1329,7 +1357,7 @@ namespace VPC::Grip
 				if (pending.why) Tell(pending);
 			} else {
 				const bool stillHeld = k.down && k.done && !pending.own && k.at == pending.at;
-				if (stillHeld || (pending.recovery += a_dt) < 0.60f) return;
+				if ((stillHeld && !pending.melee) || (pending.recovery += a_dt) < 0.60f) return;
 				result = "Canceled while waiting";
 				if (!pending.afterSwing) Tell(pending);
 			}
@@ -1340,6 +1368,16 @@ namespace VPC::Grip
 	}
 
 	bool IsTwoHanded() { return g_two.load(); }
+	bool BeforeNextAttack()
+	{
+		return !g_sheathe && ((g_request.down && g_request.melee) || (g_settle.on && g_settle.melee));
+	}
+
+	bool DrawingMelee(RE::WEAPON_STATE state)
+	{
+		return g_settle.on && g_settle.melee && !g_sheathe &&
+			(state == RE::WEAPON_STATE::kDrawing || state == RE::WEAPON_STATE::kWantToDraw);
+	}
 	bool IsStaffMelee() { return g_two.load() && g_staff.load(); }
 	bool IsTwoHandStaff() { return IsStaffMelee() && g_kind.load() == static_cast<int>(GripCore::Kind::kStaff); }
 
@@ -1522,7 +1560,7 @@ namespace VPC::Grip
 		} else g_waitSheathe = 0.0f;
 		SpellArt(pc);
 
-		if (g_showExit.load() && !g_two.load() && !GraphBool(pc, "IsEquipping") && !GraphBool(pc, "IsUnequipping")) {
+		if (g_showExit.load() && !g_two.load() && !SwingActive(pc) && !GraphBool(pc, "IsEquipping") && !GraphBool(pc, "IsUnequipping")) {
 			g_showExit.store(false);
 			const int right = TypeOf(pc->GetEquippedObject(false)), left = TypeOf(pc->GetEquippedObject(true));
 			const bool wrong = (right >= 0 && GraphInt(pc, "iRightHandType") != right) || (left >= 0 && GraphInt(pc, "iLeftHandType") != left);
@@ -1536,7 +1574,7 @@ namespace VPC::Grip
 		const bool across = g_two.load() && GraphInt(pc, g_swap.dual && g_swap.left ? "iLeftHandType" : "iRightHandType") == TypeOf(g_main.weapon) &&
 			(!g_swap.second || GraphInt(pc, "iLeftHandType") == TypeOf(g_second.weapon));
 		s_wrong = g_two.load() && !g_settle.on && !across ? s_wrong + a_dt : 0.0f;
-		if (s_wrong > 0.8f) {
+		if (s_wrong > 0.8f && !SwingActive(pc)) {
 			s_wrong = 0.0f;
 			Leave(pc, "the graph does not take the grip", false);
 		}

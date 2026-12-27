@@ -8,7 +8,7 @@ Grip switching and first-person views for horseback, Vampire Lord and werewolf a
 
 Enable Beast head camera and choose werewolf or Vampire Lord to keep third-person animations and controls. Use the view key or zoom in. Turn the option off for the usual first-person view. The head camera follows the animated head after transformation. Replacer heads may place the eyes differently.
 
-Ground melee attacks queue one follow-up. Extra taps do not stack. Hold attack during a swing to charge the next power attack after recovery. Releasing after the hold threshold keeps the request for up to 0.6 seconds. With grip switching enabled, hold Sheathe or use your assigned grip key. A grip change requested during a swing waits for the attack to finish.
+Ground melee attacks queue one follow-up. Extra taps do not stack. Hold attack during a swing to charge the next power attack after recovery. Releasing after the hold threshold keeps the request for up to 0.6 seconds. With grip switching enabled, hold Sheathe or use your assigned grip key. Select a grip during a swing to use it for the next queued melee attack. The current swing finishes in its original grip. A grip change can pause the attack timer for up to 0.6 seconds.
 
 With Smooth transitions on, arm movement carries into grip changes and attacks. Moving third-person swings adjust the planted foot. With built-in aim assist on, another enemy must stay the better target for 0.12 seconds to draw a swing away from a valid target. Steering overrides the delay.
 
@@ -26,7 +26,7 @@ The optional NPC dodge setting reads matching roll and sidestep clips from suppo
 
 ## Compatibility
 
-- AE 1.6.1170: two-handed power attacks at takeoff and both camera views need in-game testing.
+- AE 1.6.1170: grip changes during combat, two-handed power attacks at takeoff and both camera views need in-game testing.
 - SE 1.5.97, other 1.6.x versions and 1.7.x: not tested.
 - Skyrim VR: built in, never run. Needs [VR Address Library for SKSEVR](https://www.nexusmods.com/skyrimspecialedition/mods/58101). Please report issues. The horseback and beast head cameras are for SE and AE.
 

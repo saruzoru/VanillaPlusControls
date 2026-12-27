@@ -25,6 +25,7 @@ namespace VPC::DualMounted
 	bool BothHandsKey();
 	bool IsHoldingAttack();
 	bool IsChargingMelee(RE::PlayerCharacter* a_pc);
+	void RebindGrip(const std::array<RE::FormID, 2>& before, const std::array<RE::FormID, 2>& after, bool left);
 	void CancelMeleeTap(RE::PlayerCharacter* a_pc);
 	bool BeginHeavyJump(RE::PlayerCharacter* a_pc);
 	void PressReadyWeapon(RE::PlayerInputHandler* a_handler, RE::INPUT_DEVICE a_device, std::uint32_t a_code);

@@ -18,6 +18,8 @@ namespace VPC::Grip
 	bool KeyInput(RE::PlayerCharacter* a_pc, RE::PlayerInputHandler* a_handler, RE::ButtonEvent* a_ev, bool a_meleeTap = false);
 
 	void PressKey(RE::PlayerCharacter* a_pc, RE::INPUT_DEVICE a_device, std::uint32_t a_code);
+	bool BeforeNextAttack();
+	bool DrawingMelee(RE::WEAPON_STATE state);
 
 	bool IsTwoHanded();
 	bool IsStaffMelee();
