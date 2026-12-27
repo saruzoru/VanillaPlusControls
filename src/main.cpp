@@ -274,7 +274,7 @@ namespace
 }
 
 SKSEPluginInfo(
-    .Version = {2, 2, 0, 0},
+    .Version = {2, 2, 1, 0},
     .Name = "VanillaPlusControls",
     .Author = "Saruzoru",
     .StructCompatibility = SKSE::StructCompatibility::Independent,
@@ -287,7 +287,7 @@ SKSEPluginLoad(const SKSE::LoadInterface* skse)
 	InitLogging();
 	::_set_purecall_handler(&PurecallHandler);
 
-	logger::info("VanillaPlusControls 2.2.0 loading (CommonLibSSE-NG)");
+	logger::info("VanillaPlusControls 2.2.1 loading (CommonLibSSE-NG)");
 	VPC::LoadConfig();
 	if (VPC::GetConfig().logDiagnostics) spdlog::default_logger()->flush_on(spdlog::level::info);
 	VPC::PackOrder::Latch();

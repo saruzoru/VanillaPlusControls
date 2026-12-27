@@ -1940,10 +1940,74 @@ namespace VPC::DualMounted
 		bool g_powerRejectLogged{ false };
 		float g_tapRetry{ 0.0f };
 		bool g_tapStaff{ false };
-		void QueueTap(float seconds)
+
+		struct LightCombo
+		{
+			using State = RE::ATTACK_STATE_ENUM;
+			bool sent{ false };
+			float idle{ 0.0f };
+
+			void Accepted()
+			{
+				sent = true;
+				idle = 0.0f;
+			}
+
+			void Observe(State state, float dt)
+			{
+				if (!sent) return;
+
+				if (state == State::kDraw || state == State::kSwing || state == State::kHit) sent = false;
+				if (state != State::kNone) idle = 0.0f;
+				else if ((idle += dt) >= 0.25f) sent = false;
+			}
+
+			bool Ready(State state, bool attacking) const
+			{
+				return !sent && (state == State::kNextAttack || (state == State::kNone && !attacking));
+			}
+		};
+		LightCombo g_lightCombo;
+		bool g_lightRetry{ false };
+		bool g_repeatTap{ false };
+		std::array<RE::FormID, 2> g_lightHands{};
+
+		std::array<RE::FormID, 2> TapHands(RE::PlayerCharacter* pc)
+		{
+			const auto* right = pc->GetEquippedObject(false);
+			const auto* left = pc->GetEquippedObject(true);
+			return { right ? right->GetFormID() : 0, left ? left->GetFormID() : 0 };
+		}
+
+		bool SingleMeleeTap(RE::PlayerCharacter* pc)
+		{
+			auto* st = pc->AsActorState();
+			if (!st || st->IsSwimming() || st->IsSprinting() || pc->IsOnMount() || Offsets::InMidair(pc) ||
+				Grip::IsStaffMelee() || AttackCompat::OtherAttacks() || CanDualWieldWeaponsNow(pc)) return false;
+			auto* right = pc->GetEquippedObject(false);
+			auto* w = right ? right->As<RE::TESObjectWEAP>() : nullptr;
+			return w && (w->IsOneHandedSword() || w->IsOneHandedAxe() || w->IsOneHandedMace() ||
+				w->IsOneHandedDagger() || w->IsTwoHandedSword() || w->IsTwoHandedAxe());
+		}
+
+		bool LightWindow(RE::PlayerCharacter* pc)
+		{
+			const auto* st = pc->AsActorState();
+			if (!st || st->GetWeaponState() != RE::WEAPON_STATE::kDrawn || pc->IsBlocking() || pc->IsDead() || pc->IsInKillMove()) return false;
+			const auto state = st->GetAttackState();
+			bool attacking = false;
+			if (state == RE::ATTACK_STATE_ENUM::kNone) pc->GetGraphVariableBool("IsAttacking", attacking);
+			if (!g_lightCombo.Ready(state, attacking) || IsHoldingAttack() || IsReleasingHold() || PoseEngine::HoldReleaseActive()) return false;
+			bool busy = false;
+			if (pc->GetGraphVariableBool("IsEquipping", busy) && busy) return false;
+			return !(pc->GetGraphVariableBool("IsUnequipping", busy) && busy);
+		}
+
+		void QueueTap(float seconds, bool light = false)
 		{
 			g_tapRetry = seconds;
 			g_tapStaff = Grip::IsStaffMelee();
+			g_lightRetry = light;
 		}
 		bool g_tapRetryFlips{ false };
 		std::chrono::steady_clock::time_point g_lastDwAttack{};
@@ -3035,10 +3099,7 @@ namespace VPC::DualMounted
 		void HookedReadyWeaponProcessButton(RE::PlayerInputHandler* self, RE::ButtonEvent* ev, RE::PlayerControlsData* data)
 		{
 			auto* pc = RE::PlayerCharacter::GetSingleton();
-			if (SheatheKeyInput(pc, self, ev)) {
-				if (ev->IsDown() && GetConfig().logDiagnostics) logger::info("Sheathe key: press taken, it ends the held attack or the drawn bow");
-				return;
-			}
+			if (SheatheKeyInput(pc, self, ev)) return;
 			if (Grip::KeyInput(pc, self, ev)) return;
 			PassReadyWeapon(self, ev, data);
 		}
@@ -3739,6 +3800,9 @@ namespace VPC::DualMounted
 					StartBowCancel(a_pc);
 				} else if (crossbow) {
 					StartCrossbowLower(a_pc);
+				} else if (Grip::KeyInput(a_pc, a_self, a_ev, true)) {
+					s.at = now;
+					return true;
 				} else {
 					LowerHeldAttack(a_pc);
 				}
@@ -3749,6 +3813,7 @@ namespace VPC::DualMounted
 				s.device = a_ev->GetDevice();
 				s.code = a_ev->GetIDCode();
 				s.at = s.seen = now;
+				if (GetConfig().logDiagnostics) logger::info("Sheathe key: press taken, it ends the held attack or the drawn bow");
 				return true;
 			}
 			if (!s.active || a_ev->GetDevice() != s.device || a_ev->GetIDCode() != s.code) return false;
@@ -4268,7 +4333,10 @@ namespace VPC::DualMounted
 				return TryMeleeAction(pc, a_action);
 			};
 
-			if ((isRightAtk || isLeftAtk) && ev->IsDown() && !(chainAlt && (isRightAtk || offHand) && g_tapRetryFlips)) {
+			if ((isRightAtk || isLeftAtk) && ev->IsDown()) {
+				g_repeatTap = isRightAtk && g_tapRetry > 0.0f && g_lightRetry && g_lightHands == TapHands(pc) && SingleMeleeTap(pc);
+			}
+			if ((isRightAtk || isLeftAtk) && ev->IsDown() && !(isRightAtk && g_repeatTap) && !(chainAlt && (isRightAtk || offHand) && g_tapRetryFlips)) {
 				g_tapRetry = 0.0f;
 				g_tapRetryFlips = false;
 			}
@@ -4459,6 +4527,7 @@ namespace VPC::DualMounted
 					return;
 				} else if (ev->IsHeld()) {
 					if (g_atkPending && heldFor() >= holdDelay) {
+						if (g_lightRetry) g_tapRetry = 0.0f;
 						if (WaitForPreviousHold(g_atkPending, g_atkPower)) return;
 
 						if (chainAlt && g_lhHoldStage == 0 &&
@@ -4631,7 +4700,9 @@ namespace VPC::DualMounted
 						if (cfg.logDiagnostics) logger::info("Hold decide: released during the hold start, the swing / punch stays a tap at {:.0f} ms", MsSincePress());
 					}
 					g_lhHoldStage = 0;
-					if (g_atkPending && chainAlt && g_tapRetry > 0.0f) {
+					if (g_atkPending && g_repeatTap && !offHand && !chainAlt) {
+						if (cfg.logDiagnostics) logger::info("Hold decide: merged repeated tap");
+					} else if (g_atkPending && chainAlt && g_tapRetry > 0.0f) {
 						if (cfg.logDiagnostics) logger::info("Hold decide: tap at {:.0f} ms dropped (a queued tap is waiting)", MsSincePress());
 					} else if (g_atkPending && chainAlt && !g_rUseLeft && !offHand && TapStillPending()) {
 						QueueTap(0.8f);
@@ -4651,7 +4722,14 @@ namespace VPC::DualMounted
 							SetVPCGlobal(Forms::GLOB_H2HDB_DWEnable, 0.0f);
 							SetVPCGlobal(Forms::GLOB_H2HDB_H2HEnable, 0.0f);
 						}
-						const bool ok = doAct(tapAction);
+						const bool light = !tapLeft && !chainAlt && !airCtrl && SingleMeleeTap(pc);
+						if (light) {
+							const auto hands = TapHands(pc);
+							if (g_lightHands != hands) g_lightCombo = {};
+							g_lightHands = hands;
+						}
+						const bool ok = (!light || LightWindow(pc)) && doAct(tapAction);
+						if (ok && light) g_lightCombo.Accepted();
 						if (idlesOff) {
 							SetVPCGlobal(Forms::GLOB_H2HDB_DWEnable, DWEnableConfigured());
 							SetVPCGlobal(Forms::GLOB_H2HDB_H2HEnable, H2HEnableConfigured());
@@ -4660,7 +4738,7 @@ namespace VPC::DualMounted
 						if (chainAlt && ok) MarkTapPending(tapLeft);
 						const float retryWindow = Grip::IsTwoHandStaff() ? 1.25f : 0.8f;
 						if (!ok && !airCtrl) {
-							QueueTap(retryWindow);
+							QueueTap(light ? 1.6f : retryWindow, light);
 							g_tapRetryAction = tapAction;
 							g_tapRetryFlips = chainAlt && !offHand;
 						}
@@ -5080,6 +5158,9 @@ namespace VPC::DualMounted
 		g_rDecide = g_lDecide = false;
 		g_latkPending = g_latkPower = false;
 		g_tapRetry = 0.0f; g_tapRetryFlips = false;
+		g_lightCombo = {};
+		g_lightRetry = g_repeatTap = false;
+		g_lightHands = {};
 		g_rUseLeft = false;
 		g_lhHoldStage = 0;
 		g_chordButtons = 0;
@@ -6184,6 +6265,22 @@ namespace VPC::DualMounted
 		return g_holdStarted.load() && !g_releasing && !g_holdUnwanted.load() && GetConfig().holdAttack;
 	}
 
+	bool IsChargingMelee(RE::PlayerCharacter* a_pc)
+	{
+		return MeleeHoldRunning(a_pc) || (g_lightCombo.sent && a_pc && g_lightHands == TapHands(a_pc));
+	}
+
+	void CancelMeleeTap(RE::PlayerCharacter* a_pc)
+	{
+		auto& s = g_sheathe;
+		if (s.active || s.at == SheatheKey::Clock::time_point{} || !GetConfig().sheatheCancelsHold ||
+			g_rawAtkDownT > s.at || g_rawBlkDownT > s.at || g_offDownT > s.at || g_lmbDownT > s.at || !MeleeHoldRunning(a_pc)) return;
+		LowerHeldAttack(a_pc);
+
+		s.active = s.settled = true;
+		s.at = s.seen = SheatheKey::Clock::now();
+	}
+
 	bool BeginHeavyJump(RE::PlayerCharacter* a_pc)
 	{
 		if (!IsHoldingAttack() || !HeavyJumpWeapon(a_pc)) return false;
@@ -6206,6 +6303,7 @@ namespace VPC::DualMounted
 		static bool s_theirs = false;
 		if (std::exchange(s_theirs, AttackCompat::OtherAttacks()) != AttackCompat::OtherAttacks()) SetDWAGlobal(cfg.dualWieldAddon && cfg.dualWieldControls && cfg.dualWieldAlternation != 0 ? 1.0f : -1.0f);
 		auto* st = pc->AsActorState();
+		if (g_lightCombo.sent && st) g_lightCombo.Observe(st->GetAttackState(), dt);
 		if (st && st->GetAttackState() != RE::ATTACK_STATE_ENUM::kNone) g_attackBusyAt = std::chrono::steady_clock::now();
 
 		EndLostButtons(pc);
@@ -6831,6 +6929,9 @@ namespace VPC::DualMounted
 								  Offsets::InMidair(pc) || pc->IsOnMount() || Dodge::IsDodging(pc))) {
 			g_tapRetry = 0.0f; g_tapRetryFlips = false;
 		}
+		if (g_tapRetry > 0.0f && g_lightRetry && (!cfg.enabled || pc->IsDead() || pc->IsInKillMove() ||
+			st->IsStaggered() || st->GetKnockState() != RE::KNOCK_STATE_ENUM::kNormal ||
+			g_lightHands != TapHands(pc) || !SingleMeleeTap(pc))) g_tapRetry = 0.0f;
 		if (g_tapRetry <= 0.0f || !g_tapRetryFlips) g_fistPair = false;
 		if (g_tapRetry > 0.0f) {
 			const bool waitForSwing = g_tapRetryFlips && TapStillPending();
@@ -6843,12 +6944,14 @@ namespace VPC::DualMounted
 				SetVPCGlobal(Forms::GLOB_H2HDB_DWEnable, 0.0f);
 				SetVPCGlobal(Forms::GLOB_H2HDB_H2HEnable, 0.0f);
 			}
-			const bool retried = !waitForSwing && TryMeleeAction(pc, g_tapRetryAction);
+			const bool lightReady = !g_lightRetry || (g_tapRetry > 0.0f && LightWindow(pc));
+			const bool retried = !waitForSwing && lightReady && TryMeleeAction(pc, g_tapRetryAction);
 			if (leftRetry) {
 				SetVPCGlobal(Forms::GLOB_H2HDB_DWEnable, DWEnableConfigured());
 				SetVPCGlobal(Forms::GLOB_H2HDB_H2HEnable, H2HEnableConfigured());
 			}
 			if (retried) {
+				if (g_lightRetry) g_lightCombo.Accepted();
 				if (cfg.logDiagnostics) logger::info("Hold decide: queued tap ({}) accepted at {:.0f} ms", leftRetry ? "left" : "right", MsSincePress());
 				g_tapRetry = 0.0f;
 				if (g_tapRetryFlips) MarkTapPending(leftRetry);

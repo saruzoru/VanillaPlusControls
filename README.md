@@ -6,6 +6,8 @@ SKSE plugin for movement, dodging, target lock, melee combat, riding, swimming a
 
 Grip switching and first-person views for horseback, Vampire Lord and werewolf are experimental. Each defaults to off. Werebears use the werewolf setting. On horseback the camera follows the rider's eyes while Skyrim runs the usual third-person controls and animations.
 
+Rapid taps with one melee weapon on foot queue one follow-up swing. With grip switching enabled, hold Sheathe or use your assigned grip key. A grip change requested during a swing waits for the attack to finish.
+
 To translate the F1 menu, edit `SKSE/Plugins/VanillaPlusControls_Translations.txt`. Translate the text after each tab, save as UTF-8 and restart Skyrim. Empty translations use English.
 
 The optional NPC dodge setting reads matching roll and sidestep clips from supported OAR packs in The Ultimate Dodge Mod format. Restart after changing the setting.
@@ -18,7 +20,7 @@ The optional NPC dodge setting reads matching roll and sidestep clips from suppo
 
 ## Compatibility
 
-- AE 1.6.1170: tested.
+- AE 1.6.1170: grip changes and rapid taps need in-game testing.
 - SE 1.5.97, other 1.6.x versions and 1.7.x: not tested.
 - Skyrim VR: built in, never run. Needs [VR Address Library for SKSEVR](https://www.nexusmods.com/skyrimspecialedition/mods/58101). Please report issues. The horseback eye view is for SE and AE.
 
@@ -40,7 +42,7 @@ cmake --build build --target VanillaPlusControls -j 4
 
 - [CommonLibSSE-NG](https://github.com/alandtse/CommonLibSSE-NG) by alandtse and contributors
 - [Classic Sprinting Redone](https://github.com/Vermunds/ClassicSprintingRedone-SE) by Vermunds: hold to sprint, see [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)
-- [Combat Gameplay Overhaul](https://www.nexusmods.com/skyrimspecialedition/mods/33767) by DServant: model for the jump layer and lean
+- [Combat Gameplay Overhaul](https://www.nexusmods.com/skyrimspecialedition/mods/33767) by DServant: reference for jump movement, leaning and grip timing
 - Hook addresses: Open Animation Replacer and True Directional Movement by Ersh, Valhalla Combat and Shield of Stamina by dTry, PGPatcher by hakasapl, Sink Or Swim, Immersive Weapon Switch
 
 ## License

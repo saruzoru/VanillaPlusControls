@@ -15,7 +15,7 @@ namespace VPC::Grip
 	void ResetKey();
 	void Update(float a_dt);
 
-	bool KeyInput(RE::PlayerCharacter* a_pc, RE::PlayerInputHandler* a_handler, RE::ButtonEvent* a_ev);
+	bool KeyInput(RE::PlayerCharacter* a_pc, RE::PlayerInputHandler* a_handler, RE::ButtonEvent* a_ev, bool a_meleeTap = false);
 
 	void PressKey(RE::PlayerCharacter* a_pc, RE::INPUT_DEVICE a_device, std::uint32_t a_code);
 
@@ -31,7 +31,5 @@ namespace VPC::Grip
 		bool on{ false };
 	};
 	PoseWant WantedPose(bool a_firstPerson);
-
-	void OnGenerate(RE::BShkbAnimationGraph* a_graph, bool a_firstPerson);
 	void NotePose(const GripCore::Got& a_got, bool a_firstPerson);
 }

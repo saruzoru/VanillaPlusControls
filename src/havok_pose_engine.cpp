@@ -10686,7 +10686,6 @@ namespace VPC::PoseEngine
 						if (cfg.logDiagnostics && !std::exchange(shown, true)) logger::info("Bow in air: first-person root draw retained");
 					}
 				}
-				Grip::OnGenerate(ag, true);
 				ApplySneakRoll(ctx, req, *masks, pose1P, numBones1P);
 				ApplyHoldRaise(*masks, pose1P, numBones1P);
 				ApplyBowLower(ctx, req, *masks, pose1P, numBones1P);
@@ -10809,7 +10808,6 @@ namespace VPC::PoseEngine
 			ApplyHoldStride(ctx, req, *masks, pose, numBones);
 			ApplyShieldBash(ctx, *masks, pose, numBones);
 			ApplySneakAttackLegs(ctx, req, *masks, pose, numBones);
-			Grip::OnGenerate(ag, false);
 			ApplyHoldRaise(*masks, pose, numBones);
 			ApplyBowLower(ctx, req, *masks, pose, numBones);
 			{

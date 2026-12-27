@@ -92,13 +92,12 @@ namespace VPC::Grip
 			bool two{ false };
 			bool sawEquip{ false };
 			bool forced{ false };
+			std::array<RE::FormID, 2> hands{};
 			int right{ 0 }, left{ 0 };
 			int frames{ 0 }, outs{ 0 }, calm{ 0 };
 			float t{ 0.0f };
 		};
 		Settle g_settle;
-		std::atomic_bool g_watch{ false };
-		std::atomic<int> g_seenTypes[2]{ -1, -1 };
 
 		std::atomic_bool g_showExit{ false };
 		std::atomic_bool g_sheathe{ false };
@@ -131,6 +130,7 @@ namespace VPC::Grip
 			bool waits{ false };
 			bool own{ false };
 			bool afterSwing{ false };
+			bool meleeTap{ false };
 			float swingTime{ 0.0f }, recovery{ 0.0f };
 			std::array<RE::FormID, 2> hands{};
 			int held{ 0 };
@@ -714,17 +714,18 @@ namespace VPC::Grip
 			return { id(false), id(true) };
 		}
 
-		bool SwingActive(const RE::PlayerCharacter* pc)
+		bool SwingActive(RE::PlayerCharacter* pc)
 		{
 			const auto* st = pc->AsActorState();
 			return (st && st->GetAttackState() != RE::ATTACK_STATE_ENUM::kNone) || pc->IsAttacking() ||
-				DualMounted::IsHoldingAttack() || DualMounted::IsReleasingHold() || GraphBool(pc, "IsAttacking") || PoseEngine::HoldReleaseActive();
+				DualMounted::IsHoldingAttack() || DualMounted::IsReleasingHold() || DualMounted::IsChargingMelee(pc) ||
+				GraphBool(pc, "IsAttacking") || PoseEngine::HoldReleaseActive();
 		}
 
-		const char* NotNow(const RE::PlayerCharacter* a_pc, bool sheathing = false)
+		const char* NotNow(const RE::PlayerCharacter* a_pc, bool sheathing = false, bool duringSettle = false)
 		{
 			const auto* st = a_pc->AsActorState();
-			if (g_settle.on || GraphBool(a_pc, "IsEquipping") || GraphBool(a_pc, "IsUnequipping")) return "the last change still runs";
+			if ((!duringSettle && g_settle.on) || GraphBool(a_pc, "IsEquipping") || GraphBool(a_pc, "IsUnequipping")) return "the last change still runs";
 			if (!st || st->GetWeaponState() != RE::WEAPON_STATE::kDrawn) return "weapon not ready";
 			if (st->GetAttackState() != RE::ATTACK_STATE_ENUM::kNone || a_pc->IsAttacking() || a_pc->IsBlocking() || Casting(a_pc)) return "attack, block or spell";
 			if ((!sheathing && st->IsSprinting()) || DualMounted::IsHoldingAttack() || DualMounted::IsReleasingHold()) return "sprint or held attack";
@@ -751,9 +752,8 @@ namespace VPC::Grip
 			s.two = a_two;
 			s.right = TypeOf(a_pc->GetEquippedObject(false));
 			s.left = TypeOf(a_pc->GetEquippedObject(true));
-			g_seenTypes[0].store(-1);
-			g_seenTypes[1].store(-1);
-			g_watch.store(true);
+			s.hands = HeldForms(a_pc);
+
 			PoseEngine::RequestHoldLower(kBlend, true);
 			a_pc->OnItemEquipped(true);
 		}
@@ -762,13 +762,12 @@ namespace VPC::Grip
 		{
 			auto& s = g_settle;
 			s.on = false;
-			g_watch.store(false);
 			auto* st = a_pc->AsActorState();
 
-			if (st->GetWeaponState() == RE::WEAPON_STATE::kDrawing || st->GetWeaponState() == RE::WEAPON_STATE::kWantToDraw) {
+			if (a_ok && (st->GetWeaponState() == RE::WEAPON_STATE::kDrawing || st->GetWeaponState() == RE::WEAPON_STATE::kWantToDraw)) {
 				st->actorState2.weaponState = RE::WEAPON_STATE::kDrawn;
 			}
-			if (st->GetWeaponState() == RE::WEAPON_STATE::kDrawn) {
+			if (a_ok && st->GetWeaponState() == RE::WEAPON_STATE::kDrawn) {
 				if (s.right >= 0) SetGraphInts(a_pc, "iRightHandEquipped", s.right);
 				if (s.left >= 0) SetGraphInts(a_pc, "iLeftHandEquipped", s.left);
 			}
@@ -782,6 +781,10 @@ namespace VPC::Grip
 		{
 			auto& s = g_settle;
 			if (!s.on) return;
+			if (s.two != g_two.load() || s.hands != HeldForms(a_pc)) {
+				s.on = false;
+				return;
+			}
 			s.t += a_dt;
 			++s.frames;
 			const bool types = (s.right < 0 || GraphInt(a_pc, "iRightHandType") == s.right) && (s.left < 0 || GraphInt(a_pc, "iLeftHandType") == s.left);
@@ -790,13 +793,19 @@ namespace VPC::Grip
 				s.sawEquip = true;
 				s.calm = 0;
 				if (types && s.outs < 40) {
+					const bool moving = s.t < 0.40f && s.outs < 30 && GraphInt(a_pc, "iSyncIdleLocomotion") > 0 &&
+						!a_pc->AsActorState()->IsSprinting() && !Offsets::InMidair(a_pc);
 					++s.outs;
-					a_pc->NotifyAnimationGraph("WeapEquip_Out");
-					a_pc->NotifyAnimationGraph("Magic_Equip_Out");
+					a_pc->NotifyAnimationGraph(moving ? "WeapEquip_OutMoving" : "WeapEquip_Out");
+					a_pc->NotifyAnimationGraph(moving ? "Magic_Equip_OutMoving" : "Magic_Equip_Out");
 				}
 			} else if (types) {
 				++s.calm;
 				if (!s.sawEquip && !s.forced && s.calm >= 4 && ((s.right > 0 && s.right < 9) || (s.left > 0 && s.left < 9))) {
+					if (SwingActive(a_pc) || Barred(a_pc) || NotNow(a_pc, false, true)) {
+						s.on = false;
+						return;
+					}
 					s.forced = true;
 					s.calm = 0;
 					const bool ok = s.right == 8 ? a_pc->NotifyAnimationGraph("MagicForceEquipRight") : s.right > 0 && s.right < 8 ? a_pc->NotifyAnimationGraph("WeapOutRightReplaceForceEquip") :
@@ -849,7 +858,6 @@ namespace VPC::Grip
 				StartSettle(a_pc, false);
 			} else if (g_settle.on) {
 				g_settle.on = false;
-				g_watch.store(false);
 			}
 		}
 
@@ -867,7 +875,6 @@ namespace VPC::Grip
 			if (!SwapOut(pc, "already sheathing")) return;
 			g_remember = 0;
 			g_settle = {};
-			g_watch = false;
 			g_showExit = true;
 			pc->OnItemEquipped(false);
 		}
@@ -1190,6 +1197,10 @@ namespace VPC::Grip
 
 		void SendTap(RE::PlayerCharacter* a_pc, const Key& a_key, const char* a_how)
 		{
+			if (a_key.meleeTap) {
+				if (!g_sheathe && a_key.hands == HeldForms(a_pc) && !Barred(a_pc)) DualMounted::CancelMeleeTap(a_pc);
+				return;
+			}
 			if (g_two || g_fists || g_sheathe) {
 				g_sheathe = true;
 				LogPress(a_pc, a_key, "tap, sheathe after returning to normal stance");
@@ -1290,7 +1301,7 @@ namespace VPC::Grip
 
 	const RE::TESForm* Original(const RE::TESForm* a_form) { return Original(const_cast<RE::TESForm*>(a_form)); }
 
-	bool KeyInput(RE::PlayerCharacter* a_pc, RE::PlayerInputHandler* a_handler, RE::ButtonEvent* a_ev)
+	bool KeyInput(RE::PlayerCharacter* a_pc, RE::PlayerInputHandler* a_handler, RE::ButtonEvent* a_ev, bool a_meleeTap)
 	{
 		auto& k = g_key;
 		if (!a_pc || !a_ev || !GetConfig().gripSwitch || CustomKeys::Set(CustomKeys::Action::kGrip, a_ev->GetDevice())) return false;
@@ -1299,11 +1310,13 @@ namespace VPC::Grip
 			if (k.down) LogPress(a_pc, k, "pressed again before its release was seen");
 			k = {};
 			const auto no = Refuse(a_pc);
+			if (a_meleeTap && no.why) return false;
+			k.meleeTap = a_meleeTap;
 			k.down = true;
 			k.taken = !no.why;
 			if (k.taken) {
 				k.hands = HeldForms(a_pc);
-				k.afterSwing = SwingActive(a_pc);
+				k.afterSwing = a_meleeTap || SwingActive(a_pc);
 			}
 			k.why = no.why;
 			k.say = no.say;
@@ -1384,7 +1397,6 @@ namespace VPC::Grip
 			g_sheathe = false;
 			SwapOut(pc, "no body");
 			g_settle.on = false;
-			g_watch.store(false);
 			return;
 		}
 
@@ -1464,10 +1476,6 @@ namespace VPC::Grip
 			}
 		}
 		UpdateSettle(pc, a_dt);
-		if (g_settle.on && g_settle.two && !g_two.load()) {
-			g_settle.on = false;
-			g_watch.store(false);
-		}
 		static float s_wrong = 0.0f;
 		const bool across = g_two.load() && GraphInt(pc, g_swap.dual && g_swap.left ? "iLeftHandType" : "iRightHandType") == TypeOf(g_main.weapon) &&
 			(!g_swap.second || GraphInt(pc, "iLeftHandType") == TypeOf(g_second.weapon));
@@ -1511,17 +1519,6 @@ namespace VPC::Grip
 		if (p.want.kind == GripCore::Kind::kStaffPair) p.want.secondAt = g_secondAt[a_firstPerson ? 1 : 0].load();
 		p.on = p.want.hands > 0.0f || p.want.toWeapon > 0.0f;
 		return p;
-	}
-
-	void OnGenerate(RE::BShkbAnimationGraph* a_graph, bool a_firstPerson)
-	{
-		if (!g_watch.load() || !a_graph) return;
-		static const auto& s_right = *new RE::BSFixedString("iRightHandType");
-		static const auto& s_left = *new RE::BSFixedString("iLeftHandType");
-		std::int32_t right = 0, left = 0;
-		if (!a_graph->GetGraphVariableInt(s_right, right) || !a_graph->GetGraphVariableInt(s_left, left)) return;
-		const int now = right * 16 + left, was = g_seenTypes[a_firstPerson ? 1 : 0].exchange(now);
-		if (was >= 0 && was != now) PoseEngine::RequestHoldLower(kBlend, true);
 	}
 
 	void NotePose(const GripCore::Got& a_got, bool a_firstPerson)
@@ -1576,7 +1573,6 @@ namespace VPC::Grip
 		SwapOut(RE::PlayerCharacter::GetSingleton(), "reset");
 		g_swap = {};
 		g_settle = {};
-		g_watch.store(false);
 		g_showExit.store(false);
 		g_nodeMoved = false;
 		g_saved = 0;
