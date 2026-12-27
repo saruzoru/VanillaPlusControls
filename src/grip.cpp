@@ -125,13 +125,13 @@ namespace VPC::Grip
 			bool down{ false };
 			bool taken{ false };
 			bool done{ false };
-			bool up{ false };
 			bool told{ false };
 			bool waits{ false };
 			bool own{ false };
 			bool afterSwing{ false };
 			bool meleeTap{ false };
-			float swingTime{ 0.0f }, recovery{ 0.0f };
+			bool two{ false }, fists{ false };
+			float duration{ 0.0f }, swingTime{ 0.0f }, recovery{ 0.0f }, age{ 0.0f };
 			std::array<RE::FormID, 2> hands{};
 			int held{ 0 };
 			int frames{ 0 };
@@ -143,7 +143,7 @@ namespace VPC::Grip
 			Clock::time_point at{}, last{};
 			float quiet{ 0.0f };
 		};
-		Key g_key;
+		Key g_key, g_request;
 		bool g_toldOff = false;
 		std::map<std::string_view, int> g_toldHands;
 
@@ -661,6 +661,12 @@ namespace VPC::Grip
 			const char* say{ nullptr };
 		};
 
+		bool GripReady(RE::WEAPON_STATE state)
+		{
+			return state == RE::WEAPON_STATE::kDrawn || (g_settle.on &&
+				(state == RE::WEAPON_STATE::kDrawing || state == RE::WEAPON_STATE::kWantToDraw));
+		}
+
 		Refusal HandsRefuse(const RE::PlayerCharacter* a_pc)
 		{
 			const auto& cfg = GetConfig();
@@ -693,7 +699,7 @@ namespace VPC::Grip
 			const auto* st = a_pc->AsActorState();
 			if (!g_hooksOk) return { "the grip is not available, see the start of this log" };
 			if (!GetConfig().enabled || !GetConfig().gripSwitch) return { "grip switching is off" };
-			if (!st || st->GetWeaponState() != RE::WEAPON_STATE::kDrawn) return { "the weapon is not out" };
+			if (!st || !GripReady(st->GetWeaponState())) return { "the weapon is not out" };
 			if (g_sheathe) return { "already sheathing" };
 			if (!IsTwoHanded() && !g_fists && !SpellPair(a_pc)) {
 				if (const auto hands = HandsRefuse(a_pc); hands.why) return hands;
@@ -1168,7 +1174,7 @@ namespace VPC::Grip
 		}
 
 		float HoldTime() { return std::clamp(GetConfig().gripHoldTime, 0.15f, 1.5f); }
-		float HeldFor(const Key& a_key) { return std::chrono::duration<float>(a_key.last - a_key.at).count(); }
+		float HeldFor(const Key& a_key) { return std::max(a_key.duration, std::chrono::duration<float>(a_key.last - a_key.at).count()); }
 
 		int WeaponState(const RE::PlayerCharacter* a_pc)
 		{
@@ -1237,53 +1243,78 @@ namespace VPC::Grip
 			return true;
 		}
 
+		void RememberStance(RE::PlayerCharacter* a_pc, Key& k)
+		{
+			k.hands = HeldForms(a_pc);
+			k.two = g_two.load();
+			k.fists = g_fists.load();
+			k.afterSwing = k.meleeTap || SwingActive(a_pc);
+		}
+
+		bool SameStance(const RE::PlayerCharacter* a_pc, const Key& k)
+		{
+			return k.two == g_two.load() && k.fists == g_fists.load() && k.hands == HeldForms(a_pc);
+		}
+
+		void QueueGrip(RE::PlayerCharacter* a_pc, Key& k)
+		{
+			k.done = true;
+			if (!SameStance(a_pc, k)) return;
+
+			if (g_request.down && SameStance(a_pc, g_request)) {
+				LogPress(a_pc, k, "already queued");
+				return;
+			}
+			g_request = k;
+			g_request.handler = nullptr;
+		}
+
 		void UpdateKey(RE::PlayerCharacter* a_pc, float a_dt)
 		{
 			auto& k = g_key;
-			if (!k.down) return;
-			++k.frames;
-			if (!k.up && !k.own && (k.quiet += a_dt) > 0.4f) {
-				const Key was = k;
+			auto& pending = g_request;
+			if (!k.down && !pending.down) return;
+			if (!GetConfig().enabled || !GetConfig().gripSwitch || !CustomKeys::Gameplay()) {
 				k = {};
-				auto* map = RE::ControlMap::GetSingleton();
-				const auto* st = a_pc->AsActorState();
-				if (!was.taken) LogPress(a_pc, was, std::format("{}; the game had the key", was.why ? was.why : ""));
-				else if (was.done) LogPress(a_pc, was, was.why ? was.why : "grip changed");
-				else if (HeldFor(was) >= HoldTime()) LogPress(a_pc, was, std::format("not changed: {}", was.why ? was.why : "interrupted"));
-				else if (map && map->IsFightingControlsEnabled() && st && st->GetWeaponState() == RE::WEAPON_STATE::kDrawn) SendTap(a_pc, was, "its release was not seen: a tap");
-				else LogPress(a_pc, was, "its release was not seen, and there is nothing to sheathe any more");
+				pending = {};
 				return;
 			}
-			const float t = std::chrono::duration<float>((k.up ? k.last : Clock::now()) - k.at).count();
+			if (k.down) {
+				++k.frames;
+				if ((k.quiet += a_dt) > 0.4f) {
+					const Key was = std::exchange(k, Key{});
+					const auto* st = a_pc->AsActorState();
+					if (!was.done && was.taken && SameStance(a_pc, was) && !Barred(a_pc) && st &&
+						st->GetWeaponState() == RE::WEAPON_STATE::kDrawn && !pending.down) {
+						SendTap(a_pc, was, "its release was not seen: a tap");
+					}
+				} else if (!k.taken && HeldFor(k) >= HoldTime()) Tell(k);
+			}
 
-			if (t < HoldTime() || (!k.up && k.held == 0 && k.frames < 3)) return;
-			if (k.taken && !k.done) {
-				const auto* st = a_pc->AsActorState();
-				if (!st || st->GetWeaponState() != RE::WEAPON_STATE::kDrawn || g_sheathe || k.hands != HeldForms(a_pc) ||
-					Barred(a_pc) || a_pc->IsInKillMove() || st->IsBleedingOut()) {
-					k.done = true;
-					k.why = "stance or hands changed";
-				} else if (SwingActive(a_pc)) {
-					k.afterSwing = true;
-					if (!DualMounted::IsHoldingAttack()) k.swingTime += a_dt;
-					if (k.swingTime < 5.0f) return;
-					k.done = true;
-					k.why = "attack did not end";
-				} else if (TryHold(a_pc, k)) {
-					if (k.why) Tell(k);
-				} else if (k.afterSwing) {
-					if ((k.recovery += a_dt) < 0.45f) return;
-					k.done = true;
-				} else if (k.up || t > HoldTime() + 0.4f) Tell(k);
-			} else if (!k.taken) {
-				Tell(k);
+			if (!pending.down) return;
+			const auto* st = a_pc->AsActorState();
+			pending.age += a_dt;
+			if (!st || !GripReady(st->GetWeaponState()) || g_sheathe || !SameStance(a_pc, pending) ||
+				Barred(a_pc) || a_pc->IsInKillMove() || st->IsBleedingOut()) {
+				pending.why = "stance or hands changed";
+			} else if (pending.age > 30.0f) {
+				pending.why = "grip request expired";
+			} else if (g_settle.on) {
+				return;
+			} else if (SwingActive(a_pc)) {
+				pending.afterSwing = true;
+				if (!DualMounted::IsHoldingAttack()) pending.swingTime += a_dt;
+				if (pending.swingTime < 5.0f) return;
+				pending.why = "attack did not end";
+			} else if (TryHold(a_pc, pending)) {
+				if (pending.why) Tell(pending);
+			} else {
+				const bool stillHeld = k.down && k.done && !pending.own && k.at == pending.at;
+				if (stillHeld || (pending.recovery += a_dt) < 0.60f) return;
+				if (!pending.afterSwing) Tell(pending);
 			}
-			if (k.own && (k.done || !k.taken || t > HoldTime() + 0.45f)) k.up = true;
-			if (k.up) {
-				const Key was = k;
-				k = {};
-				LogPress(a_pc, was, was.done && !was.why ? std::string("grip changed") : std::format("not changed: {}", was.why ? was.why : ""));
-			}
+			const Key was = std::exchange(pending, Key{});
+			LogPress(a_pc, was, was.why ? std::format("not changed: {}", was.why) : std::string("grip changed"));
 		}
 	}
 
@@ -1304,20 +1335,17 @@ namespace VPC::Grip
 	bool KeyInput(RE::PlayerCharacter* a_pc, RE::PlayerInputHandler* a_handler, RE::ButtonEvent* a_ev, bool a_meleeTap)
 	{
 		auto& k = g_key;
-		if (!a_pc || !a_ev || !GetConfig().gripSwitch || CustomKeys::Set(CustomKeys::Action::kGrip, a_ev->GetDevice())) return false;
+		if (!a_pc || !a_ev || !GetConfig().enabled || !GetConfig().gripSwitch || CustomKeys::Set(CustomKeys::Action::kGrip, a_ev->GetDevice())) return false;
 		const auto now = Clock::now();
 		if (a_ev->IsDown()) {
-			if (k.down) LogPress(a_pc, k, "pressed again before its release was seen");
+			if (k.down && !k.done) LogPress(a_pc, k, "pressed again before its release was seen");
 			k = {};
 			const auto no = Refuse(a_pc);
 			if (a_meleeTap && no.why) return false;
 			k.meleeTap = a_meleeTap;
 			k.down = true;
 			k.taken = !no.why;
-			if (k.taken) {
-				k.hands = HeldForms(a_pc);
-				k.afterSwing = a_meleeTap || SwingActive(a_pc);
-			}
+			if (k.taken) RememberStance(a_pc, k);
 			k.why = no.why;
 			k.say = no.say;
 			k.handler = a_handler;
@@ -1326,53 +1354,52 @@ namespace VPC::Grip
 			k.at = k.last = now;
 			return k.taken;
 		}
-		if (!k.down || k.up || a_ev->GetDevice() != k.device || a_ev->GetIDCode() != k.code) return false;
+		if (!k.down || a_ev->GetDevice() != k.device || a_ev->GetIDCode() != k.code) return false;
 		k.last = now;
 		k.quiet = 0.0f;
-		if (!Keys::LetGo(*a_ev)) {
-			++k.held;
-			return k.taken;
-		}
+		const bool up = Keys::LetGo(*a_ev);
+		if (!up) ++k.held;
+		k.duration = std::max(k.duration, a_ev->HeldDuration());
 		const bool taken = k.taken;
-		if (taken && !k.done && k.held > 0 && HeldFor(k) >= HoldTime()) {
-			k.up = true;
-			return true;
-		}
-		const Key was = k;
-		k = {};
+
+		if (taken && !k.done && (k.duration >= HoldTime() || (k.held && HeldFor(k) >= HoldTime()))) QueueGrip(a_pc, k);
+		if (!up) return taken;
+		const Key was = std::exchange(k, Key{});
 		if (!taken) LogPress(a_pc, was, std::format("{}; the game had the key", was.why));
-		else if (was.done) LogPress(a_pc, was, was.why ? was.why : "grip changed");
-		else SendTap(a_pc, was, "a tap");
+		else if (!was.done && SameStance(a_pc, was) && !Barred(a_pc)) {
+			g_request = {};
+			SendTap(a_pc, was, "a tap");
+		}
 		return taken;
 	}
 
 	void PressKey(RE::PlayerCharacter* a_pc, RE::INPUT_DEVICE a_device, std::uint32_t a_code)
 	{
-		auto& k = g_key;
-		if (!a_pc || !GetConfig().gripSwitch || (k.down && !k.own)) return;
+		if (!a_pc || !GetConfig().enabled || !GetConfig().gripSwitch) return;
+		Key k{};
 		const auto no = Refuse(a_pc);
 		const std::string_view why = no.why ? no.why : "";
-		k = {};
 		k.down = k.own = true;
 		k.taken = why.empty() || why == "blocking" || why == "casting";
-		if (k.taken) {
-			k.hands = HeldForms(a_pc);
-			k.afterSwing = SwingActive(a_pc);
-		}
 		k.why = no.why;
 		k.say = no.say;
 		k.device = a_device;
 		k.code = a_code;
-		k.held = 1;
-		k.frames = 3;
-		k.last = Clock::now();
-		k.at = k.last - std::chrono::milliseconds(static_cast<int>(HoldTime() * 1000.0f) + 1);
+		k.at = k.last = Clock::now();
+		k.duration = HoldTime();
+		if (k.taken) {
+			RememberStance(a_pc, k);
+			QueueGrip(a_pc, k);
+		} else {
+			Tell(k);
+			LogPress(a_pc, k, no.why);
+		}
 	}
 
 	void ResetKey()
 	{
-		if (g_key.own || g_key.afterSwing) g_key = {};
-		g_key.quiet = 1.0f;
+		g_key = {};
+		g_request = {};
 	}
 
 	void Update(float a_dt)
@@ -1386,12 +1413,12 @@ namespace VPC::Grip
 		ClearStrays();
 		const auto& cfg = GetConfig();
 		if (!cfg.gripSwitch || !cfg.enabled) {
-			g_key = {};
+			ResetKey();
 			g_remember = 0;
 		}
 		const auto* st = pc->AsActorState();
 		if (!st || !pc->Get3D()) {
-			g_key = {};
+			ResetKey();
 			RestoreSpells(pc, "no body");
 			SpellArt(nullptr);
 			g_sheathe = false;
@@ -1586,7 +1613,7 @@ namespace VPC::Grip
 			g_strayIn.clear();
 		}
 		g_remember = 0;
-		g_key = {};
+		ResetKey();
 		g_toldOff = false;
 		g_toldHands.clear();
 		g_handsT = g_toWeaponT = 0.0f;

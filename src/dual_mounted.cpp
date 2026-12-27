@@ -1848,6 +1848,7 @@ namespace VPC::DualMounted
 
 		struct DualChord
 		{
+			std::array<RE::FormID, 2> hands{};
 			enum class Stage : std::uint8_t { kNone, kWait, kPower, kSent };
 			using Clock = std::chrono::steady_clock;
 
@@ -2003,13 +2004,116 @@ namespace VPC::DualMounted
 			return !(pc->GetGraphVariableBool("IsUnequipping", busy) && busy);
 		}
 
-		void QueueTap(float seconds, bool light = false)
+		bool g_tapRetryFlips{ false };
+
+		struct PowerPress
 		{
-			g_tapRetry = seconds;
+			using Clock = std::chrono::steady_clock;
+			Clock::time_point firstTry{}, up{};
+			std::array<RE::FormID, 2> hands{};
+			bool ground{}, left{}, qualified{}, tried{}, recovery{}, released{};
+			bool chainAlt{}, offHand{}, alternateHold{}, alternate{}, dwVanillaSides{}, unarmedBoth{}, useLeft{};
+
+			bool Live(Clock::time_point now) const
+			{
+				return !released || (now - up < std::chrono::milliseconds(600) &&
+					now - firstTry < std::chrono::milliseconds(1600));
+			}
+		};
+		PowerPress g_powerPress;
+		struct PowerReceipt
+		{
+			using Clock = std::chrono::steady_clock;
+			Clock::time_point until{};
+			bool released{};
+			bool Pending(Clock::time_point now) const { return now < until; }
+			void Sent(bool up)
+			{
+				until = Clock::now() + std::chrono::milliseconds(500);
+				released = up;
+			}
+			void Update(bool started, bool& release)
+			{
+				if (!Pending(Clock::now())) { *this = {}; return; }
+				released |= release;
+				if (started) {
+					release |= released;
+					*this = {};
+				}
+			}
+		};
+		PowerReceipt g_powerReceipt;
+		std::array<RE::FormID, 2> g_retryHands{};
+		bool g_retryForeign{};
+		bool g_chordReleased{};
+		bool g_lostNow{};
+
+		void DropReleasedPower()
+		{
+			if (!g_powerPress.released) return;
+			g_powerPress = {};
+			g_lhHoldStage = 0;
+		}
+
+		void StopQueuedSwings()
+		{
+			DropReleasedPower();
+			g_tapRetry = g_chordRetry = 0.0f;
+			g_tapRetryFlips = g_fistPair = false;
+			g_chordReleased = false;
+		}
+
+		bool GroundAttackValid(RE::PlayerCharacter* pc)
+		{
+			auto* st = pc->AsActorState();
+			auto* map = RE::ControlMap::GetSingleton();
+			return GetConfig().enabled && st && st->GetWeaponState() == RE::WEAPON_STATE::kDrawn &&
+				!pc->IsDead() && !pc->IsInKillMove() && !st->IsStaggered() && !st->IsSwimming() &&
+				st->GetKnockState() == RE::KNOCK_STATE_ENUM::kNormal && !pc->IsOnMount() &&
+				!Offsets::InMidair(pc) && !Dodge::IsDodging(pc) && !g_dualBlockingActive &&
+				(!map || map->IsFightingControlsEnabled());
+		}
+
+		void QueueTap(RE::PlayerCharacter* pc, float seconds, bool light = false, bool followUp = true)
+		{
+			DropReleasedPower();
+			g_chordRetry = 0.0f;
+			g_retryHands = TapHands(pc);
+			g_retryForeign = AttackCompat::OtherAttacks();
+
+			g_tapRetry = g_retryForeign || !followUp ? seconds : 1.6f;
 			g_tapStaff = Grip::IsStaffMelee();
 			g_lightRetry = light;
 		}
-		bool g_tapRetryFlips{ false };
+
+		void QueueChord(RE::PlayerCharacter* pc, float seconds, bool released = false)
+		{
+			StopQueuedSwings();
+			g_chordReleased = released;
+			g_retryHands = TapHands(pc);
+			g_retryForeign = AttackCompat::OtherAttacks();
+			g_chordRetry = !g_retryForeign && g_chordAction == RE::DEFAULT_OBJECT::kActionDualAttack ? 1.6f : seconds;
+		}
+
+		bool FollowUpWindow(RE::PlayerCharacter* pc, bool power)
+		{
+			if (AttackCompat::OtherAttacks()) return true;
+			if (g_powerReceipt.Pending(PowerPress::Clock::now()) || g_releasing.load() || !LightWindow(pc)) return false;
+			if (power && pc->AsActorState()->GetAttackState() == RE::ATTACK_STATE_ENUM::kNextAttack) {
+				bool active = false;
+				if (pc->GetGraphVariableBool("IsPowerAttacking", active) && active) return false;
+			}
+			return true;
+		}
+
+		void RecordAttack(RE::PlayerCharacter* pc, bool power, bool released = false)
+		{
+			if (AttackCompat::OtherAttacks()) return;
+			g_lightHands = TapHands(pc);
+			g_lightCombo.Accepted();
+			if (power && HoldGate::Enabled()) g_powerReceipt.Sent(released);
+		}
+
 		std::chrono::steady_clock::time_point g_lastDwAttack{};
 
 		std::atomic_int g_swingCount{ 0 };
@@ -2103,10 +2207,10 @@ namespace VPC::DualMounted
 			return std::chrono::duration<float, std::milli>(std::chrono::steady_clock::now() - g_pressT0).count();
 		}
 
-		bool WaitForPreviousHold(bool& pending, bool& power)
+		bool WaitForPreviousHold(bool& pending, bool& power, bool tried)
 		{
 			if (!HoldGate::Enabled()) return false;
-			if (g_holdStarted.load() && !g_releasing.load() && !g_releaseRequested && g_holdStartTime >= g_pressT0) {
+			if (tried && g_holdStarted.load() && !g_releasing.load() && !g_releaseRequested && g_holdStartTime >= g_pressT0) {
 				pending = false;
 				power = true;
 				g_lhHoldStage = 0;
@@ -2443,6 +2547,7 @@ namespace VPC::DualMounted
 			else g_chordButtons |= other;
 			g_dualChord = {};
 			g_dualChord.stage = DualChord::Stage::kWait;
+			g_dualChord.hands = TapHands(pc);
 			g_dualChord.at = g_dualChord.seen[0] = g_dualChord.seen[1] = now;
 			g_pressT0 = now;
 			if (GetConfig().logDiagnostics) {
@@ -2456,23 +2561,34 @@ namespace VPC::DualMounted
 			auto& c = g_dualChord;
 			if (c.stage == DualChord::Stage::kSent) c.lifted = true;
 			if (c.stage != DualChord::Stage::kWait && c.stage != DualChord::Stage::kPower) return;
-			const bool late = c.stage == DualChord::Stage::kPower;
+			if (g_lostNow || c.hands != TapHands(pc) || g_dualBlockingActive || Dodge::IsDodging(pc)) {
+				c.stage = DualChord::Stage::kNone;
+				g_chordRetry = 0.0f;
+				return;
+			}
+			const bool late = c.stage == DualChord::Stage::kPower ||
+				DualChord::Clock::now() - c.at >= std::chrono::duration<float>(std::max(HoldGate::PowerDelay(), 0.25f));
 			c.stage = DualChord::Stage::kNone;
+			if (late && !AttackCompat::OtherAttacks()) {
+				g_chordAction = RE::DEFAULT_OBJECT::kActionDualPowerAttack;
+				QueueChord(pc, 0.60f, true);
+				return;
+			}
 			const auto& cfg = GetConfig();
 			g_tapPending = false;
 			const bool theirTap = AttackCompat::PairTapForAll() && SpecialPair(pc);
 			if (BothHandsEmpty(pc) && !theirTap) {
 				g_chordRetry = 0.0f;
 				if (cfg.dualWieldAlternation != 2 || std::chrono::steady_clock::now() - g_lastDwAttack > std::chrono::milliseconds(2500)) g_holdRight = true;
-				QueueTap(0.8f);
+				QueueTap(pc, 0.8f);
 				g_tapRetryFlips = true;
 				g_fistPair = true;
 			} else if (!theirTap && SpecialPair(pc) && !TwoOneHanded(pc)) {
 				g_chordAction = LeftWeaponOnly(pc) ? RE::DEFAULT_OBJECT::kActionLeftPowerAttack : RE::DEFAULT_OBJECT::kActionRightPowerAttack;
-				g_chordRetry = 0.35f;
+				QueueChord(pc, 0.60f);
 			} else {
 				g_chordAction = RE::DEFAULT_OBJECT::kActionDualAttack;
-				g_chordRetry = 0.8f;
+				QueueChord(pc, 0.8f);
 			}
 			if (cfg.logDiagnostics) {
 				logger::info("Both buttons: {} at {:.0f} ms -> {}", late ? "let go before the power attack was accepted" : "tap", MsSincePress(),
@@ -2503,7 +2619,7 @@ namespace VPC::DualMounted
 			}
 			const auto lost = std::chrono::milliseconds(250);
 			const char* why = !cfg.enabled || !ChordPowerAllowed(pc) || Dodge::IsDodging(pc) ? "not possible any more" :
-				!DualChordPair(pc) ? "other weapons in hand" :
+				(!DualChordPair(pc) || c.hands != TapHands(pc)) ? "other weapons in hand" :
 				now - c.seen[0] > lost || now - c.seen[1] > lost ? "a button's release was lost" : nullptr;
 			if (!why && g_pairTheirs && IsPlayerMeleeAttacking(pc)) why = "One Click Power Attack has answered the Block button";
 			if (why) {
@@ -2520,7 +2636,7 @@ namespace VPC::DualMounted
 				if (cfg.logDiagnostics) logger::info("Both buttons: held {:.0f} ms -> dual power attack", MsSincePress());
 			}
 			g_chordAction = RE::DEFAULT_OBJECT::kActionDualPowerAttack;
-			g_chordRetry = 0.35f;
+			QueueChord(pc, 0.60f);
 		}
 
 		class DualMountedAnimSink final : public RE::BSTEventSink<RE::BSAnimationGraphEvent>
@@ -2931,7 +3047,7 @@ namespace VPC::DualMounted
 					dropped = "Block was let go";
 					if (p.swing && (bashing || state == RE::ATTACK_STATE_ENUM::kNone) && VpcDecidesHold(pc, false)) {
 						dropped = "Block was let go, it is a swing now";
-						QueueTap(0.35f);
+						QueueTap(pc, 0.35f, false, false);
 						g_tapRetryFlips = false;
 						g_tapRetryAction = RE::DEFAULT_OBJECT::kActionRightAttack;
 					}
@@ -3129,7 +3245,6 @@ namespace VPC::DualMounted
 		};
 		BlockRelease g_blkRelease;
 		bool g_blkReleaseNow{ false };
-		bool g_lostNow{ false };
 		std::array<bool, 3> g_physUpProven{ true };
 		void HookedAttackBlockProcessButton(RE::PlayerInputHandler* self, RE::ButtonEvent* ev, RE::PlayerControlsData* data);
 
@@ -3762,6 +3877,8 @@ namespace VPC::DualMounted
 			g_blkPending = g_blkDeferred = false;
 			g_tapRetry = g_chordRetry = 0.0f;
 			g_tapRetryFlips = g_fistPair = g_tapPending = g_parryPending = false;
+			g_powerPress = {};
+			g_powerReceipt = {};
 			g_lhHoldStage = 0;
 			g_dualChord.stage = DualChord::Stage::kNone;
 			if (!running) {
@@ -4157,7 +4274,7 @@ namespace VPC::DualMounted
 			if (ev->IsDown()) {
 				me.spent = me.late = false;
 				if (g_pressOwner == (a_off ? 0 : 1) && RealDown(!a_off)) {
-					if (g_atkPower) {
+					if (g_atkPower || (g_atkPending && g_powerPress.qualified)) {
 						me.late = true;
 						return true;
 					}
@@ -4179,7 +4296,7 @@ namespace VPC::DualMounted
 			if (!me.spent && !me.late) return false;
 			if (!up) return true;
 			if (std::exchange(me.late, false) && ev->HeldDuration() < 0.4f && !g_dualBlockingActive && !pc->IsBlocking()) {
-				QueueTap(0.8f);
+				QueueTap(pc, 0.8f);
 				g_tapRetryFlips = false;
 				g_tapRetryAction = a_off ? RE::DEFAULT_OBJECT::kActionLeftAttack : RE::DEFAULT_OBJECT::kActionRightAttack;
 			}
@@ -4203,6 +4320,293 @@ namespace VPC::DualMounted
 			}
 			const bool on;
 		};
+
+		void BeginPowerPress(RE::PlayerCharacter* pc, bool left, bool airborne)
+		{
+			if (left) g_atkPending = false;
+			else g_latkPending = false;
+			g_lhHoldStage = 0;
+			g_powerPress = {};
+			auto& q = g_powerPress;
+			q.hands = TapHands(pc);
+			q.left = left;
+			q.ground = !airborne && !pc->IsOnMount() && !Offsets::InMidair(pc) && !AttackCompat::OtherAttacks();
+			q.recovery = q.ground && (g_holdStarted.load() || g_releasing.load() ||
+				g_powerReceipt.Pending(PowerPress::Clock::now()) || PoseEngine::HoldReleaseActive());
+		}
+
+		bool CanKeepPower(RE::PlayerCharacter* pc, const PowerPress& q)
+		{
+			return q.ground && GetConfig().holdAttack && !AttackCompat::OtherAttacks() && !AttackCompat::HoldAside() &&
+				GroundAttackValid(pc) && (!pc->IsBlocking() || FistBlockLingers(pc)) && q.hands == TapHands(pc);
+		}
+
+		bool KeepPowerOnUp(RE::PlayerCharacter* pc, bool left, float held, float threshold)
+		{
+			auto& q = g_powerPress;
+			if (q.left != left || q.released || !q.ground || !HoldGate::Enabled()) return false;
+			if (!q.qualified && (held < threshold || g_made != Made::kNo || !HoldGate::Enabled())) return false;
+			if (g_lostNow || g_made != Made::kNo || !CanKeepPower(pc, q)) {
+				g_lhHoldStage = 0;
+				q = {};
+				return true;
+			}
+			StopQueuedSwings();
+			q.released = true;
+			q.up = PowerPress::Clock::now();
+			if (!q.qualified) {
+				q.firstTry = q.up;
+				q.qualified = true;
+			}
+			if (GetConfig().logDiagnostics) logger::info("Hold decide: queued released {} power attack", left ? "left" : "main");
+			return true;
+		}
+
+		void AttemptPower(RE::PlayerCharacter* pc, RE::bhkCharacterController* airCtrl, bool& pending, bool& power)
+		{
+			auto& q = g_powerPress;
+			const auto& cfg = GetConfig();
+			if (!q.qualified) {
+				StopQueuedSwings();
+				q.firstTry = PowerPress::Clock::now();
+				q.qualified = true;
+			}
+			const bool ground = q.ground && !airCtrl && !Offsets::InMidair(pc);
+			if (ground && (!GroundAttackValid(pc) || q.hands != TapHands(pc) || AttackCompat::OtherAttacks())) {
+				g_lhHoldStage = 0;
+				pending = false;
+				return;
+			}
+			if (g_lhHoldStage == 0 && ground && !q.tried && (g_holdStarted.load() || g_releasing.load() ||
+				g_powerReceipt.Pending(PowerPress::Clock::now()) || PoseEngine::HoldReleaseActive())) q.recovery = true;
+			if (WaitForPreviousHold(pending, power, q.tried)) return;
+			if (ground && g_lhHoldStage == 0 && (!FollowUpWindow(pc, true) ||
+				(q.recovery && pc->AsActorState()->GetAttackState() != RE::ATTACK_STATE_ENUM::kNone))) return;
+			q.tried = true;
+			const bool chainAlt = q.chainAlt, offHand = q.offHand, alternateHold = q.alternateHold;
+			const bool alternate = q.alternate, dwVanillaSides = q.dwVanillaSides, unarmedBoth = q.unarmedBoth;
+			const bool useLeft = q.useLeft;
+			auto doAct = [&](RE::DEFAULT_OBJECT a_action) {
+				if (airCtrl) {
+					const ScopedMeleeInput air(*airCtrl);
+					return TryMeleeAction(pc, a_action);
+				}
+				return TryMeleeAction(pc, a_action);
+			};
+			if (q.left) {
+				if (LeftWeaponBesideMagic(pc)) {
+					const auto nowL = std::chrono::steady_clock::now();
+					const bool ok = doAct(RE::DEFAULT_OBJECT::kActionLeftPowerAttack);
+					if (!ok && g_lhHoldStage == 0) {
+						const auto* stL = pc->AsActorState();
+						const auto* avoL = pc->AsActorValueOwner();
+						if (!stL || stL->GetAttackState() != RE::ATTACK_STATE_ENUM::kNone || (avoL && avoL->GetActorValue(RE::ActorValue::kStamina) <= 0.0f)) return;
+						if (!doAct(RE::DEFAULT_OBJECT::kActionLeftAttack)) return;
+						g_lhHoldStage = 1;
+						g_lhHoldT0 = nowL;
+						if (cfg.logDiagnostics) logger::info("Hold decide: left weapon beside magic, its swing starts at {:.0f} ms", MsSincePress());
+						return;
+					}
+					if (!ok && nowL - g_lhHoldT0 < std::chrono::milliseconds(400)) return;
+					g_lhHoldStage = 0;
+					pending = false;
+					power = ok;
+					if (cfg.logDiagnostics) logger::info("Hold decide: power (left weapon beside magic) at {:.0f} ms accepted={}{}", MsSincePress(), ok, ok ? "" : ", the swing stays a normal attack");
+					return;
+				}
+				const bool ok = doAct(RE::DEFAULT_OBJECT::kActionLeftPowerAttack);
+				if (cfg.logDiagnostics && (ok || !g_powerRejectLogged)) {
+					logger::info("Hold decide: power (left button) at {:.0f} ms accepted={}", MsSincePress(), ok);
+					g_powerRejectLogged = !ok;
+				}
+				if (ok) {
+					pending = false;
+					power = true;
+				}
+				return;
+			}
+
+			if (chainAlt && g_lhHoldStage == 0 &&
+				std::chrono::steady_clock::now() - g_lastDwAttack > std::chrono::milliseconds(2500)) {
+				g_holdRight = true;
+			}
+			const bool leftTurn = offHand || (alternateHold && !g_holdRight);
+			bool ok = false;
+
+			const bool rightEmpty = !pc->GetEquippedObject(false);
+			if (rightEmpty && (useLeft || unarmedBoth)) {
+				auto* stA = pc->AsActorState();
+				auto* avo = pc->AsActorValueOwner();
+				const bool free = stA && stA->GetAttackState() == RE::ATTACK_STATE_ENUM::kNone;
+				const bool stamina = !avo || avo->GetActorValue(RE::ActorValue::kStamina) > 0.0f;
+				if (g_lhHoldStage == 0 && free && stamina) {
+					g_fistHoldLeft = leftTurn && unarmedBoth;
+					bool started = false;
+					g_fistDirect = false;
+					if (g_fistHoldLeft && cfg.holdRaiseTime > 0.01f) {
+						started = true;
+						g_fistDirect = true;
+					} else if (g_fistHoldLeft) {
+						SetVPCGlobal(Forms::GLOB_H2HDB_DWEnable, 0.0f);
+						SetVPCGlobal(Forms::GLOB_H2HDB_H2HEnable, 0.0f);
+						started = doAct(RE::DEFAULT_OBJECT::kActionLeftAttack);
+						SetVPCGlobal(Forms::GLOB_H2HDB_DWEnable, DWEnableConfigured());
+						SetVPCGlobal(Forms::GLOB_H2HDB_H2HEnable, H2HEnableConfigured());
+					} else {
+						started = doAct(RE::DEFAULT_OBJECT::kActionRightAttack);
+					}
+					if (started) {
+						g_lhHoldStage = 1;
+						g_lhHoldT0 = std::chrono::steady_clock::now() - (g_fistDirect ? kLeftFistStep2Delay : std::chrono::steady_clock::duration::zero());
+						g_tapRetry = 0.0f; g_tapRetryFlips = false;
+					}
+					if (cfg.logDiagnostics && (started || !g_powerRejectLogged)) {
+						logger::info("Hold decide: fist hold step 1 ({} punch) at {:.0f} ms accepted={}",
+							g_fistHoldLeft ? "left" : "right", MsSincePress(), started);
+					}
+				} else if (g_lhHoldStage == 1) {
+					const auto age = std::chrono::steady_clock::now() - g_lhHoldT0;
+					const auto wait = g_fistHoldLeft ? kLeftFistStep2Delay : kRightFistStep2Delay;
+					if (age >= wait) {
+						const auto idle = g_fistHoldLeft ? kIdleH2HLeftPower : kIdleH2HRightPower;
+						const char* idleEvent = g_fistHoldLeft ? "attackPowerStartForwardH2HLeftHand" : "attackPowerStartForwardH2HRightHand";
+						if (airCtrl) {
+							const ScopedMeleeInput air(*airCtrl);
+							ok = PlayIdleForm(pc, idle);
+						} else {
+							ok = PlayIdleForm(pc, idle);
+						}
+						if (!ok && age >= wait + std::chrono::milliseconds(120)) {
+							ok = pc->NotifyAnimationGraph(idleEvent);
+							if (cfg.logDiagnostics) logger::info("Hold decide: fist power idle refused, sent {} directly accepted={}", idleEvent, ok);
+						}
+						if (ok || age >= wait + std::chrono::milliseconds(400)) {
+							if (!ok && g_fistDirect) {
+								SetVPCGlobal(Forms::GLOB_H2HDB_DWEnable, 0.0f);
+								SetVPCGlobal(Forms::GLOB_H2HDB_H2HEnable, 0.0f);
+								const bool punched = doAct(RE::DEFAULT_OBJECT::kActionLeftAttack);
+								SetVPCGlobal(Forms::GLOB_H2HDB_DWEnable, DWEnableConfigured());
+								SetVPCGlobal(Forms::GLOB_H2HDB_H2HEnable, H2HEnableConfigured());
+								if (cfg.logDiagnostics) logger::info("Hold decide: left fist power idle refused, plain left punch instead accepted={}", punched);
+							}
+							if (!ok) {
+								if (cfg.logDiagnostics) logger::info("Hold decide: fist hold step 2 failed, the punch stays a normal attack");
+								pending = false;
+								if (alternateHold) g_holdRight = offHand || !g_holdRight;
+								g_lastDwAttack = std::chrono::steady_clock::now();
+							}
+							g_lhHoldStage = 0;
+						}
+					}
+				}
+			} else if (leftTurn && dwVanillaSides) {
+				SetDWAGlobal(1.0f);
+
+				auto* stA = pc->AsActorState();
+				auto* avo = pc->AsActorValueOwner();
+				const bool free = stA && stA->GetAttackState() == RE::ATTACK_STATE_ENUM::kNone;
+				const bool stamina = !avo || avo->GetActorValue(RE::ActorValue::kStamina) > 0.0f;
+				if (g_lhHoldStage == 0 && free && stamina) {
+					SetVPCGlobal(Forms::GLOB_H2HDB_DWEnable, 0.0f);
+					const bool started = doAct(RE::DEFAULT_OBJECT::kActionLeftAttack);
+					SetVPCGlobal(Forms::GLOB_H2HDB_DWEnable, DWEnableConfigured());
+					if (started) {
+						g_lhHoldStage = 1;
+						g_fistDirect = false;
+						g_lhHoldT0 = std::chrono::steady_clock::now();
+					}
+					if (cfg.logDiagnostics) logger::info("Hold decide: left hold step 1 (left swing) at {:.0f} ms accepted={}", MsSincePress(), started);
+				} else if (g_lhHoldStage == 1) {
+					RE::FormID idle = kIdleLHPowerInPlace;
+					const char* idleEvent = "attackPowerStartInPlaceLeftHand";
+					if (auto* c = pc->GetCharController()) {
+						RE::hkVector4 v{};
+						c->GetLinearVelocityImpl(v);
+						const float ws = RE::bhkWorld::GetWorldScale();
+						const float vx = v.quad.m128_f32[0] / ws, vy = v.quad.m128_f32[1] / ws;
+						if (std::hypot(vx, vy) > 60.0f) {
+							const float yaw = pc->GetAngleZ();
+							const float fwd = vx * std::sin(yaw) + vy * std::cos(yaw);
+							const float rgt = vx * std::cos(yaw) - vy * std::sin(yaw);
+							if (std::abs(fwd) >= std::abs(rgt)) {
+								idle = fwd > 0.0f ? kIdleLHPowerForward : kIdleLHPowerBack;
+								idleEvent = fwd > 0.0f ? "attackPowerStartForwardLeftHand" : "attackPowerStartBackLeftHand";
+							} else {
+								idle = rgt > 0.0f ? kIdleLHPowerRight : kIdleLHPowerLeft;
+								idleEvent = rgt > 0.0f ? "attackPowerStartRightLeftHand" : "attackPowerStartLeftLeftHand";
+							}
+						}
+					}
+					SetVPCGlobal(Forms::GLOB_H2HDB_DWEnable, 0.0f);
+					if (airCtrl) {
+						const ScopedMeleeInput air(*airCtrl);
+						ok = PlayIdleForm(pc, idle);
+					} else {
+						ok = PlayIdleForm(pc, idle);
+					}
+					SetVPCGlobal(Forms::GLOB_H2HDB_DWEnable, DWEnableConfigured());
+					const auto age = std::chrono::steady_clock::now() - g_lhHoldT0;
+					if (!ok && age >= std::chrono::milliseconds(120)) {
+						ok = pc->NotifyAnimationGraph(idleEvent);
+						if (cfg.logDiagnostics) logger::info("Hold decide: left power idle refused, sent {} directly accepted={}", idleEvent, ok);
+					}
+					if (ok || age >= std::chrono::milliseconds(400)) {
+						if (!ok) {
+							if (cfg.logDiagnostics) logger::info("Hold decide: left hold step 2 failed, the left swing stays a normal attack");
+							pending = false;
+							if (!SwingSideKnown()) g_holdRight = offHand || !g_holdRight;
+							g_lastDwAttack = std::chrono::steady_clock::now();
+						}
+						g_lhHoldStage = 0;
+					}
+				}
+			} else if (leftTurn) {
+				if (alternate) SetDWAGlobal(1.0f);
+
+				SetVPCGlobal(Forms::GLOB_H2HDB_DWEnable, 0.0f);
+				SetVPCGlobal(Forms::GLOB_H2HDB_H2HEnable, 0.0f);
+				ok = doAct(RE::DEFAULT_OBJECT::kActionLeftPowerAttack);
+				SetVPCGlobal(Forms::GLOB_H2HDB_DWEnable, DWEnableConfigured());
+				SetVPCGlobal(Forms::GLOB_H2HDB_H2HEnable, cfg.unarmedBlockMode == 0 ? 0.0f : 1.0f);
+			} else {
+				if (alternate) SetDWAGlobal(1.0f);
+				ok = doAct(RE::DEFAULT_OBJECT::kActionRightPowerAttack);
+			}
+			if (cfg.logDiagnostics && (ok || !g_powerRejectLogged)) {
+				logger::info("Hold decide: power ({}) at {:.0f} ms accepted={}",
+					dwVanillaSides ? (leftTurn ? "dual, left" : "dual, right") : unarmedBoth ? (g_fistHoldLeft ? "unarmed, left fist" : "unarmed, right fist")
+					: useLeft ? "right fist, left weapon" : "right hand",
+					MsSincePress(), ok);
+				g_powerRejectLogged = !ok;
+			}
+			if (ok) {
+				pending = false;
+				power = true;
+				if (alternateHold) g_holdRight = offHand || !g_holdRight;
+				g_lastDwAttack = std::chrono::steady_clock::now();
+				g_tapRetry = 0.0f; g_tapRetryFlips = false;
+			}
+		}
+
+		void ProcessPower(RE::PlayerCharacter* pc, RE::bhkCharacterController* airCtrl, bool& pending, bool& power)
+		{
+			const auto& q = g_powerPress;
+			AttemptPower(pc, airCtrl, pending, power);
+			if (power && q.ground && !airCtrl) RecordAttack(pc, true, q.released);
+		}
+
+		void UpdateReleasedPower(RE::PlayerCharacter* pc)
+		{
+			auto& q = g_powerPress;
+			if (!q.released) return;
+			if (!q.Live(PowerPress::Clock::now()) || !CanKeepPower(pc, q)) {
+				DropReleasedPower();
+				return;
+			}
+			bool pending = true, power = false;
+			ProcessPower(pc, nullptr, pending, power);
+			if (!pending) DropReleasedPower();
+		}
 
 		void HookedAttackBlockProcessButton(RE::PlayerInputHandler* self, RE::ButtonEvent* ev, RE::PlayerControlsData* data)
 		{
@@ -4239,6 +4643,7 @@ namespace VPC::DualMounted
 						g_lmbDown = !Keys::LetGo(*ev);
 						g_lmbSeenT = now;
 						if (ev->IsDown()) {
+							StopQueuedSwings();
 							g_lmbDownT = now;
 							g_lmbHoldBlock = false;
 							g_chordButtons &= ~std::uint8_t{ 2 };
@@ -4275,7 +4680,14 @@ namespace VPC::DualMounted
 								if (cfg.dualWieldAddon && cfg.dualWieldAlternation == 2) {
 									SetDWAGlobal(1.0f);
 								}
-								TryMeleeAction(pc, RE::DEFAULT_OBJECT::kActionRightAttack);
+								const bool ground = !Offsets::InMidair(pc) && !pc->IsOnMount() && !AttackCompat::OtherAttacks();
+								const bool ok = (!ground || FollowUpWindow(pc, false)) && TryMeleeAction(pc, RE::DEFAULT_OBJECT::kActionRightAttack);
+								if (ok && ground) RecordAttack(pc, false);
+								else if (!ok && ground) {
+									QueueTap(pc, 0.8f);
+									g_tapRetryAction = RE::DEFAULT_OBJECT::kActionRightAttack;
+									g_tapRetryFlips = false;
+								}
 							}
 							g_lmbHoldBlock = false;
 						}
@@ -4334,7 +4746,10 @@ namespace VPC::DualMounted
 			};
 
 			if ((isRightAtk || isLeftAtk) && ev->IsDown()) {
-				g_repeatTap = isRightAtk && g_tapRetry > 0.0f && g_lightRetry && g_lightHands == TapHands(pc) && SingleMeleeTap(pc);
+				DropReleasedPower();
+				g_chordRetry = 0.0f;
+				g_repeatTap = isRightAtk && g_tapRetry > 0.0f && g_retryHands == TapHands(pc) &&
+					((g_lightRetry && SingleMeleeTap(pc)) || (chainAlt && g_tapRetryFlips && !offHand));
 			}
 			if ((isRightAtk || isLeftAtk) && ev->IsDown() && !(isRightAtk && g_repeatTap) && !(chainAlt && (isRightAtk || offHand) && g_tapRetryFlips)) {
 				g_tapRetry = 0.0f;
@@ -4451,9 +4866,11 @@ namespace VPC::DualMounted
 					if (auto* st = pc->AsActorState()) st->actorState2.wantBlocking = 0;
 					pc->NotifyAnimationGraph("blockStop");
 				}
-				const bool ok = !wasBlocking && doAct(action);
+				const bool owned = !airCtrl && !theirs;
+				const bool ok = !wasBlocking && (!owned || FollowUpWindow(pc, true)) && doAct(action);
+				if (ok && owned) RecordAttack(pc, true);
 				if (!ok) {
-					g_chordRetry = 0.35f;
+					QueueChord(pc, 0.60f);
 					g_chordAction = action;
 				}
 				if (cfg.logDiagnostics) logger::info("Both buttons: power attack ({}, first press {} by {}) accepted={}{}",
@@ -4523,189 +4940,37 @@ namespace VPC::DualMounted
 				if (ev->IsDown()) {
 					g_atkPending = true;
 					g_atkPower = false;
+					BeginPowerPress(pc, false, airCtrl != nullptr);
+					auto& q = g_powerPress;
+					q.chainAlt = chainAlt;
+					q.offHand = offHand;
+					q.alternateHold = alternateHold;
+					q.alternate = alternate;
+					q.dwVanillaSides = dwVanillaSides;
+					q.unarmedBoth = unarmedBoth;
+					q.useLeft = g_rUseLeft;
 					g_lhHoldStage = 0;
 					return;
 				} else if (ev->IsHeld()) {
-					if (g_atkPending && heldFor() >= holdDelay) {
-						if (g_lightRetry) g_tapRetry = 0.0f;
-						if (WaitForPreviousHold(g_atkPending, g_atkPower)) return;
-
-						if (chainAlt && g_lhHoldStage == 0 &&
-							std::chrono::steady_clock::now() - g_lastDwAttack > std::chrono::milliseconds(2500)) {
-							g_holdRight = true;
-						}
-						const bool leftTurn = offHand || (alternateHold && !g_holdRight);
-						bool ok = false;
-
-						const bool rightEmpty = !pc->GetEquippedObject(false);
-						if (rightEmpty && (g_rUseLeft || unarmedBoth)) {
-							auto* stA = pc->AsActorState();
-							auto* avo = pc->AsActorValueOwner();
-							const bool free = stA && stA->GetAttackState() == RE::ATTACK_STATE_ENUM::kNone;
-							const bool stamina = !avo || avo->GetActorValue(RE::ActorValue::kStamina) > 0.0f;
-							if (g_lhHoldStage == 0 && free && stamina) {
-								g_fistHoldLeft = leftTurn && unarmedBoth;
-								bool started = false;
-								g_fistDirect = false;
-								if (g_fistHoldLeft && cfg.holdRaiseTime > 0.01f) {
-									started = true;
-									g_fistDirect = true;
-								} else if (g_fistHoldLeft) {
-									SetVPCGlobal(Forms::GLOB_H2HDB_DWEnable, 0.0f);
-									SetVPCGlobal(Forms::GLOB_H2HDB_H2HEnable, 0.0f);
-									started = doAct(RE::DEFAULT_OBJECT::kActionLeftAttack);
-									SetVPCGlobal(Forms::GLOB_H2HDB_DWEnable, DWEnableConfigured());
-									SetVPCGlobal(Forms::GLOB_H2HDB_H2HEnable, H2HEnableConfigured());
-								} else {
-									started = doAct(RE::DEFAULT_OBJECT::kActionRightAttack);
-								}
-								if (started) {
-									g_lhHoldStage = 1;
-									g_lhHoldT0 = std::chrono::steady_clock::now() - (g_fistDirect ? kLeftFistStep2Delay : std::chrono::steady_clock::duration::zero());
-									g_tapRetry = 0.0f; g_tapRetryFlips = false;
-								}
-								if (cfg.logDiagnostics && (started || !g_powerRejectLogged)) {
-									logger::info("Hold decide: fist hold step 1 ({} punch) at {:.0f} ms accepted={}",
-										g_fistHoldLeft ? "left" : "right", MsSincePress(), started);
-								}
-							} else if (g_lhHoldStage == 1) {
-								const auto age = std::chrono::steady_clock::now() - g_lhHoldT0;
-								const auto wait = g_fistHoldLeft ? kLeftFistStep2Delay : kRightFistStep2Delay;
-								if (age >= wait) {
-									const auto idle = g_fistHoldLeft ? kIdleH2HLeftPower : kIdleH2HRightPower;
-									const char* idleEvent = g_fistHoldLeft ? "attackPowerStartForwardH2HLeftHand" : "attackPowerStartForwardH2HRightHand";
-									if (airCtrl) {
-										const ScopedMeleeInput air(*airCtrl);
-										ok = PlayIdleForm(pc, idle);
-									} else {
-										ok = PlayIdleForm(pc, idle);
-									}
-									if (!ok && age >= wait + std::chrono::milliseconds(120)) {
-										ok = pc->NotifyAnimationGraph(idleEvent);
-										if (cfg.logDiagnostics) logger::info("Hold decide: fist power idle refused, sent {} directly accepted={}", idleEvent, ok);
-									}
-									if (ok || age >= wait + std::chrono::milliseconds(400)) {
-										if (!ok && g_fistDirect) {
-											SetVPCGlobal(Forms::GLOB_H2HDB_DWEnable, 0.0f);
-											SetVPCGlobal(Forms::GLOB_H2HDB_H2HEnable, 0.0f);
-											const bool punched = doAct(RE::DEFAULT_OBJECT::kActionLeftAttack);
-											SetVPCGlobal(Forms::GLOB_H2HDB_DWEnable, DWEnableConfigured());
-											SetVPCGlobal(Forms::GLOB_H2HDB_H2HEnable, H2HEnableConfigured());
-											if (cfg.logDiagnostics) logger::info("Hold decide: left fist power idle refused, plain left punch instead accepted={}", punched);
-										}
-										if (!ok) {
-											if (cfg.logDiagnostics) logger::info("Hold decide: fist hold step 2 failed, the punch stays a normal attack");
-											g_atkPending = false;
-											if (alternateHold) g_holdRight = offHand || !g_holdRight;
-											g_lastDwAttack = std::chrono::steady_clock::now();
-										}
-										g_lhHoldStage = 0;
-									}
-								}
-							}
-						} else if (leftTurn && dwVanillaSides) {
-							SetDWAGlobal(1.0f);
-
-							auto* stA = pc->AsActorState();
-							auto* avo = pc->AsActorValueOwner();
-							const bool free = stA && stA->GetAttackState() == RE::ATTACK_STATE_ENUM::kNone;
-							const bool stamina = !avo || avo->GetActorValue(RE::ActorValue::kStamina) > 0.0f;
-							if (g_lhHoldStage == 0 && free && stamina) {
-								SetVPCGlobal(Forms::GLOB_H2HDB_DWEnable, 0.0f);
-								const bool started = doAct(RE::DEFAULT_OBJECT::kActionLeftAttack);
-								SetVPCGlobal(Forms::GLOB_H2HDB_DWEnable, DWEnableConfigured());
-								if (started) {
-									g_lhHoldStage = 1;
-									g_fistDirect = false;
-									g_lhHoldT0 = std::chrono::steady_clock::now();
-								}
-								if (cfg.logDiagnostics) logger::info("Hold decide: left hold step 1 (left swing) at {:.0f} ms accepted={}", MsSincePress(), started);
-							} else if (g_lhHoldStage == 1) {
-								RE::FormID idle = kIdleLHPowerInPlace;
-								const char* idleEvent = "attackPowerStartInPlaceLeftHand";
-								if (auto* c = pc->GetCharController()) {
-									RE::hkVector4 v{};
-									c->GetLinearVelocityImpl(v);
-									const float ws = RE::bhkWorld::GetWorldScale();
-									const float vx = v.quad.m128_f32[0] / ws, vy = v.quad.m128_f32[1] / ws;
-									if (std::hypot(vx, vy) > 60.0f) {
-										const float yaw = pc->GetAngleZ();
-										const float fwd = vx * std::sin(yaw) + vy * std::cos(yaw);
-										const float rgt = vx * std::cos(yaw) - vy * std::sin(yaw);
-										if (std::abs(fwd) >= std::abs(rgt)) {
-											idle = fwd > 0.0f ? kIdleLHPowerForward : kIdleLHPowerBack;
-											idleEvent = fwd > 0.0f ? "attackPowerStartForwardLeftHand" : "attackPowerStartBackLeftHand";
-										} else {
-											idle = rgt > 0.0f ? kIdleLHPowerRight : kIdleLHPowerLeft;
-											idleEvent = rgt > 0.0f ? "attackPowerStartRightLeftHand" : "attackPowerStartLeftLeftHand";
-										}
-									}
-								}
-								SetVPCGlobal(Forms::GLOB_H2HDB_DWEnable, 0.0f);
-								if (airCtrl) {
-									const ScopedMeleeInput air(*airCtrl);
-									ok = PlayIdleForm(pc, idle);
-								} else {
-									ok = PlayIdleForm(pc, idle);
-								}
-								SetVPCGlobal(Forms::GLOB_H2HDB_DWEnable, DWEnableConfigured());
-								const auto age = std::chrono::steady_clock::now() - g_lhHoldT0;
-								if (!ok && age >= std::chrono::milliseconds(120)) {
-									ok = pc->NotifyAnimationGraph(idleEvent);
-									if (cfg.logDiagnostics) logger::info("Hold decide: left power idle refused, sent {} directly accepted={}", idleEvent, ok);
-								}
-								if (ok || age >= std::chrono::milliseconds(400)) {
-									if (!ok) {
-										if (cfg.logDiagnostics) logger::info("Hold decide: left hold step 2 failed, the left swing stays a normal attack");
-										g_atkPending = false;
-										if (!SwingSideKnown()) g_holdRight = offHand || !g_holdRight;
-										g_lastDwAttack = std::chrono::steady_clock::now();
-									}
-									g_lhHoldStage = 0;
-								}
-							}
-						} else if (leftTurn) {
-							if (alternate) SetDWAGlobal(1.0f);
-
-							SetVPCGlobal(Forms::GLOB_H2HDB_DWEnable, 0.0f);
-							SetVPCGlobal(Forms::GLOB_H2HDB_H2HEnable, 0.0f);
-							ok = doAct(RE::DEFAULT_OBJECT::kActionLeftPowerAttack);
-							SetVPCGlobal(Forms::GLOB_H2HDB_DWEnable, DWEnableConfigured());
-							SetVPCGlobal(Forms::GLOB_H2HDB_H2HEnable, cfg.unarmedBlockMode == 0 ? 0.0f : 1.0f);
-						} else {
-							if (alternate) SetDWAGlobal(1.0f);
-							ok = doAct(RE::DEFAULT_OBJECT::kActionRightPowerAttack);
-						}
-						if (cfg.logDiagnostics && (ok || !g_powerRejectLogged)) {
-							logger::info("Hold decide: power ({}) at {:.0f} ms accepted={}",
-								dwVanillaSides ? (leftTurn ? "dual, left" : "dual, right") : unarmedBoth ? (g_fistHoldLeft ? "unarmed, left fist" : "unarmed, right fist")
-								: g_rUseLeft ? "right fist, left weapon" : "right hand",
-								MsSincePress(), ok);
-							g_powerRejectLogged = !ok;
-						}
-						if (ok) {
-							g_atkPending = false;
-							g_atkPower = true;
-							if (alternateHold) g_holdRight = offHand || !g_holdRight;
-							g_lastDwAttack = std::chrono::steady_clock::now();
-							g_tapRetry = 0.0f; g_tapRetryFlips = false;
-						}
+					if (g_atkPending && (g_lhHoldStage == 1 || heldFor() >= holdDelay)) {
+						ProcessPower(pc, airCtrl, g_atkPending, g_atkPower);
 					}
 					return;
 				} else if (Keys::LetGo(*ev)) {
+					if (g_atkPending && KeepPowerOnUp(pc, false, heldFor(), holdDelay)) g_atkPending = false;
 					if (g_atkPending && g_lhHoldStage == 1 && !g_fistDirect) {
 						if (alternateHold && !SwingSideKnown()) g_holdRight = offHand || !g_holdRight;
 						g_lastDwAttack = std::chrono::steady_clock::now();
 						g_atkPending = false;
 						if (cfg.logDiagnostics) logger::info("Hold decide: released during the hold start, the swing / punch stays a tap at {:.0f} ms", MsSincePress());
 					}
-					g_lhHoldStage = 0;
-					if (g_atkPending && g_repeatTap && !offHand && !chainAlt) {
+					if (!g_powerPress.released) g_lhHoldStage = 0;
+					if (g_atkPending && g_repeatTap && !offHand) {
 						if (cfg.logDiagnostics) logger::info("Hold decide: merged repeated tap");
 					} else if (g_atkPending && chainAlt && g_tapRetry > 0.0f) {
 						if (cfg.logDiagnostics) logger::info("Hold decide: tap at {:.0f} ms dropped (a queued tap is waiting)", MsSincePress());
 					} else if (g_atkPending && chainAlt && !g_rUseLeft && !offHand && TapStillPending()) {
-						QueueTap(0.8f);
+						QueueTap(pc, 0.8f);
 						g_tapRetryAction = RE::DEFAULT_OBJECT::kActionRightAttack;
 						g_tapRetryFlips = true;
 						if (cfg.logDiagnostics) logger::info("Hold decide: tap at {:.0f} ms queued behind a tap that has not swung yet", MsSincePress());
@@ -4728,8 +4993,9 @@ namespace VPC::DualMounted
 							if (g_lightHands != hands) g_lightCombo = {};
 							g_lightHands = hands;
 						}
-						const bool ok = (!light || LightWindow(pc)) && doAct(tapAction);
-						if (ok && light) g_lightCombo.Accepted();
+						const bool owned = !airCtrl && !theirs && !pc->IsOnMount() && !Offsets::InMidair(pc);
+						const bool ok = (!owned || FollowUpWindow(pc, false)) && doAct(tapAction);
+						if (ok && owned) RecordAttack(pc, false);
 						if (idlesOff) {
 							SetVPCGlobal(Forms::GLOB_H2HDB_DWEnable, DWEnableConfigured());
 							SetVPCGlobal(Forms::GLOB_H2HDB_H2HEnable, H2HEnableConfigured());
@@ -4738,7 +5004,7 @@ namespace VPC::DualMounted
 						if (chainAlt && ok) MarkTapPending(tapLeft);
 						const float retryWindow = Grip::IsTwoHandStaff() ? 1.25f : 0.8f;
 						if (!ok && !airCtrl) {
-							QueueTap(light ? 1.6f : retryWindow, light);
+							QueueTap(pc, light ? 1.6f : retryWindow, light);
 							g_tapRetryAction = tapAction;
 							g_tapRetryFlips = chainAlt && !offHand;
 						}
@@ -4781,57 +5047,29 @@ namespace VPC::DualMounted
 					logger::info("Block button down: left weapon {} -> decide=VPC", HandItemName(pc->GetEquippedObject(true)));
 				}
 			}
-
-			if (isLeftAtk && g_latkPending && ev->IsHeld() && LeftWeaponBesideMagic(pc)) {
-				if (g_lhHoldStage == 0 && std::min(ev->HeldDuration(), MsSincePress() * 0.001f + 0.02f) < holdDelay) return;
-				if (WaitForPreviousHold(g_latkPending, g_latkPower)) return;
-				const auto nowL = std::chrono::steady_clock::now();
-				const bool ok = doAct(RE::DEFAULT_OBJECT::kActionLeftPowerAttack);
-				if (!ok && g_lhHoldStage == 0) {
-					const auto* stL = pc->AsActorState();
-					const auto* avoL = pc->AsActorValueOwner();
-					if (!stL || stL->GetAttackState() != RE::ATTACK_STATE_ENUM::kNone || (avoL && avoL->GetActorValue(RE::ActorValue::kStamina) <= 0.0f)) return;
-					if (!doAct(RE::DEFAULT_OBJECT::kActionLeftAttack)) return;
-					g_lhHoldStage = 1;
-					g_lhHoldT0 = nowL;
-					if (cfg.logDiagnostics) logger::info("Hold decide: left weapon beside magic, its swing starts at {:.0f} ms", MsSincePress());
-					return;
-				}
-				if (!ok && nowL - g_lhHoldT0 < std::chrono::milliseconds(400)) return;
-				g_lhHoldStage = 0;
-				g_latkPending = false;
-				g_latkPower = ok;
-				if (cfg.logDiagnostics) logger::info("Hold decide: power (left weapon beside magic) at {:.0f} ms accepted={}{}", MsSincePress(), ok, ok ? "" : ", the swing stays a normal attack");
-				return;
-			}
-			if (isLeftAtk && g_lhHoldStage == 1 && g_latkPending && Keys::LetGo(*ev)) {
-				g_lhHoldStage = 0;
-				g_latkPending = false;
-			}
 			if (isLeftAtk && (g_lDecide || g_latkPending || g_latkPower)) {
 				if (ev->IsDown()) {
 					g_latkPending = true;
 					g_latkPower = false;
+					BeginPowerPress(pc, true, airCtrl != nullptr);
 					return;
 				} else if (ev->IsHeld()) {
-					if (g_latkPending && heldFor() >= holdDelay) {
-						if (WaitForPreviousHold(g_latkPending, g_latkPower)) return;
-						const bool ok = doAct(RE::DEFAULT_OBJECT::kActionLeftPowerAttack);
-						if (cfg.logDiagnostics && (ok || !g_powerRejectLogged)) {
-							logger::info("Hold decide: power (left button) at {:.0f} ms accepted={}", MsSincePress(), ok);
-							g_powerRejectLogged = !ok;
-						}
-						if (ok) {
-							g_latkPending = false;
-							g_latkPower = true;
-						}
+					if (g_latkPending && (g_lhHoldStage == 1 || heldFor() >= holdDelay)) {
+						ProcessPower(pc, airCtrl, g_latkPending, g_latkPower);
 					}
 					return;
 				} else if (Keys::LetGo(*ev)) {
+					if (g_latkPending && KeepPowerOnUp(pc, true, heldFor(), holdDelay)) g_latkPending = false;
+					if (g_latkPending && g_lhHoldStage == 1) {
+						g_lhHoldStage = 0;
+						g_latkPending = false;
+					}
 					if (g_latkPending) {
-						const bool ok = doAct(RE::DEFAULT_OBJECT::kActionLeftAttack);
+						const bool owned = !airCtrl && !theirs && !pc->IsOnMount() && !Offsets::InMidair(pc);
+						const bool ok = (!owned || FollowUpWindow(pc, false)) && doAct(RE::DEFAULT_OBJECT::kActionLeftAttack);
+						if (ok && owned) RecordAttack(pc, false);
 						if (!ok && !airCtrl) {
-							QueueTap(0.35f); g_tapRetryFlips = false;
+							QueueTap(pc, 0.35f); g_tapRetryFlips = false;
 							g_tapRetryAction = RE::DEFAULT_OBJECT::kActionLeftAttack;
 						}
 						if (cfg.logDiagnostics) logger::info("Hold decide: left tap at {:.0f} ms accepted={}{}", MsSincePress(), ok, ok ? "" : " (retrying 0.35 s)");
@@ -4908,10 +5146,12 @@ namespace VPC::DualMounted
 				if (Keys::LetGo(*ev)) {
 					if (g_blkPending) {
 						SetVPCGlobal(Forms::GLOB_H2HDB_DWEnable, 0.0f);
-						const bool ok = doAct(RE::DEFAULT_OBJECT::kActionLeftAttack);
+						const bool owned = !airCtrl && !theirs && !pc->IsOnMount() && !Offsets::InMidair(pc);
+						const bool ok = (!owned || FollowUpWindow(pc, false)) && doAct(RE::DEFAULT_OBJECT::kActionLeftAttack);
+						if (ok && owned) RecordAttack(pc, false);
 						SetVPCGlobal(Forms::GLOB_H2HDB_DWEnable, DWEnableConfigured());
 						if (!ok && !airCtrl) {
-							QueueTap(0.35f); g_tapRetryFlips = false;
+							QueueTap(pc, 0.35f); g_tapRetryFlips = false;
 							g_tapRetryAction = RE::DEFAULT_OBJECT::kActionLeftAttack;
 						}
 						if (cfg.logDiagnostics) logger::info("Block button tap: left attack accepted={}", ok);
@@ -4994,7 +5234,17 @@ namespace VPC::DualMounted
 				if (tap.ground && !groundTap()) return;
 				auto* st = pc->AsActorState();
 				const auto action = AirTapAction(pc, tapSide);
-				if (tap.passedChord || !action || !st || !st->IsWeaponDrawn() || st->GetAttackState() != RE::ATTACK_STATE_ENUM::kNone) {
+				if (tap.passedChord || !action || !st || !st->IsWeaponDrawn()) return;
+				if (tap.ground && !a_airCtrl && !unarmedBoth && !AttackCompat::OtherAttacks() && !Offsets::InMidair(pc) && !g_lostNow) {
+					if (FollowUpWindow(pc, false) && TryMeleeAction(pc, *action)) RecordAttack(pc, false);
+					else {
+						QueueTap(pc, 0.8f);
+						g_tapRetryAction = *action;
+						g_tapRetryFlips = false;
+					}
+					return;
+				}
+				if (st->GetAttackState() != RE::ATTACK_STATE_ENUM::kNone) {
 					return;
 				}
 				bool ok = false;
@@ -5103,6 +5353,7 @@ namespace VPC::DualMounted
 
 	void AfterFreeze(RE::PlayerCharacter* a_pc)
 	{
+		StopQueuedSwings();
 		bool cameUp = false, guard = false;
 		for (std::size_t i = 0; i < 2; ++i) {
 			const auto bit = static_cast<std::uint8_t>(1u << i);
@@ -5160,6 +5411,9 @@ namespace VPC::DualMounted
 		g_tapRetry = 0.0f; g_tapRetryFlips = false;
 		g_lightCombo = {};
 		g_lightRetry = g_repeatTap = false;
+		g_powerPress = {};
+		g_powerReceipt = {};
+		g_chordReleased = false;
 		g_lightHands = {};
 		g_rUseLeft = false;
 		g_lhHoldStage = 0;
@@ -5335,7 +5589,7 @@ namespace VPC::DualMounted
 			const bool ground = !BeastCombat::IsBeast(a_pc) && ChordPowerAllowed(a_pc);
 			if (!a_both && ground && !guard && !(CanDualWieldWeaponsNow(a_pc) ? !AttackCompat::OtherAttacks() : VpcDecidesHold(a_pc, false))) {
 				g_chordAction = LeftWeaponOnly(a_pc) ? RE::DEFAULT_OBJECT::kActionLeftPowerAttack : RE::DEFAULT_OBJECT::kActionRightPowerAttack;
-				g_chordRetry = 0.8f;
+				QueueChord(a_pc, 0.8f);
 				g_pairTheirs = false;
 				g_pressT0 = now;
 			} else {
@@ -6267,7 +6521,8 @@ namespace VPC::DualMounted
 
 	bool IsChargingMelee(RE::PlayerCharacter* a_pc)
 	{
-		return MeleeHoldRunning(a_pc) || (g_lightCombo.sent && a_pc && g_lightHands == TapHands(a_pc));
+		return MeleeHoldRunning(a_pc) || g_powerPress.released || g_powerReceipt.Pending(PowerPress::Clock::now()) ||
+			(g_lightCombo.sent && a_pc && g_lightHands == TapHands(a_pc));
 	}
 
 	void CancelMeleeTap(RE::PlayerCharacter* a_pc)
@@ -6294,7 +6549,7 @@ namespace VPC::DualMounted
 	void UpdateHold(float dt)
 	{
 		auto* pc = RE::PlayerCharacter::GetSingleton();
-		if (!pc || !pc->Get3D()) { PublishHeldMovement(nullptr, false, dt); return; }
+		if (!pc || !pc->Get3D()) { StopQueuedSwings(); PublishHeldMovement(nullptr, false, dt); return; }
 		const auto* viewCam = RE::PlayerCamera::GetSingleton();
 		const bool firstView = viewCam && viewCam->IsInFirstPerson() && !BeastFirstPerson::Active() && !BeastFirstPerson::Changing();
 		AttackCompat::Update(firstView);
@@ -6303,7 +6558,16 @@ namespace VPC::DualMounted
 		static bool s_theirs = false;
 		if (std::exchange(s_theirs, AttackCompat::OtherAttacks()) != AttackCompat::OtherAttacks()) SetDWAGlobal(cfg.dualWieldAddon && cfg.dualWieldControls && cfg.dualWieldAlternation != 0 ? 1.0f : -1.0f);
 		auto* st = pc->AsActorState();
-		if (g_lightCombo.sent && st) g_lightCombo.Observe(st->GetAttackState(), dt);
+		if (!cfg.enabled || Dodge::IsDodging(pc)) {
+			if (g_powerPress.released) DropReleasedPower();
+			g_powerReceipt = {};
+		}
+		if (g_powerReceipt.Pending(PowerPress::Clock::now()) && (!st || st->GetWeaponState() != RE::WEAPON_STATE::kDrawn ||
+			g_lightHands != TapHands(pc) || pc->IsDead())) g_powerReceipt = {};
+		if (g_lightCombo.sent && st) {
+			if (g_lightHands != TapHands(pc)) g_lightCombo = {};
+			else g_lightCombo.Observe(st->GetAttackState(), dt);
+		}
 		if (st && st->GetAttackState() != RE::ATTACK_STATE_ENUM::kNone) g_attackBusyAt = std::chrono::steady_clock::now();
 
 		EndLostButtons(pc);
@@ -6879,17 +7143,17 @@ namespace VPC::DualMounted
 		}
 		UpdateBashPress(pc, st, dt);
 
+		UpdateReleasedPower(pc);
 		UpdateDualChord(pc, dt);
+		if ((g_tapRetry > 0.0f || g_chordRetry > 0.0f) && (!GroundAttackValid(pc) ||
+			g_retryHands != TapHands(pc) || g_retryForeign != AttackCompat::OtherAttacks())) StopQueuedSwings();
 
-		if (g_chordRetry > 0.0f && (!st || st->GetWeaponState() != RE::WEAPON_STATE::kDrawn || Offsets::InMidair(pc) ||
-									 pc->IsOnMount() || Dodge::IsDodging(pc))) {
-			g_chordRetry = 0.0f;
-		}
 		if (g_chordRetry > 0.0f && g_pairTheirs && IsPlayerMeleeAttacking(pc)) {
 			g_chordRetry = 0.0f;
 			if (cfg.logDiagnostics) logger::info("Both buttons: left to One Click Power Attack, its attack runs");
 		}
 		if (g_chordRetry > 0.0f) {
+			if (g_releaseRequested && !IsDualAction(g_chordAction)) g_chordReleased = true;
 			g_chordRetry -= dt;
 			if (st && st->actorState2.wantBlocking) st->actorState2.wantBlocking = 0;
 			const bool dual = IsDualAction(g_chordAction);
@@ -6906,7 +7170,8 @@ namespace VPC::DualMounted
 				g_chordAction = wasTap ? RE::DEFAULT_OBJECT::kActionDualPowerAttack : RE::DEFAULT_OBJECT::kActionDualAttack;
 				what = wasTap ? "dual power attack (the other mod refuses the dual attack)" : "dual attack (the other mod refuses the dual power attack)";
 			}
-			if (free && TryMeleeAction(pc, g_chordAction)) {
+			if (g_chordRetry > 0.0f && free && FollowUpWindow(pc, !wasTap) && TryMeleeAction(pc, g_chordAction)) {
+				RecordAttack(pc, !wasTap, g_chordReleased);
 				s_refused = 0;
 				if (cfg.logDiagnostics) logger::info("Both buttons: {} accepted{} at {:.0f} ms", what, dual ? "" : " on retry", MsSincePress());
 				g_chordRetry = 0.0f;
@@ -6925,17 +7190,14 @@ namespace VPC::DualMounted
 			}
 		}
 
-		if (g_tapRetry > 0.0f && (g_tapStaff != Grip::IsStaffMelee() || (pc->IsBlocking() && !FistBlockLingers(pc)) || g_dualBlockingActive || !st || st->GetWeaponState() != RE::WEAPON_STATE::kDrawn ||
-								  Offsets::InMidair(pc) || pc->IsOnMount() || Dodge::IsDodging(pc))) {
+		if (g_tapRetry > 0.0f && (g_tapStaff != Grip::IsStaffMelee() || (pc->IsBlocking() && !FistBlockLingers(pc)))) {
 			g_tapRetry = 0.0f; g_tapRetryFlips = false;
 		}
-		if (g_tapRetry > 0.0f && g_lightRetry && (!cfg.enabled || pc->IsDead() || pc->IsInKillMove() ||
-			st->IsStaggered() || st->GetKnockState() != RE::KNOCK_STATE_ENUM::kNormal ||
-			g_lightHands != TapHands(pc) || !SingleMeleeTap(pc))) g_tapRetry = 0.0f;
+		if (g_tapRetry > 0.0f && g_lightRetry && !SingleMeleeTap(pc)) g_tapRetry = 0.0f;
 		if (g_tapRetry <= 0.0f || !g_tapRetryFlips) g_fistPair = false;
 		if (g_tapRetry > 0.0f) {
 			const bool waitForSwing = g_tapRetryFlips && TapStillPending();
-			if (!waitForSwing) g_tapRetry -= dt;
+			g_tapRetry -= dt;
 			if (g_tapRetryFlips && !waitForSwing) {
 				g_tapRetryAction = g_holdRight ? RE::DEFAULT_OBJECT::kActionRightAttack : RE::DEFAULT_OBJECT::kActionLeftAttack;
 			}
@@ -6944,24 +7206,24 @@ namespace VPC::DualMounted
 				SetVPCGlobal(Forms::GLOB_H2HDB_DWEnable, 0.0f);
 				SetVPCGlobal(Forms::GLOB_H2HDB_H2HEnable, 0.0f);
 			}
-			const bool lightReady = !g_lightRetry || (g_tapRetry > 0.0f && LightWindow(pc));
-			const bool retried = !waitForSwing && lightReady && TryMeleeAction(pc, g_tapRetryAction);
+			const bool retried = g_tapRetry > 0.0f && !waitForSwing && FollowUpWindow(pc, false) && TryMeleeAction(pc, g_tapRetryAction);
 			if (leftRetry) {
 				SetVPCGlobal(Forms::GLOB_H2HDB_DWEnable, DWEnableConfigured());
 				SetVPCGlobal(Forms::GLOB_H2HDB_H2HEnable, H2HEnableConfigured());
 			}
 			if (retried) {
-				if (g_lightRetry) g_lightCombo.Accepted();
+				RecordAttack(pc, false);
 				if (cfg.logDiagnostics) logger::info("Hold decide: queued tap ({}) accepted at {:.0f} ms", leftRetry ? "left" : "right", MsSincePress());
 				g_tapRetry = 0.0f;
 				if (g_tapRetryFlips) MarkTapPending(leftRetry);
 				g_tapRetryFlips = false;
 				if (std::exchange(g_fistPair, false)) {
-					QueueTap(0.8f);
+					QueueTap(pc, 0.8f);
 					g_tapRetryFlips = true;
 				}
 			} else if (g_tapRetry <= 0.0f) {
 				g_tapRetryFlips = false;
+				g_repeatTap = false;
 				if (cfg.logDiagnostics) logger::info("Hold decide: queued tap dropped (the engine kept refusing it)");
 			}
 		}
@@ -7005,6 +7267,7 @@ namespace VPC::DualMounted
 			pc->NotifyAnimationGraph("attackStop");
 		}
 
+		g_powerReceipt.Update(g_holdStarted.load(), g_releaseRequested);
 		const bool inHoldState = g_holdStarted.load();
 		if (!inHoldState) {
 			g_releasing = false;

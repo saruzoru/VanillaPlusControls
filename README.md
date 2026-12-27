@@ -6,7 +6,7 @@ SKSE plugin for movement, dodging, target lock, melee combat, riding, swimming a
 
 Grip switching and first-person views for horseback, Vampire Lord and werewolf are experimental. Each defaults to off. Werebears use the werewolf setting. On horseback the camera follows the rider's eyes while Skyrim runs the usual third-person controls and animations.
 
-Rapid taps with one melee weapon on foot queue one follow-up swing. With grip switching enabled, hold Sheathe or use your assigned grip key. A grip change requested during a swing waits for the attack to finish.
+Ground melee attacks queue one follow-up. Extra taps do not stack. Hold attack during a swing to charge the next power attack after recovery. Releasing after the hold threshold keeps the request for up to 0.6 seconds. With grip switching enabled, hold Sheathe or use your assigned grip key. A grip change requested during a swing waits for the attack to finish.
 
 To translate the F1 menu, edit `SKSE/Plugins/VanillaPlusControls_Translations.txt`. Translate the text after each tab, save as UTF-8 and restart Skyrim. Empty translations use English.
 
@@ -20,7 +20,7 @@ The optional NPC dodge setting reads matching roll and sidestep clips from suppo
 
 ## Compatibility
 
-- AE 1.6.1170: grip changes and rapid taps need in-game testing.
+- AE 1.6.1170: grip changes and attack buffering need in-game testing.
 - SE 1.5.97, other 1.6.x versions and 1.7.x: not tested.
 - Skyrim VR: built in, never run. Needs [VR Address Library for SKSEVR](https://www.nexusmods.com/skyrimspecialedition/mods/58101). Please report issues. The horseback eye view is for SE and AE.
 
