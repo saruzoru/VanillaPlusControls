@@ -4,11 +4,13 @@ SKSE plugin for movement, dodging, target lock, melee combat, riding, swimming a
 
 [Download the complete mod](https://github.com/saruzoru/VanillaPlusControls/releases/latest). The source tree contains the plugin code and build tools.
 
-Grip switching and first-person views for horseback, Vampire Lord and werewolf are experimental. Each defaults to off. Werebears use the werewolf setting. On horseback the camera follows the rider's eyes while Skyrim runs the usual third-person controls and animations. In F1 under Riding & forms, adjust Rider camera forward to move the viewpoint. The default is 5.
+Grip switching and first-person views for horseback, Vampire Lord and werewolf are experimental. Each defaults to off. Werebears use the werewolf setting. On horseback the camera follows the rider's eyes while Skyrim runs the usual third-person controls and animations. In F1 under Riding & forms, adjust Rider camera forward to move the viewpoint. The default is 5. Head turn limit sets how far you can look to each side. The default is 90. While the horse moves it is never more than 90.
+
+Hold Block on a horse to guard with a shield, torch or melee weapon. A short press strikes to the left. The other hand holds the reins.
 
 Enable Beast head camera and choose werewolf or Vampire Lord to keep third-person animations and controls. Use the view key or zoom in. Turn the option off for the usual first-person view. The head camera follows the animated head after transformation. Replacer heads may place the eyes differently.
 
-Ground melee attacks queue one follow-up. Extra taps do not stack. Hold attack during a swing to charge the next power attack after recovery. Releasing after the hold threshold keeps the request for up to 0.6 seconds. With grip switching enabled, hold Sheathe or use your assigned grip key. Select a grip during a swing to use it for the next queued melee attack. The current swing finishes in its original grip. With a sword, axe or mace in your right hand, your free hand reaches for the grip or lets go over 0.3 seconds on SE and AE. A grip change can pause the attack timer for up to 0.6 seconds.
+Ground melee attacks queue one follow-up. Extra taps do not stack. Hold attack during a swing to charge the next power attack after recovery. Releasing after the hold threshold keeps the request for up to 0.6 seconds. With grip switching enabled, hold Sheathe or use your assigned grip key. Select a grip during a swing to use it for the next queued melee attack. The current swing finishes in its original grip. With a sword, axe or mace in your right hand, your free hand reaches for the grip or lets go over 0.3 seconds on SE and AE. In a sprint it also does so with the weapon in your left hand. A grip change can pause the attack timer for up to 0.6 seconds.
 
 With Smooth transitions on, arm movement carries into grip changes and attacks. Moving third-person swings adjust the planted foot. With built-in aim assist on, another enemy must stay the better target for 0.12 seconds to draw a swing away from a valid target. Steering overrides the delay.
 
@@ -18,6 +20,8 @@ To translate the F1 menu, edit `SKSE/Plugins/VanillaPlusControls_Translations.tx
 
 The optional NPC dodge setting reads matching roll and sidestep clips from supported OAR packs in The Ultimate Dodge Mod format. Restart after changing the setting.
 
+Fast get-up under Movement > Getting up plays short get-up animations after a knockdown. You and NPCs have a setting each. Turn it off for the game's own animations. Restart after a change.
+
 ## Requirements
 
 - [SKSE64](https://skse.silverlock.org/)
@@ -26,9 +30,9 @@ The optional NPC dodge setting reads matching roll and sidestep clips from suppo
 
 ## Compatibility
 
-- AE 1.6.1170: grip changes during combat, two-handed power attacks at takeoff and both camera views need in-game testing.
+- AE 1.6.1170: grip changes during combat and in a sprint, two-handed power attacks at takeoff, blocking on horseback and both camera views need in-game testing.
 - SE 1.5.97, other 1.6.x versions and 1.7.x: not tested.
-- Skyrim VR: built in, never run. Needs [VR Address Library for SKSEVR](https://www.nexusmods.com/skyrimspecialedition/mods/58101). Please report issues. The horseback and beast head cameras are for SE and AE.
+- Skyrim VR: built in, never run. Needs [VR Address Library for SKSEVR](https://www.nexusmods.com/skyrimspecialedition/mods/58101). Please report issues. Blocking on horseback, grip switching, the horseback camera and the beast head camera are for SE and AE.
 
 `VanillaPlusControls.log` lists every hook as installed or not installed at startup. Reports: set `bLogDiagnostics=1` and include the log and the game version.
 

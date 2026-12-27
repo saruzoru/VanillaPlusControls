@@ -64,11 +64,13 @@ namespace VPC::MountedFirstPerson
 			std::vector<const RE::NiTransform*> was;
 			std::uint32_t frame{ kNotDrawn };
 			std::uint32_t before{ kNotDrawn };
-			bool in{ false }, head{ false };
+			bool in{ false }, whole{ false };
+			bool back{ false };
 		};
 		struct Rigid
 		{
 			RE::NiPointer<RE::NiAVObject> object;
+			std::uint64_t hangs{ 0 };
 			RE::NiTransform was{}, before{};
 			bool in{ false };
 		};
@@ -129,6 +131,17 @@ namespace VPC::MountedFirstPerson
 			EyeFilter filter;
 			float bob{ 0.35f }, scale{ 1.0f };
 			float yaw{ 0.0f }, pitch{ 0.0f };
+			float slip{ 0.0f };
+			float lookWas{ 0.0f };
+			bool lookKnown{ false };
+			bool turning{ false };
+			Reins reins;
+			float keyless{ 0.0f };
+			float sprintGone{ 1.0f };
+			float dtWas{ 0.0f };
+			float pulled{ 0.0f };
+			float headed{ 0.0f };
+			bool rides{ false };
 			RE::NiPoint3 eye{};
 
 			Parts parts;
@@ -178,12 +191,31 @@ namespace VPC::MountedFirstPerson
 		State* g_beastPicture = nullptr;
 
 		using FnUpdate = void (*)(RE::HorseCameraState*, RE::BSTSmartPointer<RE::TESCameraState>&);
+		using FnTurn = void (*)(RE::HorseCameraState*);
 		using FnButton = void (*)(RE::PlayerInputHandler*, RE::ButtonEvent*, RE::PlayerControlsData*);
 		using FnDraw = std::uintptr_t (*)(std::uintptr_t, std::uintptr_t, std::uintptr_t, std::uintptr_t);
 		FnUpdate g_origUpdate{ nullptr };
+		FnTurn g_origTurn{ nullptr };
 		FnButton g_origButton{ nullptr };
 		FnDraw g_origDraw{ nullptr };
 		FnDraw g_origShadow{ nullptr };
+
+		struct Wanted
+		{
+			float unk00[3];
+			float way;
+			float unk10[4];
+			float heading;
+		};
+		static_assert(offsetof(Wanted, way) == 0x0C && offsetof(Wanted, heading) == 0x20);
+		using FnSteer = std::uintptr_t (*)(void*, void*, Wanted*);
+		FnSteer g_origSteer{ nullptr };
+
+		struct Correction
+		{
+			float turn{ 0.0f }, key{ 0.0f };
+		};
+		std::atomic<Correction> g_steer{};
 
 		bool Finite(const RE::NiPoint3& p) { return std::isfinite(p.x) && std::isfinite(p.y) && std::isfinite(p.z); }
 		RE::NiPoint3 ToNi(const V3& v) { return { v.x, v.y, v.z }; }
@@ -251,6 +283,10 @@ namespace VPC::MountedFirstPerson
 			s.in = 0.0f;
 			s.view = s.shot = s.tween = false;
 			s.filter = {};
+			s.slip = 0.0f;
+			s.lookKnown = false;
+			s.reins = {};
+			if (s.want || !s.seated) g_steer.store({});
 			s.lastValid = false;
 			s.apart = 0;
 			s.most = s.mostRaw = s.time = s.mostGap = 0.0f;
@@ -423,7 +459,7 @@ namespace VPC::MountedFirstPerson
 			const auto base = root->world.translate;
 			RE::NiPoint3 to = base + (s.eye - base) * u;
 			to.z += 18.0f * s.scale * std::sin(std::numbers::pi_v<float> * u);
-			const auto turn = s.tween || s.glide.on ? Turn(s.yaw, s.pitch) : root->world.rotate;
+			const auto turn = s.tween || s.glide.on || s.slip != 0.0f ? Turn(s.yaw, s.pitch) : root->world.rotate;
 			PutAt(root, to, turn);
 			if (auto* cam = RE::Main::WorldRootCamera(); cam && u > 0.0f) {
 				const auto off = cam->world.translate - root->world.translate;
@@ -498,13 +534,34 @@ namespace VPC::MountedFirstPerson
 			HoldSmoothCam(s, full && view);
 			if (s.in <= 0.0f) {
 				if (wasIn) Drop(s, "third person");
+				if (float way = 0.0f; g_steer.load().turn != 0.0f && TDMBuiltin::LockTurnsCamera(way)) g_steer.store({});
 				g_origUpdate(self, next);
 				return;
 			}
 			const float want = GetConfig().cameraMovement ? std::clamp(GetConfig().mountedViewBob * 0.01f, 0.0f, 1.0f) : 0.0f;
 			s.bob += ((gettingOff && !GetConfig().keepFirstPerson ? 1.0f : want) - s.bob) * (1.0f - std::exp(-dt / 0.15f));
+			s.slip = std::abs(s.slip) < 0.002f ? 0.0f : s.slip * std::exp(-5.0f * dt);
+			if (const float side = WrapPi(self->freeRotation.x); std::isfinite(side)) {
+				if (!std::exchange(s.lookKnown, false)) {
+					s.lookWas = side;
+					s.headed = std::numeric_limits<float>::quiet_NaN();
+					s.rides = GetExternalMods().hasTDM;
+				}
+				s.pulled = WrapPi(side - s.lookWas);
+				self->freeRotation.x = s.lookWas + s.pulled;
+			}
+			s.turning = true;
 			g_origUpdate(self, next);
+			s.turning = false;
 			if (cam->currentState.get() != self || !cam->cameraRoot || !s.head) return;
+			if (const float side = WrapPi(self->freeRotation.x); std::isfinite(side)) {
+				self->freeRotation.x = s.lookWas = side;
+				s.lookKnown = true;
+				if (g_origSteer) {
+					s.reins.look = side;
+					g_steer.store({ s.reins.Off(), s.reins.key });
+				}
+			}
 			s.shot = true;
 			if (std::exchange(s.tween, false)) s.piecesAge = 20;
 
@@ -514,6 +571,107 @@ namespace VPC::MountedFirstPerson
 					cam->CheckCameraCollision(above, false);
 				}
 			}
+		}
+
+		bool RideKeys(float& key, bool held = false)
+		{
+			const auto* controls = RE::PlayerControls::GetSingleton();
+			if (!controls || (controls->data.fovSlideMode && !held)) return false;
+			const auto& v = controls->data.moveInputVec;
+			if (!(std::hypot(v.x, v.y) >= 0.1f)) return false;
+			key = std::atan2(v.x, v.y);
+			return true;
+		}
+
+		std::uintptr_t HookedSteer(void* self, void* a, Wanted* out)
+		{
+			const auto r = g_origSteer(self, a, out);
+			const auto by = g_steer.load();
+			if (by.turn == 0.0f || !out) return r;
+			if (const auto* controls = RE::PlayerControls::GetSingleton(); controls && controls->data.fovSlideMode) return r;
+			float key = 0.0f;
+			if (!RideKeys(key) || Reins::Other(key, by.key)) {
+				g_steer.store({});
+			} else {
+				out->way += by.turn;
+				out->heading += by.turn;
+			}
+			return r;
+		}
+
+		float TurnToCome(const RE::HorseCameraState* self, bool& moves, float& turned)
+		{
+			const auto ref = self->horseRefHandle.get();
+			const auto* horse = ref ? ref->As<RE::Actor>() : nullptr;
+			if (!horse) return 0.0f;
+			auto& s = S();
+			const float now = horse->GetHeading(false);
+			turned = WrapPi(now - std::exchange(s.headed, now));
+			if (!std::isfinite(turned)) turned = 0.0f;
+			const auto& data = horse->GetActorRuntimeData();
+			const auto* middle = data.currentProcess ? data.currentProcess->middleHigh : nullptr;
+			if (!middle || middle->currentMovementSpeed == 0.0f) return 0.0f;
+			if (!horse->IsHorse() && !(data.race && (data.race->data.flags2.underlying() & 8))) return 0.0f;
+			moves = true;
+			const float turn = WrapPi(self->horseCurrentDirection - now);
+			return std::isfinite(turn) ? turn : 0.0f;
+		}
+
+		void HookedTurn(RE::HorseCameraState* self)
+		{
+			constexpr float kQuarter = 90.0f * kDeg;
+			auto& s = S();
+			if (!s.turning) {
+				g_origTurn(self);
+				return;
+			}
+			bool moves = false;
+			const bool theirs = GetExternalMods().hasTDM;
+			const float set = s.view ? std::clamp(GetConfig().mountedLookLimit, 60.0f, 180.0f) * kDeg : 180.0f * kDeg;
+			Reins::Frame f;
+			f.ride = TurnToCome(self, moves, f.turned);
+
+			const bool ours = !moves && !s.rides;
+			if (!moves) f.ride = -f.turned;
+			f.keys = RideKeys(f.key, s.reins.held);
+			f.dt = std::clamp(RE::GetSecondsSinceLastFrame(), 0.0f, 0.1f);
+			if (f.keys) s.keyless = 0.0f;
+			else if (s.reins.held && (s.keyless += f.dt) < 0.1f) f.keys = f.lost = true, f.key = s.reins.key;
+			f.from = s.lookWas;
+
+			f.own = std::clamp(self->freeRotation.x - s.lookWas, -3.14f, 3.14f);
+			f.most = g_origSteer && (moves || f.keys) ? std::min(set, kQuarter) : moves ? kQuarter : set;
+			f.off = g_steer.load().turn;
+			const bool locked = TDMBuiltin::LockTurnsCamera(f.lock);
+
+			const auto ridden = self->horseRefHandle.get();
+			const auto* mount = ridden ? ridden->As<RE::Actor>() : nullptr;
+			const bool sprints = mount && mount->AsActorState()->IsSprinting();
+			const float length = std::max(f.dt, std::exchange(s.dtWas, f.dt));
+			s.sprintGone = sprints ? 0.0f : s.sprintGone + f.dt;
+			bool drifts = false;
+			if (!locked && theirs && sprints) {
+				drifts = s.pulled * s.lookWas <= 0.0f && std::abs(s.pulled) < 2.2f * (std::abs(std::sin(s.lookWas)) + 0.1f) * length;
+			} else if (!locked && theirs && s.sprintGone < 1.0f) {
+				drifts = std::abs(s.pulled) < 1.7f * length;
+				if (!drifts) s.sprintGone = 1.0f;
+			}
+			if (drifts && s.reins.back) f.own -= s.pulled;
+			const bool reset = !locked && theirs && !drifts && std::abs(s.pulled) > 0.01f * kDeg;
+			f.may = !locked && !reset && (s.view || s.reins.back);
+			if (std::isfinite(f.lock)) f.lock = WrapPi(f.lock - s.headed);
+			if (reset || (theirs && !s.view)) f.most = kPi;
+			if (!g_origSteer && theirs && (moves || f.keys)) f.most = kPi;
+			if (moves && !theirs && std::abs(f.from) > kQuarter) {
+				f.from = std::copysign(kQuarter, f.from);
+				s.slip = WrapPi(s.slip + s.lookWas - f.from);
+			}
+			const float to = (g_origSteer ? s.reins.Step(f) : LookSide(f.from, WrapPi(f.from + f.own), f.most, f.dt, f.ride)) - (ours ? 0.0f : f.ride);
+			if (std::isfinite(to)) self->freeRotation.x = to;
+			if (ours && std::isfinite(s.headed)) self->horseCurrentDirection = s.headed;
+			const float was = self->freeRotation.x;
+			g_origTurn(self);
+			if (!moves && std::abs(f.turned) > 0.05f * kDeg) s.rides = std::abs(WrapPi(self->freeRotation.x - was + f.turned)) < 0.5f * std::abs(f.turned);
 		}
 
 		void ViewKey(State& s, RE::HorseCameraState* st, RE::ButtonEvent* ev, RE::PlayerControlsData* data, bool may)
@@ -573,10 +731,17 @@ namespace VPC::MountedFirstPerson
 			g_origButton(handler, ev, data);
 		}
 
-		bool OfTriangles(RE::BSGeometry* g)
+		bool OfTriangles(const RE::BSGeometry* g)
 		{
 			const auto type = g->GetType().get();
 			return type >= RE::BSGeometry::Type::kTriShape && type <= RE::BSGeometry::Type::kMultiStreamInstanceTriShape;
+		}
+
+		std::uint64_t Hangs(const State& s, const RE::NiAVObject* o)
+		{
+			std::uint64_t hangs = 14695981039346656037ull;
+			for (int i = 0; o && o != s.root.get() && o != s.mount.get() && i < 64; ++i, o = o->parent) hangs = (hangs ^ reinterpret_cast<std::uintptr_t>(o)) * 1099511628211ull;
+			return hangs;
 		}
 
 		void CollectPieces(State& s, RE::PlayerCharacter* pc, bool beast)
@@ -628,6 +793,18 @@ namespace VPC::MountedFirstPerson
 				return false;
 			};
 
+			const auto onBack = [&](const RE::BSGeometry* g) {
+				const auto& biped = pc->GetBiped(false);
+				bool gear = !netimmerse_cast<RE::BSEffectShaderProperty*>(g->GetGeometryRuntimeData().shaderProperty.get()) && OfTriangles(g);
+				const RE::NiAVObject* o = g;
+				for (int i = 0; o && o != s.root.get() && i < 64; ++i, o = o->parent) {
+					const char* name = o->name.c_str() ? o->name.c_str() : "";
+					if (::_strnicmp(name, "NPC ", 4) == 0) return gear && ::_strnicmp(name, "NPC Spine", 9) == 0;
+					for (std::uint32_t j = 0; !gear && biped && j < RE::BIPED_OBJECTS::kTotal; ++j) gear = biped->objects[j].partClone.get() == o;
+				}
+				return false;
+			};
+
 			Bones::Trees trees;
 			const auto headBone = [&](const RE::NiSkinInstance* skin, std::uint32_t i) {
 				auto at = trees.Find(skin, i);
@@ -639,20 +816,19 @@ namespace VPC::MountedFirstPerson
 				return false;
 			};
 			RE::BSVisit::TraverseScenegraphGeometries(s.root.get(), [&](RE::BSGeometry* g) {
-				const bool head = ofHead(g);
+				const bool head = ofHead(g), back = !head && !beast && onBack(g), whole = head || back;
 				const auto& skin = g->GetGeometryRuntimeData().skinInstance;
 				const auto count = Bones::BoneCount(skin.get());
 				if (!count || !skin->boneWorldTransforms) {
-					if (head && OfTriangles(g)) rigid.push_back({ RE::NiPointer<RE::NiAVObject>(g) });
-					else if (head) add(g, false);
+					if (whole && OfTriangles(g)) rigid.push_back({ RE::NiPointer<RE::NiAVObject>(g), back ? Hangs(s, g->parent) : 0 });
+					else if (whole) add(g, false);
 					return RE::BSVisit::BSVisitControl::kContinue;
 				}
 				if (std::ranges::find(skins, skin, &Changed::skin) != skins.end()) return RE::BSVisit::BSVisitControl::kContinue;
 				Changed c{};
-				std::uint64_t hangs = 14695981039346656037ull;
-				for (const RE::NiAVObject* o = g->parent; o && o != s.root.get() && o != s.mount.get(); o = o->parent) hangs = (hangs ^ reinterpret_cast<std::uintptr_t>(o)) * 1099511628211ull;
+				const std::uint64_t hangs = Hangs(s, g->parent);
 				const auto old = std::ranges::find(before, skin, &Changed::skin);
-				if (old != before.end() && old->pointers == skin->boneWorldTransforms && old->parent == skin->rootParent && old->head == head && old->hangs == hangs && old->count == count) {
+				if (old != before.end() && old->pointers == skin->boneWorldTransforms && old->parent == skin->rootParent && old->whole == whole && old->hangs == hangs && old->count == count) {
 					c = std::move(*old);
 					old->skin = nullptr;
 				} else {
@@ -660,10 +836,11 @@ namespace VPC::MountedFirstPerson
 					c.pointers = skin->boneWorldTransforms;
 					c.parent = skin->rootParent;
 					c.hangs = hangs;
-					c.head = head;
+					c.whole = whole;
+					c.back = back;
 					c.count = count;
 					for (std::uint32_t i = 0; i < count; ++i) {
-						if (skin->boneWorldTransforms[i] && (head || headBone(skin.get(), i))) c.bones.push_back(i);
+						if (skin->boneWorldTransforms[i] && (whole || headBone(skin.get(), i))) c.bones.push_back(i);
 					}
 				}
 				c.mesh.reset(g);
@@ -752,7 +929,8 @@ namespace VPC::MountedFirstPerson
 				c.was.clear();
 				c.used.clear();
 				if (c.bones.empty() || !skin->boneWorldTransforms || skin->boneWorldTransforms != c.pointers ||
-					!Attached(s, c.mesh.get()) || Bones::BoneCount(skin) != c.count || c.mesh->GetGeometryRuntimeData().skinInstance.get() != skin) continue;
+					!Attached(s, c.mesh.get()) || Bones::BoneCount(skin) != c.count || c.mesh->GetGeometryRuntimeData().skinInstance.get() != skin ||
+					(c.back && Hangs(s, c.mesh->parent) != c.hangs)) continue;
 				c.was.reserve(c.bones.size());
 				c.used.reserve(c.bones.size());
 				for (const auto i : c.bones) {
@@ -769,7 +947,7 @@ namespace VPC::MountedFirstPerson
 			}
 			for (auto& r : parts.rigid) {
 				auto& o = *r.object;
-				if (r.in || !Attached(s, &o)) continue;
+				if (r.in || !Attached(s, &o) || (r.hangs && Hangs(s, o.parent) != r.hangs)) continue;
 				r.was = o.world;
 				r.before = o.previousWorld;
 				o.world = o.previousWorld = point;
@@ -987,7 +1165,7 @@ namespace VPC::MountedFirstPerson
 				const float yaw = std::atan2(look.x, look.y);
 				const float pitch = std::asin(std::clamp(look.z / length, -1.0f, 1.0f));
 				if (s.entering) s.glide.Begin({}, {}, s.foot.yaw - yaw, s.foot.pitch - pitch, 3.5f);
-				s.yaw = WrapPi(yaw + s.glide.yaw);
+				s.yaw = WrapPi(yaw + s.glide.yaw + s.slip);
 				s.pitch = std::clamp(pitch + s.glide.pitch, -1.5707963f, 1.5707963f);
 			}
 			if (f.apart) {
@@ -1226,6 +1404,18 @@ namespace VPC::MountedFirstPerson
 			return eye + look * kFar;
 		}
 
+		bool ReadsYaw(std::uintptr_t at)
+		{
+			constexpr std::uintptr_t kLong = 0x180;
+			const auto text = REL::Module::get().segment(REL::Segment::textx);
+			if (at < text.address() || at + kLong > text.address() + text.size()) return false;
+			const auto* p = reinterpret_cast<const std::uint8_t*>(at);
+			for (std::uintptr_t i = 0; i + 7 <= kLong; ++i) {
+				if (p[i] == 0x0F && p[i + 1] == 0x58 && (p[i + 2] >> 6) == 2 && *reinterpret_cast<const std::uint32_t*>(p + i + 3) == 0x154) return true;
+			}
+			return false;
+		}
+
 		std::uintptr_t FindUniqueCall(std::uintptr_t from, std::uintptr_t to, std::uintptr_t target)
 		{
 			std::uintptr_t match = 0;
@@ -1310,11 +1500,15 @@ namespace VPC::MountedFirstPerson
 
 		REL::Relocation<std::uintptr_t> state{ RE::VTABLE_HorseCameraState[0] };
 		g_origUpdate = reinterpret_cast<FnUpdate>(state.write_vfunc(0x03, &HookedUpdate));
+		g_origTurn = reinterpret_cast<FnTurn>(state.write_vfunc(0x0E, &HookedTurn));
+		REL::Relocation<std::uintptr_t> horse{ RE::VTABLE_MovementPlannerAgentHorseControls[1] };
+		if (ReadsYaw(reinterpret_cast<const std::uintptr_t*>(horse.address())[2])) g_origSteer = reinterpret_cast<FnSteer>(horse.write_vfunc(2, &HookedSteer));
 		REL::Relocation<std::uintptr_t> input{ RE::VTABLE_HorseCameraState[1] };
 		g_origButton = reinterpret_cast<FnButton>(input.write_vfunc(InputSlot(0x04), &HookedButton));
 		MountedHoodPalette::Install();
 		s.ready = true;
 		const auto base = REL::Module::get().base();
+		if (!g_origSteer) logger::warn("Mounted first person: the function that steers the horse was not found, a key that points back leaves the look behind");
 		logger::info("Mounted first person: ready (frame call {:X}{}, shadow call {}, SmoothCam {}, HideMouthEyes {})", draw - base,
 			reinterpret_cast<std::uintptr_t>(g_origDraw) == REL::Relocation<std::uintptr_t>{ Offsets::MainDraw }.address() ? "" : ", behind another plugin's hook",
 			site ? std::format("{:X}", site - base) : "not found: no shadow of the head", s.smoothCam != nullptr, s.hideMouthEyes);

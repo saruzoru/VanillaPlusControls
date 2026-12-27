@@ -11,6 +11,7 @@
 #include "plain_jumps.h"
 #include "mounted_first_person.h"
 #include "beast_first_person.h"
+#include "inject/behavior_inject.h"
 
 #include <cctype>
 #include <fstream>
@@ -186,6 +187,13 @@ namespace
             return "True Directional Movement handles this setting.";
         if (f.offset == offsetof(Config, otherDodge) && !AttackCompat::OtherDodge()) return "No other dodge mod found.";
         if (f.offset == offsetof(Config, packBlockStamina) && !AttackCompat::BlockStaminaMod()) return "Needs Valhalla Combat, Shield of Stamina or Elden Parry.";
+        if (f.offset == offsetof(Config, fastGetUp) || f.offset == offsetof(Config, npcFastGetUp)) {
+            if (REL::Module::IsVR()) return "Not available in Skyrim VR.";
+            if (!PackOrder::OwnGetUp()) return "Another mod's get-up animations are used.";
+            if (!Inject::CanServe()) return "Needs Add behavior steps at load (Advanced).";
+            if (f.offset == offsetof(Config, fastGetUp) && !ext.hasOAR && (ext.hasDAR || !edit.clipReplacer))
+                return ext.hasDAR ? "Follows the NPC setting. Needs Open Animation Replacer." : "Follows the NPC setting. Needs Load custom animations (Advanced).";
+        }
         if ((f.offset == offsetof(Config, jumpAttacks) && AttackCompat::NoAirAttack()) || (f.offset == offsetof(Config, holdAttack) && AttackCompat::NoHoldStates()))
             return "The animation graph in the game does not have it (see the log).";
         if (ext.hasSkyParkour && g == Group::Sliding) return "SkyParkour handles sliding.";
@@ -203,7 +211,8 @@ namespace
         const bool headAllowed = BeastFirstPerson::HeadStyleAllowed() && MountedFirstPerson::HeadViewAvailable();
         const bool beast = BeastFirstPerson::LeftTo() != nullptr && !(headAllowed && edit.beastHeadCamera);
         const bool formEnabled = edit.werewolfFirstPerson || edit.vampireLordFirstPerson;
-        const bool horseAdjust = f.offset == offsetof(Config, mountedStartFirstPerson) || f.offset == offsetof(Config, mountedViewBob) || f.offset == offsetof(Config, mountedEyeForward);
+        const bool horseAdjust = f.offset == offsetof(Config, mountedStartFirstPerson) || f.offset == offsetof(Config, mountedViewBob) || f.offset == offsetof(Config, mountedEyeForward) ||
+            f.offset == offsetof(Config, mountedLookLimit);
         if (horse && (f.offset == offsetof(Config, mountedFirstPerson) || horseAdjust))
             return std::string_view(MountedFirstPerson::LeftTo()) == "Improved Camera" ? "Improved Camera handles this." : "Another mod handles this.";
         if (beast && (f.offset == offsetof(Config, vampireLordFirstPerson) || f.offset == offsetof(Config, werewolfFirstPerson) ||
@@ -874,7 +883,7 @@ namespace
             startup.sinkOrSwim != edit.sinkOrSwim || startup.injectBehaviors != edit.injectBehaviors || (!startup.enabled && edit.enabled) ||
             startup.jumpAnimations != edit.jumpAnimations || startup.animationPackOrder != edit.animationPackOrder || startup.packPowerAttacks != edit.packPowerAttacks ||
             (airJumps(edit) && !airJumps(startup)) || (startup.extendBoneLists && !edit.extendBoneLists) || (!startup.clawControls && edit.clawControls) ||
-            startup.sneakAttackMove != edit.sneakAttackMove)
+            startup.sneakAttackMove != edit.sneakAttackMove || startup.fastGetUp != edit.fastGetUp || startup.npcFastGetUp != edit.npcFastGetUp)
             Note("Restart Skyrim to finish applying startup changes.");
         ui.space();
         if (wide) {

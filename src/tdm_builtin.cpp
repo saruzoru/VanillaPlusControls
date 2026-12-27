@@ -1192,6 +1192,18 @@ namespace VPC::TDMBuiltin
 		logger::info("Installed built-in CSVO TDM hooks (360 movement, freeRotation guard, deadzones 0.24/0.12, R3 target lock, homing projectiles)");
 	}
 
+	bool LockTurnsCamera(float& heading)
+	{
+		heading = std::numeric_limits<float>::quiet_NaN();
+		if (!g_extTDM || !g_extTDM->GetTargetLockState()) return false;
+		const auto target = g_extTDM->GetCurrentTarget().get();
+		if (const auto* pc = RE::PlayerCharacter::GetSingleton(); pc && target) {
+			const auto way = target->GetPosition() - pc->GetPosition();
+			if (std::hypot(way.x, way.y) > 1.0f) heading = std::atan2(way.x, way.y);
+		}
+		return true;
+	}
+
 	void TryBindExternalTDM()
 	{
 		if (!GetExternalMods().hasTDM) return;

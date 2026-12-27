@@ -639,6 +639,12 @@ namespace VPC::MountedCasting
 		g_arms.store(0);
 	}
 
+	bool Casts()
+	{
+		const auto& s = S();
+		return s.cast[0].on || s.cast[1].on || s.hand[0].start || s.hand[1].start;
+	}
+
 	bool GetArms(Arms& out)
 	{
 		const auto bits = g_arms.load();

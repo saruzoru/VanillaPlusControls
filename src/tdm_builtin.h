@@ -20,6 +20,8 @@ namespace VPC::TDMBuiltin
 
 	bool LockTakesWheel(RE::ButtonEvent* ev);
 	float HoldForView(RE::ButtonEvent* ev);
+
+	bool LockTurnsCamera(float& heading);
 	void GetAnalogMoveVector(float& outX, float& outY);
 	void ResetInputState();
 	bool TurnsFreely();

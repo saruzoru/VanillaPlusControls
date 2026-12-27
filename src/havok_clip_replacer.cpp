@@ -653,6 +653,7 @@ namespace VPC::ClipReplacer
 						if (user.Get("disabled")) disabled = user.Bool("disabled", disabled);
 					}
 				}
+				if (ownPack && PackOrder::IsGetUpPack(entry.path().parent_path())) disabled = !PackOrder::PlayerGetUp();
 				if (!ownPack) {
 					const std::string subName = root.Str("name", PathText::Utf8(entry.path().parent_path().filename()));
 					if (disabled) {
@@ -1246,6 +1247,7 @@ namespace VPC::ClipReplacer
 					relPath.find("\\vpc\\swim\\") != std::string::npos ||
 					relPath.find("\\vpc\\jump\\") != std::string::npos ||
 					relPath.find("\\vpc\\leftcombo\\") != std::string::npos ||
+					(a_player && PackOrder::PlayerGetUp() && relPath.find("\\openanimationreplacer\\vpc-getup\\") != std::string::npos) ||
 
 					relPath.find("\\openanimationreplacer\\vpc-run\\") != std::string::npos ||
 					relPath.find("\\openanimationreplacer\\vpc-fist") != std::string::npos ||

@@ -18,6 +18,7 @@
 #include "hold_views.h"
 #include "keys.h"
 #include "anim_packs.h"
+#include "mounted_block.h"
 #include "mounted_casting.h"
 #include "movement_sprint_jump.h"
 #include "offsets.h"
@@ -3570,7 +3571,7 @@ namespace VPC::DualMounted
 			}
 			g_rawBlkSeenT = std::chrono::steady_clock::now();
 			g_spellGuard.seen[1] = g_rawBlkSeenT;
-			const bool guardOver = g_spellGuard.keep[1] && !g_spellGuard.up;
+			const bool guardOver = (g_spellGuard.keep[1] && !g_spellGuard.up) || MountedBlock::HasPress();
 			if (!guardOver && !st->actorState2.wantBlocking && !st->IsStaggered() && st->GetAttackState() == RE::ATTACK_STATE_ENUM::kNone) st->actorState2.wantBlocking = 1;
 			if (!r.logged && g_rawBlkSeenT - r.at > std::chrono::milliseconds(60)) {
 				r.logged = true;
@@ -4838,6 +4839,7 @@ namespace VPC::DualMounted
 			const auto& cfg = GetConfig();
 			auto* pc = RE::PlayerCharacter::GetSingleton();
 			if (!cfg.enabled || !pc || !ev) {
+				if (const auto* names = RE::UserEvents::GetSingleton(); !cfg.enabled && ev && names && ev->QUserEvent() == names->leftAttack) MountedBlock::PassedBy(*ev);
 				if (!cfg.enabled && BeastAttack::HandBack(self, ev, data, pc, [](RE::PlayerInputHandler* s, RE::ButtonEvent* e, RE::PlayerControlsData* d, RE::PlayerCharacter*) { g_origAttackBlockProcess(s, e, d); })) return;
 				g_origAttackBlockProcess(self, ev, data);
 				return;
@@ -4940,6 +4942,10 @@ namespace VPC::DualMounted
 			bool isRightAtk = us && ue == us->rightAttack;
 			const bool offHand = isLeftAtk && g_offHand && g_made != Made::kKey;
 			if ((isRightAtk || isLeftAtk) && MountedCasting::OnButton(pc, ev, isRightAtk, isLeftAtk)) return;
+			if (isRightAtk || isLeftAtk) {
+				const bool strikes = isRightAtk || g_made == Made::kKey || keyGuards;
+				if (MountedBlock::OnButton(pc, ev, strikes, !strikes)) return;
+			}
 
 			const bool dwVanillaSides = (cfg.dualWieldButtons == 0 || cfg.dualWieldButtons == 2 || keyGuards || g_made == Made::kKey) && CanDualWieldWeaponsNow(pc);
 
@@ -5688,10 +5694,37 @@ namespace VPC::DualMounted
 		return SpellGuardHands(a_pc) ? Way::kSpell : Way::kButton;
 	}
 
+	void SaddleGuard(RE::PlayerCharacter* a_pc, bool a_up)
+	{
+		if (auto* st = a_pc->AsActorState()) st->actorState2.wantBlocking = a_up ? 1 : 0;
+		SetAllGraphsInt(a_pc, "iWantBlock", a_up ? 1 : 0);
+		SetAllGraphsBool(a_pc, "IsBlocking", a_up);
+	}
+
+	void StopSaddleBlow(RE::PlayerCharacter* a_pc)
+	{
+		auto* st = a_pc->AsActorState();
+		const int was = st ? static_cast<int>(st->GetAttackState()) : -1;
+		Blocking::NotifyPlayerAttackCancelled();
+		const bool stop = a_pc->NotifyAnimationGraph("attackStop");
+		if (st) st->actorState1.meleeAttackState = RE::ATTACK_STATE_ENUM::kNone;
+		EmitPlayerGraphEvent(a_pc, "attackStop");
+		static int s_logs = 0;
+		if (GetConfig().logDiagnostics && s_logs++ < 60) logger::info("Mounted block: a blow ends for the guard (attack state {}, attackStop accepted={})", was, stop);
+	}
+
+	bool SaddleStrike(bool a_down, float a_held, RE::INPUT_DEVICE a_device, std::uint32_t a_code)
+	{
+		return SendButton(true, a_down, a_held, a_device, a_code, Made::kTap, true);
+	}
+
+	bool BlockReleaseKept() { return g_blkRelease.pending; }
+
 	void BlockKey(RE::PlayerCharacter* a_pc, bool a_down, RE::INPUT_DEVICE a_device, std::uint32_t a_code)
 	{
 		using Way = GuardKey::Way;
 		auto& k = g_guardKey;
+		if (MountedBlock::OnKey(a_pc, a_down)) a_down = false;
 		if (!a_down && k.down && g_blkRelease.pending && g_blkRelease.device == k.device && g_blkRelease.code == k.code) a_down = true;
 		if (!a_down && k.way == Way::kNone) {
 			k.down = k.spent = false;

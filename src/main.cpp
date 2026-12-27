@@ -23,6 +23,7 @@
 #include "beast_attack.h"
 #include "beast_combat.h"
 #include "beast_jump.h"
+#include "mounted_block.h"
 #include "mounted_casting.h"
 #include "mounted_first_person.h"
 #include "mounted_left_swing.h"
@@ -92,6 +93,7 @@ namespace
 			VPC::BeastAttack::ResetState();
 			VPC::Grip::ResetKey();
 			VPC::MountedCasting::OnGamePaused();
+			VPC::MountedBlock::OnGamePaused();
 			VPC::CustomKeys::LetGo();
 			return;
 		}
@@ -114,6 +116,7 @@ namespace
 		if (!VPC::GetConfig().enabled) {
 			VPC::Water::ResetDepthInput();
 			VPC::MountedCasting::Stop();
+			VPC::MountedBlock::Stop();
 			VPC::BeastAttack::ResetState();
 			VPC::Dodge::ResetState();
 			return;
@@ -132,6 +135,7 @@ namespace
 		VPC::MountedFirstPerson::Update(dt);
 		VPC::MountedLeftSwing::Update();
 		VPC::MountedCasting::Update(dt);
+		VPC::MountedBlock::Update(dt);
 		VPC::Water::Update(dt);
 		VPC::PoseEngine::PublishMainThreadSnapshot(dt);
 		VPC::LandingTrace::Update(dt);
@@ -184,6 +188,7 @@ namespace
 			VPC::Dodge::Install();
 			VPC::BeastFirstPerson::Install();
 			VPC::Blocking::Install();
+			VPC::MountedBlock::Install();
 			VPC::DualMounted::Install();
 			VPC::MountedFirstPerson::Install();
 			VPC::Water::Install(InstallMainUpdateHook() ? nullptr : &QueueFallbackFrame);
@@ -234,6 +239,7 @@ namespace
 			VPC::BeastFirstPerson::OnGameLoaded();
 			VPC::Water::OnGameLoaded();
 			VPC::MountedCasting::ResetState();
+			VPC::MountedBlock::ResetState();
 			VPC::MountedFirstPerson::ResetState();
 			VPC::Grip::OnPreLoadGame();
 			break;
@@ -241,6 +247,7 @@ namespace
 		case SKSE::MessagingInterface::kSaveGame:
 			VPC::Grip::OnSaveGame();
 			VPC::MountedCasting::Release();
+			VPC::MountedBlock::Release();
 			VPC::BeastFirstPerson::OnSaveGame();
 			break;
 
@@ -267,6 +274,7 @@ namespace
 			VPC::BeastCombat::ResetState();
 			VPC::BeastJump::ResetState();
 			VPC::MountedCasting::ResetState();
+			VPC::MountedBlock::ResetState();
 			VPC::BeastAttack::ResetState();
 			VPC::MountedFirstPerson::ResetState();
 			break;
@@ -275,7 +283,7 @@ namespace
 }
 
 SKSEPluginInfo(
-    .Version = {2, 2, 7, 0},
+    .Version = {2, 3, 0, 0},
     .Name = "VanillaPlusControls",
     .Author = "Saruzoru",
     .StructCompatibility = SKSE::StructCompatibility::Independent,
@@ -288,7 +296,7 @@ SKSEPluginLoad(const SKSE::LoadInterface* skse)
 	InitLogging();
 	::_set_purecall_handler(&PurecallHandler);
 
-	logger::info("VanillaPlusControls 2.2.7 loading (CommonLibSSE-NG)");
+	logger::info("VanillaPlusControls 2.3.0 loading (CommonLibSSE-NG)");
 	VPC::LoadConfig();
 	if (VPC::GetConfig().logDiagnostics) spdlog::default_logger()->flush_on(spdlog::level::info);
 	VPC::PackOrder::Latch();

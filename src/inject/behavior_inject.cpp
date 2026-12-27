@@ -262,7 +262,10 @@ namespace VPC::Inject
 
 		void HookedInitItem(RE::TESIdleForm* a_form)
 		{
-			if (!std::exchange(g_edited, true)) EditFiles(false);
+			if (!std::exchange(g_edited, true)) {
+				EditFiles(false);
+				PackOrder::OnDataLoaded();
+			}
 			g_origInitItem(a_form);
 		}
 	}
@@ -309,6 +312,11 @@ namespace VPC::Inject
 	{
 		bool ours = false;
 		return ReadGameFile(a_path, a_out, ours);
+	}
+
+	bool CanServe()
+	{
+		return g_installed;
 	}
 
 	bool ServeFile(const char* a_path, std::vector<std::uint8_t> a_bytes)

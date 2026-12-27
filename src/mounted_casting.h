@@ -30,4 +30,5 @@ namespace VPC::MountedCasting
 		float yaw{ 0.0f }, pitch{ 0.0f };
 	};
 	bool GetArms(Arms& out);
+	bool Casts();
 }

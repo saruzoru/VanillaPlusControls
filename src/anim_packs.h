@@ -136,6 +136,7 @@ namespace VPC::AnimPacks
 			{ "vpc-ua", "Underwater Attacks" },
 			{ "vpc-uc", "Underwater Creatures" },
 			{ "vpc-um", "Underwater Movement" },
+			{ "vpc-getup", "Get Up" },
 			{ "vpc-dw1", "Dual Wield Guard First Person" },
 			{ "vpc-fall1", "Fall Pose First Person" },
 			{ "vpc-lf1", "Left Fist Power Attack First Person" },
@@ -171,7 +172,7 @@ namespace VPC::AnimPacks
 				std::error_code ignore, ec2;
 				const std::string packName = PathText::Utf8(pack.path().filename());
 				const auto shortName = PackLabel(packName);
-				if (shortName.empty() || !pack.is_directory(ignore)) continue;
+				if (shortName.empty() || shortName == "Get Up" || !pack.is_directory(ignore)) continue;
 				Pack p;
 				p.label = shortName;
 				p.firstPerson = fp;

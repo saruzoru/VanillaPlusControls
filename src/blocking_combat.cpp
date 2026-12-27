@@ -9,6 +9,7 @@
 #include "config.h"
 #include "dodge_sneak.h"
 #include "esp_forms.h"
+#include "mounted_block.h"
 #include "offsets.h"
 
 #include <bit>
@@ -182,7 +183,7 @@ namespace VPC::Blocking
 			float delay)
 		{
 			const auto& cfg = GetConfig();
-			if (cfg.blockPushback <= 0.0f || !player || Offsets::InMidair(player)) return;
+			if (cfg.blockPushback <= 0.0f || !player || player->IsOnMount() || Offsets::InMidair(player)) return;
 			float dx = 0.0f, dy = 0.0f;
 			if (aggressor) {
 				dx = player->GetPositionX() - aggressor->GetPositionX();
@@ -563,8 +564,9 @@ namespace VPC::Blocking
 								hitData.totalDamage = (stamCost - curStam) / std::max(0.1f, mult);
 								if (cfg.sosGuardBreak) {
 									t_ownGuardBreak = true;
-									victim->NotifyAnimationGraph("staggerStart");
+									victim->NotifyAnimationGraph(victim->IsOnMount() ? "MountedStaggerStart" : "staggerStart");
 									t_ownGuardBreak = false;
+									if (victim->IsPlayerRef()) MountedBlock::Break();
 								}
 								if (cfg.logDiagnostics && victim->IsPlayerRef()) {
 									logger::info("Blocked hit: stamina {:.0f} < cost {:.0f} -> {}", curStam, stamCost,
@@ -707,7 +709,7 @@ namespace VPC::Blocking
 	{
 		if (!a_event || t_ownGuardBreak) return false;
 		const bool recoil = _stricmp(a_event, "blockHitStart") == 0;
-		const bool stagger = _stricmp(a_event, "staggerStart") == 0 || _stricmp(a_event, "recoilStart") == 0 || _stricmp(a_event, "recoilLargeStart") == 0;
+		const bool stagger = _stricmp(a_event, "staggerStart") == 0 || _stricmp(a_event, "MountedStaggerStart") == 0 || _stricmp(a_event, "recoilStart") == 0 || _stricmp(a_event, "recoilLargeStart") == 0;
 		if (!recoil && !stagger) return false;
 		const std::int64_t since = NowMs() - g_playerBlockedHitMs.load();
 		if (since < 0 || since > 300) return false;
@@ -741,8 +743,9 @@ namespace VPC::Blocking
 		UpdateSprintFloor(*pc, dt);
 		if (const auto cutAt = g_staggerCutAtMs.load(); cutAt != 0 && NowMs() >= cutAt) {
 			g_staggerCutAtMs = 0;
-			const bool ok = pc->NotifyAnimationGraph("staggerStop");
-			if (cfg.logDiagnostics) logger::info("Blocked hit: stagger ended early (staggerStop {})", ok ? "accepted" : "not accepted");
+			const char* end = pc->IsOnMount() ? "returnToDefault" : "staggerStop";
+			const bool ok = pc->NotifyAnimationGraph(end);
+			if (cfg.logDiagnostics) logger::info("Blocked hit: stagger ended early ({} {})", end, ok ? "accepted" : "not accepted");
 		}
 
 	}

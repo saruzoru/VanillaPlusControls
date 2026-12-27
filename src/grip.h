@@ -20,11 +20,21 @@ namespace VPC::Grip
 	void PressKey(RE::PlayerCharacter* a_pc, RE::INPUT_DEVICE a_device, std::uint32_t a_code);
 	bool BeforeNextAttack();
 	bool DrawingMelee(RE::WEAPON_STATE state);
-	std::uint64_t MeleeChange(const RE::PlayerCharacter* pc, bool drawn);
+
+	struct HandMove
+	{
+		std::uint64_t id{ 0 };
+		bool left{ false };
+		bool waits{ false };
+		bool sprint{ false };
+	};
+	HandMove MeleeChange(const RE::PlayerCharacter* pc, bool drawn);
+	bool ChangeWaits();
 
 	bool IsTwoHanded();
 	bool IsStaffMelee();
 	bool IsTwoHandStaff();
+	bool ChangesInSprint();
 	const RE::TESForm* Original(const RE::TESForm* a_form);
 	RE::TESForm* Original(RE::TESForm* a_form);
 

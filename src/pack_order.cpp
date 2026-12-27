@@ -45,6 +45,8 @@ namespace VPC::PackOrder
 		constexpr std::int32_t Lowered(const Own& own) { return own.others - kUnderwater - 2147483600; }
 
 		constexpr const char* kActors = "Data/meshes/actors";
+		constexpr std::string_view kGetUpPack = "character/animations/openanimationreplacer/vpc-getup/player";
+		constexpr const char* kGetUps[] = { "mt_getupfromback.hkx", "mt_getupfromfront.hkx" };
 		constexpr const char* kList = "Data/SKSE/Plugins/VanillaPlusControls_AnimationPacks.txt";
 
 		std::atomic_bool g_others{ false };
@@ -56,6 +58,8 @@ namespace VPC::PackOrder
 		std::vector<std::string> g_lowered;
 		std::map<std::string, fs::path> g_archived;
 		std::unordered_set<std::string> g_served;
+		std::atomic_bool g_ownGetUp{ false };
+		std::atomic_bool g_playerGetUp{ false };
 		std::unordered_set<std::string> g_loose;
 		std::unordered_set<std::string> g_looseFirst;
 		std::vector<std::string> g_heldOff;
@@ -925,8 +929,50 @@ namespace VPC::PackOrder
 		return g_served.contains(std::string(path));
 	}
 
+	bool OwnGetUp()
+	{
+		return g_ownGetUp.load(std::memory_order_relaxed);
+	}
+
+	bool PlayerGetUp()
+	{
+		return g_playerGetUp.load(std::memory_order_relaxed);
+	}
+
+	bool IsGetUpPack(const std::filesystem::path& submod)
+	{
+		return Key(submod) == kGetUpPack;
+	}
+
+	namespace
+	{
+		void GetUps()
+		{
+			if (REL::Module::IsVR()) return;
+			const auto& cfg = GetConfig();
+			const auto folder = GameFolder(false, "");
+			for (const std::string name : kGetUps) Guarded(name, [&] {
+				const auto path = folder + "\\" + name;
+				std::vector<std::uint8_t> bytes;
+				if (g_served.contains(path) || !Inject::ReadFile(path.c_str(), bytes) || !Known(kOwnLoose, name, { reinterpret_cast<const char*>(bytes.data()), bytes.size() })) {
+					if (!cfg.fastGetUp || !cfg.npcFastGetUp) logger::info("Get-up: {} is another mod's, left alone", name);
+					return;
+				}
+				g_ownGetUp = true;
+				const auto put = [&](const std::string& where, const char* whose) {
+					const bool ok = PlainJumps::GameFile(folder, name, bytes) && Inject::ServeFile(where.c_str(), std::move(bytes));
+					logger::info("Get-up: {} {} for {}", name, ok ? "of the game in place of VPC's" : "of VPC stays, the game's could not be put in its place,", whose);
+				};
+				if (!cfg.npcFastGetUp) put(path, PlayerGetUp() ? "NPCs" : "everyone");
+				else if (!cfg.fastGetUp && PlayerGetUp()) put(folder + "\\openanimationreplacer\\vpc-getup\\player\\" + name, "the player");
+			});
+		}
+	}
+
 	void OnDataLoaded()
 	{
+		static bool s_done = false;
+		if (std::exchange(s_done, true)) return;
 		for (const auto& [path, archive] : g_archived) Guarded(archive, [&] {
 			const auto at = path.rfind('\\');
 			std::vector<std::uint8_t> now, theirs;
@@ -935,6 +981,7 @@ namespace VPC::PackOrder
 			if (ok) g_served.insert(path);
 			logger::info("Animation packs: {} {}", path, (ok ? "in place of VPC's, from " : "of VPC stays in front of the one in ") + Name(archive));
 		});
+		GetUps();
 	}
 
 	bool Foreign(std::string_view bound, bool firstPerson)
@@ -1012,6 +1059,20 @@ namespace VPC::PackOrder
 			return AnimPacks::DisabledIn(from).value_or(false) && (PriorityIn(from) == own.first || std::regex_search(from, f1));
 		}
 
+		void LatchGetUp()
+		{
+			g_playerGetUp = false;
+			const auto& cfg = GetConfig();
+			if (cfg.fastGetUp == cfg.npcFastGetUp || REL::Module::IsVR()) return;
+			std::error_code ec;
+			const auto dir = fs::path(kActors) / kGetUpPack;
+			for (const std::string name : kGetUps) {
+				if (g_archived.contains(GameFolder(false, "") + "\\" + name) || !fs::exists(dir / name, ec) ||
+					!Known(kOwnLoose, name, AnimPacks::ReadText(fs::path(kActors) / "character" / "animations" / name))) return;
+			}
+			g_playerGetUp = true;
+		}
+
 		void ApplyOne(const Own& own, std::map<std::string, Note>& notes, Counts& n)
 		{
 			std::error_code ec;
@@ -1041,8 +1102,10 @@ namespace VPC::PackOrder
 			const bool ours = user.empty() || (note.written && note.written == Hash(user)) ||
 				(has && (*has == own.first || *has == own.others || (own.others >= kUnderwater && *has == Lowered(own)) || *has == *shipped) && Bare(user) == Bare(config));
 			const bool hold = HeldOff(dir);
+			const bool getUp = own.submod == kGetUpPack;
 			if (!ours) {
 				note.written = 0;
+				if (getUp && AnimPacks::DisabledIn(user).value_or(false) == PlayerGetUp() && !AnimPacks::SetSubmodDisabled(dir, !PlayerGetUp())) ++n.failed;
 				if (hold && !AnimPacks::DisabledIn(user).value_or(false)) std::erase(g_heldOff, key);
 				if (has && *has != want) {
 					++g_playerSet;
@@ -1072,6 +1135,7 @@ namespace VPC::PackOrder
 			} else if (back) {
 				disabled = false;
 			}
+			if (getUp) disabled = !PlayerGetUp();
 			auto text = WithPriority(config, want);
 
 			if (disabled != AnimPacks::DisabledIn(config).value_or(false) || SplitFromOff(own)) text = AnimPacks::WithDisabled(text, disabled);
@@ -1120,6 +1184,7 @@ namespace VPC::PackOrder
 	{
 		std::error_code ec;
 		Guarded(kActors, [] { KeepSplitOff(); });
+		Guarded(kActors, [] { LatchGetUp(); });
 		if (!fs::exists("Data/SKSE/Plugins/OpenAnimationReplacer.dll", ec)) {
 			if (fs::exists(kList, ec)) Guarded(kList, [] {
 				auto notes = ReadNotes();

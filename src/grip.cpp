@@ -14,6 +14,7 @@
 #include "human_body.h"
 #include "keys.h"
 #include "mounted_left_swing.h"
+#include "movement_sprint_jump.h"
 #include "offsets.h"
 #include "player_step.h"
 
@@ -28,6 +29,7 @@ namespace VPC::Grip
 		constexpr float kMeleeBlend = 0.095f;
 		constexpr float kReadyBlend = 0.055f;
 		constexpr float kSettleMax = 2.0f;
+		constexpr float kLoadMax = 8.0f;
 		constexpr RE::FormID kBothHands = 0x00013F45;
 		constexpr RE::FormID kIronWarhammer = 0x00013981;
 		constexpr RE::FormID kIronMace = 0x00013982;
@@ -88,6 +90,12 @@ namespace VPC::Grip
 		float g_handsT = 0.0f, g_toWeaponT = 0.0f;
 		bool g_nodeMoved = false;
 
+		using EquippedFn = void (*)(RE::PlayerCharacter*, bool);
+		EquippedFn g_prevEquipped{ nullptr };
+		std::atomic<std::uint64_t> g_quiet{ 0 };
+		std::atomic<std::int64_t> g_strideUntil{ 0 };
+		Clock::time_point g_movesUntil{};
+
 		struct Settle
 		{
 			struct View
@@ -101,13 +109,31 @@ namespace VPC::Grip
 			bool on{ false };
 			bool melee{ false };
 			std::uint64_t motion{};
+			std::uint64_t next{};
+			bool fist{ false };
+			bool stride{ false };
 			bool two{ false };
 			bool sawEquip{ false };
 			bool forced{ false };
+			bool sprint{ false };
+			bool late{ false };
+			bool plain{ false };
+			bool lost{ false };
+			bool run{ false };
+			bool shown{ false };
+			bool owed{ false };
 			std::array<RE::FormID, 2> hands{};
 			int right{ 0 }, left{ 0 };
 			int frames{ 0 }, outs{ 0 }, calm{ 0 };
 			float t{ 0.0f };
+
+			void SetOut()
+			{
+				if (!next) return;
+				motion = std::exchange(next, 0);
+				stride = true;
+				g_movesUntil = Clock::now() + std::chrono::milliseconds(400);
+			}
 
 			void SyncHandTypes(RE::PlayerCharacter* pc)
 			{
@@ -161,6 +187,8 @@ namespace VPC::Grip
 			{
 				RestoreTiming();
 				on = false;
+				g_strideUntil.store(0);
+				if (std::exchange(sprint, false)) g_quiet.store(0);
 			}
 		};
 		Settle g_settle;
@@ -809,6 +837,36 @@ namespace VPC::Grip
 			return nullptr;
 		}
 
+		bool InSprint(const RE::PlayerCharacter* a_pc)
+		{
+			const auto* st = a_pc->AsActorState();
+			return g_prevEquipped && st && !st->IsSneaking() && GraphBool(a_pc, "IsSprinting") && GraphInt(a_pc, "iSyncSprintState") != 0;
+		}
+
+		bool SprintGrip(const RE::PlayerCharacter* a_pc) { return InSprint(a_pc) && GraphInt(a_pc, "currentDefaultState") == 1; }
+
+		bool SprintEquip(const RE::PlayerCharacter* a_pc)
+		{
+			const int state = GraphInt(a_pc, "currentDefaultState");
+			return (state == 1 || state == 2) && InSprint(a_pc);
+		}
+
+		std::uint64_t Pack(const std::array<RE::FormID, 2>& a_hands) { return (static_cast<std::uint64_t>(a_hands[0]) << 32) | a_hands[1]; }
+
+		void KeepStride(std::chrono::milliseconds a_for) { g_strideUntil.store((Clock::now() + a_for).time_since_epoch().count()); }
+		constexpr std::chrono::milliseconds kWholeChange{ 2000 }, kNextClip{ 250 };
+
+		void ShowHands(RE::PlayerCharacter* a_pc, bool a_sprint)
+		{
+			const auto& s = g_settle;
+			if (a_sprint) {
+				PoseEngine::RequestHoldLower(s.fade, true);
+				KeepStride(kNextClip);
+			}
+			if (s.right >= 0) SetGraphInts(a_pc, "iRightHandEquipped", s.right);
+			if (s.left >= 0) SetGraphInts(a_pc, "iLeftHandEquipped", s.left);
+		}
+
 		int TypeOf(const RE::TESForm* a_form)
 		{
 			if (EmptyHand(a_form)) return 0;
@@ -828,54 +886,145 @@ namespace VPC::Grip
 			s.left = TypeOf(a_pc->GetEquippedObject(true));
 			s.hands = HeldForms(a_pc);
 
-			if (g_request.down && g_request.melee && g_request.two != a_two && !IsStaffMelee()) s.fade = kMeleeBlend;
+			const bool melee = g_request.down && g_request.melee && g_request.two != a_two && !IsStaffMelee();
+			if (melee) s.fade = kMeleeBlend;
+			if (melee && SprintGrip(a_pc)) {
+				s.sprint = true;
+				g_quiet.store(Pack(s.hands));
+				KeepStride(kWholeChange);
+				a_pc->OnItemEquipped(false);
+				return;
+			}
+			s.plain = g_request.down && !melee;
+			s.run = s.plain && SprintEquip(a_pc);
+			if (s.run) KeepStride(kWholeChange);
 			PoseEngine::RequestHoldLower(s.fade, true);
 			a_pc->OnItemEquipped(true);
+		}
+
+		void CountAsDrawn(RE::ActorState* a_st)
+		{
+			if (a_st->GetWeaponState() == RE::WEAPON_STATE::kDrawing || a_st->GetWeaponState() == RE::WEAPON_STATE::kWantToDraw) {
+				a_st->actorState2.weaponState = RE::WEAPON_STATE::kDrawn;
+			}
 		}
 
 		void EndSettle(RE::PlayerCharacter* a_pc, bool a_ok)
 		{
 			auto& s = g_settle;
+			const bool sprint = s.sprint;
 			s.Stop();
 			auto* st = a_pc->AsActorState();
-
-			if (a_ok && (st->GetWeaponState() == RE::WEAPON_STATE::kDrawing || st->GetWeaponState() == RE::WEAPON_STATE::kWantToDraw)) {
-				st->actorState2.weaponState = RE::WEAPON_STATE::kDrawn;
-			}
+			if (a_ok) CountAsDrawn(st);
 			if (a_ok && st->GetWeaponState() == RE::WEAPON_STATE::kDrawn) {
+				s.SetOut();
 				if (s.melee) s.SyncHandTypes(a_pc);
-				if (s.right >= 0) SetGraphInts(a_pc, "iRightHandEquipped", s.right);
-				if (s.left >= 0) SetGraphInts(a_pc, "iLeftHandEquipped", s.left);
+				if (s.run && !s.shown && (Offsets::InMidair(a_pc) || GraphBool(a_pc, "bInJumpState"))) s.owed = true;
+				else ShowHands(a_pc, sprint && SprintGrip(a_pc));
 			}
 			if (Logs()) {
-				logger::info("Grip: animations {} after {:.2f} s ({} frames): graph hand types right {} left {}, equip state {}, left it with {} events{}", a_ok ? "changed" : "did NOT change", s.t, s.frames,
-					GraphInt(a_pc, "iRightHandType"), GraphInt(a_pc, "iLeftHandType"), s.sawEquip ? "seen" : "never seen", s.outs, s.forced ? ", sent there directly" : "");
+				logger::info("Grip: animations {} after {:.2f} s ({} frames): graph hand types right {} left {}, equip state {}, left it with {} events{}{}", a_ok ? "changed" : "did NOT change", s.t, s.frames,
+					GraphInt(a_pc, "iRightHandType"), GraphInt(a_pc, "iLeftHandType"), s.sawEquip ? "seen" : "never seen", s.outs, s.forced ? ", sent there directly" : "",
+					!sprint && !s.run ? "" : s.late ? ", in a sprint, after a jump" : GraphBool(a_pc, "IsSprinting") ? ", the sprint goes on" : ", in a sprint that is over");
 			}
+		}
+
+		void CatchUp(RE::PlayerCharacter* a_pc)
+		{
+			auto& s = g_settle;
+			if (s.two != g_two.load() || s.hands != HeldForms(a_pc) || Barred(a_pc)) {
+				s.owed = false;
+				return;
+			}
+			if (NotNow(a_pc, true) || GraphBool(a_pc, "bInJumpState") || (s.right >= 0 && GraphInt(a_pc, "iRightHandType") != s.right) ||
+				(s.left >= 0 && GraphInt(a_pc, "iLeftHandType") != s.left)) return;
+			s.owed = false;
+			ShowHands(a_pc, SprintEquip(a_pc));
 		}
 
 		void UpdateSettle(RE::PlayerCharacter* a_pc, float a_dt)
 		{
 			auto& s = g_settle;
-			if (!s.on) return;
+			if (!s.on) {
+				if (s.owed) CatchUp(a_pc);
+				return;
+			}
 			if (s.two != g_two.load() || s.hands != HeldForms(a_pc)) {
 				s.Stop();
 				return;
 			}
 			s.t += a_dt;
 			++s.frames;
+			if (s.sprint || s.run) KeepStride(kWholeChange);
 			const bool types = (s.right < 0 || GraphInt(a_pc, "iRightHandType") == s.right) && (s.left < 0 || GraphInt(a_pc, "iLeftHandType") == s.left);
 			const auto state = s.melee ? GraphInt(a_pc, "currentDefaultState") : -1;
 			const bool equipping = GraphBool(a_pc, "IsEquipping") || state == 10;
+			if (s.sprint) {
+				const bool flying = Offsets::InMidair(a_pc);
+				if (flying) s.t = 0.0f;
+				const bool air = flying || Movement::SecondsSinceJumpAsked() < 0.25f || (s.t < kSettleMax && GraphBool(a_pc, "bInJumpState"));
+				const bool over = !air && !SprintGrip(a_pc) && !Barred(a_pc) && !NotNow(a_pc, true, true);
+				s.calm = over ? s.calm + 1 : 0;
+				const auto weapon = a_pc->AsActorState()->GetWeaponState();
+				const bool drawn = equipping || weapon == RE::WEAPON_STATE::kDrawing || weapon == RE::WEAPON_STATE::kWantToDraw;
+				if (drawn || s.calm > 1) {
+					s.sprint = s.late = false;
+					s.calm = 0;
+					g_quiet.store(0);
+					if (!drawn) g_strideUntil.store(0);
+					PoseEngine::RequestHoldLower(s.fade, true);
+					if (types && !drawn) a_pc->OnItemEquipped(true);
+				} else if (over) {
+				} else if (types && air) {
+					s.late = true;
+					if (SwingActive(a_pc) || a_pc->IsBlocking()) s.SetOut();
+				} else if (types || s.t > kLoadMax) {
+					EndSettle(a_pc, types);
+				}
+				return;
+			}
+			if (types) s.SetOut();
+			if (s.plain && types && !equipping && !s.sawEquip) {
+				const bool flying = Offsets::InMidair(a_pc);
+				if (flying) s.t = 0.0f;
+				if (flying || (s.t < kSettleMax && GraphBool(a_pc, "bInJumpState"))) {
+					s.lost = true;
+					s.calm = 0;
+					CountAsDrawn(a_pc->AsActorState());
+					return;
+				}
+				if (s.lost) {
+					const auto weapon = a_pc->AsActorState()->GetWeaponState();
+					const int ready = s.right == 8 || s.right == 9 ? 2 : 1;
+					if (GraphInt(a_pc, "currentDefaultState") == ready || Barred(a_pc) || weapon == RE::WEAPON_STATE::kWantToSheathe ||
+						weapon == RE::WEAPON_STATE::kSheathing || weapon == RE::WEAPON_STATE::kSheathed) {
+						s.Stop();
+						s.owed = !s.shown;
+						return;
+					}
+					if (NotNow(a_pc, true, true)) return;
+					if (!GraphBool(a_pc, "bInJumpState")) s.t = 0.0f;
+					s.lost = false;
+					a_pc->OnItemEquipped(true);
+				}
+			}
+			if (s.run && !s.shown && types && InSprint(a_pc) && !Offsets::InMidair(a_pc) && !GraphBool(a_pc, "bInJumpState")) {
+				s.shown = true;
+				ShowHands(a_pc, true);
+				KeepStride(kWholeChange);
+			}
 			if (s.melee && !s.timingClosed && ((s.exitAt >= 0.0f && (!equipping || !types || s.t - s.exitAt >= 0.12f)) ||
 				g_sheathe || a_pc->IsBlocking() || Barred(a_pc) || Offsets::InMidair(a_pc) || a_pc->AsActorState()->IsSprinting()))
 				s.RestoreTiming();
 			if (s.melee && (GraphBool(a_pc, "IsUnequipping") || GraphBool(a_pc, "IsStaggering") ||
 				Dodge::IsDodging(a_pc) || PlayerStep::PoseActive() || a_pc->IsInKillMove())) {
 				s.Stop();
+				s.owed = !s.shown;
 				return;
 			}
 			if (SwingActive(a_pc)) {
 				s.Stop();
+				s.owed = !s.shown;
 				return;
 			}
 			if (equipping) {
@@ -907,8 +1056,9 @@ namespace VPC::Grip
 						EndSettle(a_pc, true);
 						return;
 					}
-					if (Barred(a_pc) || NotNow(a_pc, false, true)) {
+					if (Barred(a_pc) || NotNow(a_pc, s.run, true)) {
 						s.Stop();
+						s.owed = !s.shown;
 						return;
 					}
 					s.forced = true;
@@ -1233,6 +1383,12 @@ namespace VPC::Grip
 			return g_prevHandle(a_policy, a_type, a_object);
 		}
 
+		void EquippedThunk(RE::PlayerCharacter* a_pc, bool a_playAnim)
+		{
+			if (const auto quiet = a_playAnim ? g_quiet.load() : 0; quiet && quiet == Pack(HeldForms(a_pc))) a_playAnim = false;
+			g_prevEquipped(a_pc, a_playAnim);
+		}
+
 		using DrawFn = void (*)(RE::PlayerCharacter*, bool);
 		DrawFn g_prevDraw{ nullptr };
 
@@ -1338,7 +1494,7 @@ namespace VPC::Grip
 		bool TryHold(RE::PlayerCharacter* a_pc, Key& a_key)
 		{
 			const char* why = Barred(a_pc);
-			if (!why) why = NotNow(a_pc);
+			if (!why) why = NotNow(a_pc, a_key.melee ? SprintGrip(a_pc) : SprintEquip(a_pc));
 			if (why) {
 				if (!a_key.waits || a_key.why != why) NoteGrip(a_key, why);
 				a_key.why = a_key.say = why;
@@ -1362,8 +1518,9 @@ namespace VPC::Grip
 				a_key.melee == MeleeWeapon(a_pc)) {
 				g_settle.melee = true;
 				static std::uint64_t sequence{};
-				if ((two ? g_settle.hands[0] : a_key.hands[0]) == a_key.melee)
-					g_settle.motion = ++sequence;
+				const auto& worn = two ? g_settle.hands : a_key.hands;
+				g_settle.fist = worn[0] != a_key.melee && worn[1] == a_key.melee;
+				if (worn[0] == a_key.melee || (g_settle.sprint && g_settle.fist)) (g_settle.sprint ? g_settle.next : g_settle.motion) = ++sequence;
 				DualMounted::RebindGrip(a_key.hands, g_settle.hands, !IsTwoHanded() && g_settle.hands[1] == a_key.melee);
 			}
 			a_key.why = a_key.say = nullptr;
@@ -1438,7 +1595,7 @@ namespace VPC::Grip
 				pending.why = "grip request expired";
 			} else if (g_settle.on) {
 				return;
-			} else if (SwingActive(a_pc)) {
+			} else if (float phase = 0.0f; SwingActive(a_pc) || (SprintEquip(a_pc) && PoseEngine::GetHoldSprintPhase(phase))) {
 				pending.afterSwing = true;
 				if (!DualMounted::IsHoldingAttack()) pending.swingTime += a_dt;
 				if (pending.swingTime < 5.0f) return;
@@ -1459,17 +1616,20 @@ namespace VPC::Grip
 	}
 
 	bool IsTwoHanded() { return g_two.load(); }
-	std::uint64_t MeleeChange(const RE::PlayerCharacter* pc, bool drawn)
+	HandMove MeleeChange(const RE::PlayerCharacter* pc, bool drawn)
 	{
 		auto& s = g_settle;
 		if (s.motion && (!drawn || g_sheathe || s.two != g_two.load() || !GetConfig().gripSwitch || s.hands != HeldForms(pc)))
 			s.motion = 0;
-		return s.motion;
+		return { s.motion, s.fist, ChangeWaits(), s.stride };
 	}
+	bool ChangeWaits() { return g_settle.on && g_settle.next; }
 	bool BeforeNextAttack()
 	{
-		return !g_sheathe && ((g_request.down && g_request.melee) || (g_settle.on && g_settle.melee));
+		return !g_sheathe && ((g_request.down && g_request.melee) || (g_settle.on && g_settle.melee && !g_settle.late));
 	}
+
+	bool ChangesInSprint() { return Clock::now().time_since_epoch().count() < g_strideUntil.load(); }
 
 	bool DrawingMelee(RE::WEAPON_STATE state)
 	{
@@ -1691,7 +1851,8 @@ namespace VPC::Grip
 			}
 		}
 
-		const bool shown = g_two.load() && (!g_settle.on || across);
+		const bool waits = ChangeWaits();
+		const bool shown = waits ? !g_settle.two : g_two.load() && (!g_settle.on || across);
 		const auto ramp = [a_dt](float& t, bool up) { t = std::clamp(t + (up ? a_dt : -a_dt) / g_settle.fade, 0.0f, 1.0f); };
 		ramp(g_handsT, shown);
 		g_hands.store(GripCore::Smooth01(g_handsT));
@@ -1700,9 +1861,9 @@ namespace VPC::Grip
 			std::lock_guard lk(g_lock);
 			PlaceModel(pc, g_swap.original, false);
 		}
-		ramp(g_toWeaponT, leftWorn && shown);
+		ramp(g_toWeaponT, shown && (waits ? g_settle.fist : leftWorn));
 		g_toWeapon.store(GripCore::Smooth01(g_toWeaponT));
-		if (leftWorn && g_toWeaponT >= 1.0f) PlaceModel(pc, g_swap.original, true);
+		if (leftWorn && g_toWeaponT >= 1.0f && Clock::now() >= g_movesUntil) PlaceModel(pc, g_swap.original, true);
 	}
 
 	PoseWant WantedPose(bool a_firstPerson)
@@ -1854,10 +2015,12 @@ namespace VPC::Grip
 		const auto slot = [](const REL::Relocation<std::uintptr_t>& a_table, std::size_t a_index) { return reinterpret_cast<const std::uintptr_t*>(a_table.address())[a_index]; };
 		g_prevRemoveItem = reinterpret_cast<RemoveItemFn>(slot(vtbl, 0x56));
 		g_prevDraw = reinterpret_cast<DrawFn>(slot(vtbl, 0xA6));
+		g_prevEquipped = reinterpret_cast<EquippedFn>(slot(vtbl, 0xB2));
 		g_prevHandle = reinterpret_cast<HandleFn>(slot(scripts, 0x04));
 		std::atomic_thread_fence(std::memory_order_seq_cst);
 		vtbl.write_vfunc(0x56, &RemoveItemThunk);
 		vtbl.write_vfunc(0xA6, &DrawThunk);
+		vtbl.write_vfunc(0xB2, &EquippedThunk);
 		scripts.write_vfunc(0x04, &HandleThunk);
 		static auto& s_sink = *new ContainerSink();
 		events->AddEventSink<RE::TESContainerChangedEvent>(&s_sink);

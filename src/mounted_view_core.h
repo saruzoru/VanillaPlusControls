@@ -5,6 +5,8 @@
 
 #include "cast_aim_core.h"
 
+#include <limits>
+
 namespace VPC::MountedView
 {
 	using namespace StepCore;
@@ -26,6 +28,130 @@ namespace VPC::MountedView
 		const float ahead = std::lerp(level, std::max(level, kEyeAhead), down);
 		return { std::sin(yaw) * ahead, std::cos(yaw) * ahead, kEyeUp };
 	}
+
+	constexpr float kLookSoft = 15.0f;
+	inline float LookSide(float before, float after, float most, float dt, float ride = 0.0f, float* his = nullptr)
+	{
+		float turn = WrapPi(after - before);
+		if (his) *his = std::isfinite(turn) ? turn : 0.0f;
+		if (!std::isfinite(before) || !std::isfinite(after + ride) || !(most > 1.0f * kDeg) || most > 179.5f * kDeg) return after + ride;
+		const float soft = std::min(kLookSoft * kDeg, 0.5f * most);
+		if (turn * before > 0.0f) turn *= 1.0f - 0.65f * Smooth01((std::abs(before) - (most - soft)) / soft);
+		float to = before + turn + ride;
+		if (std::abs(to) > most) {
+			const float past = to * before > 0.0f ? std::max(0.0f, std::min(std::abs(to), std::abs(before)) - most) : 0.0f;
+			to = std::copysign(most + std::max({ 0.0f, past * std::exp(-8.0f * dt) - 40.0f * kDeg * dt, past - 180.0f * kDeg * dt }), to);
+		}
+		if (his) *his = std::clamp(to - before - ride, std::min(turn, 0.0f), std::max(turn, 0.0f));
+		return to;
+	}
+
+	struct Reins
+	{
+		static constexpr float kBack = 115.0f * kDeg, kFront = 105.0f * kDeg;
+		static constexpr float kHalf = 178.0f * kDeg;
+		static constexpr float kAhead = 45.0f * kDeg;
+		static constexpr float kFastest = 400.0f * kDeg;
+		static constexpr float kKept = 0.45f;
+
+		bool  held{ false }, rear{ false }, back{ false };
+		bool  led{ false };
+		bool  came{ false };
+		float key{ 0.0f }, keyed{ 0.0f };
+		float rest{ 0.0f };
+		float owed{ 0.0f }, quiet{ 0.0f };
+		float mine{ 0.0f };
+		float rate{ 0.0f }, gone{ 0.0f };
+		float look{ 0.0f };
+
+		struct Frame
+		{
+			float from{ 0.0f }, own{ 0.0f };
+			float ride{ 0.0f }, turned{ 0.0f };
+			bool  keys{ false }, may{ false };
+			bool  lost{ false };
+			float key{ 0.0f }, most{ 0.0f }, dt{ 0.0f };
+			float off{ 0.0f };
+			float lock{ std::numeric_limits<float>::quiet_NaN() };
+		};
+
+		float Step(const Frame& f)
+		{
+			const auto drop = [&](float part) { owed -= part, rest -= part, mine -= part; };
+			if (!f.keys || !f.may || f.own * owed < 0.0f) drop(owed);
+			if (!f.keys) held = rear = back = led = false;
+			else {
+				const bool was = rear, first = !std::exchange(held, true), freed = std::exchange(led, std::isfinite(f.lock)) && !led;
+				const float change = WrapPi(f.key - std::exchange(key, f.key));
+				rear = std::abs(key) > (was ? kFront : kBack) || (was && std::abs(key - keyed) < 25.0f * kDeg);
+				back = f.may && rear;
+				if (first || rear != was || !back) came = false, gone = mine = 0.0f;
+				if (first || rear != was || (!rear && (freed || std::abs(key - keyed) > 25.0f * kDeg))) {
+					keyed = key;
+					rest = f.from + owed + key + (first ? f.off : 0.0f);
+
+					if (std::abs(key) > 165.0f * kDeg || (back && std::abs(rest) > 230.0f * kDeg)) rest = WrapPi(rest);
+					if (back) owed = 0.0f;
+
+					if (back && std::abs(rest) > 165.0f * kDeg && std::abs(rest) < 195.0f * kDeg && rest * f.turned < 0.0f && std::abs(f.turned) > 45.0f * kDeg * f.dt) rest -= std::copysign(2.0f * kPi, rest);
+				} else {
+					rest += came ? -change : change;
+
+					if (back && !came && std::abs(rest - mine) > (std::abs(WrapPi(key - keyed)) > 25.0f * kDeg ? 180.0f : 195.0f) * kDeg) rest = WrapPi(rest - mine) + mine, keyed = key;
+				}
+			}
+			float own = f.own;
+			const bool behind = std::isfinite(f.lock) && std::abs(f.lock) > f.most;
+			if (behind) {
+				const float side = std::abs(f.lock) < 165.0f * kDeg || f.from == 0.0f ? f.lock : f.from;
+				own = std::clamp((std::copysign(f.most, side) - f.from) * std::min(1.0f, 8.0f * f.dt), -kFastest * f.dt, kFastest * f.dt);
+			}
+			const float round = rate * f.dt, fastest = kFastest * f.dt;
+			const float pull = std::clamp(round + (std::abs(owed) < 0.05f * kDeg ? owed : owed * (1.0f - std::exp(-f.dt / 0.06f))), -fastest, fastest) - round;
+			if (!back) {
+				own += round;
+				rate = std::abs(rate) < 2.0f * kDeg ? 0.0f : rate * std::exp(-f.dt / 0.06f);
+			}
+			const float most = back ? std::max(f.most, std::abs(f.from)) : f.most;
+			float his = 0.0f;
+			look = LookSide(f.from, WrapPi(f.from + std::clamp(own + pull, -3.14f, 3.14f)), most, f.dt, back ? 0.0f : f.ride, &his);
+			rest += back ? -f.turned : f.ride;
+			if (f.keys && f.may) {
+				rest += own, mine += own;
+				owed += own - his;
+				quiet = f.own * owed > 0.0f ? 0.0f : quiet + f.dt;
+				if (quiet > kKept) drop(owed * (1.0f - std::exp(-f.dt / 0.05f)));
+				if (const float over = std::abs(rest) - kHalf; over > 0.0f && rest * owed > 0.0f) drop(std::copysign(std::min(over, std::abs(owed)), owed));
+			} else {
+				rest += his;
+			}
+			if (!back) {
+				if (std::isfinite(f.lock)) rest = WrapPi((behind || std::abs(look) > f.most - 3.0f * kDeg ? f.lock : look) + key);
+
+				else if (f.keys && f.may && std::abs(owed) < 0.1f * kDeg && std::abs(key) < f.most + kDeg && std::abs(look) < f.most - kDeg)
+					rest += std::clamp(WrapPi(look + key - rest), -90.0f * kDeg * f.dt, 90.0f * kDeg * f.dt);
+				return look;
+			}
+			const float at = f.from + his - f.turned;
+
+			const float ahead = std::clamp(rest * at > 0.0f ? std::abs(at) : 0.0f, kAhead, std::max(kAhead, std::abs(rest)));
+			const float want = f.lost ? 0.0f : std::clamp(6.0f * (std::clamp(rest, -ahead, ahead) - at), -kFastest, kFastest);
+			rate += (want - rate) * (1.0f - std::exp(-f.dt / 0.04f));
+			look = std::clamp(at + rate * f.dt, -most, most);
+			gone += look - at;
+			came = came || std::abs(gone) > 90.0f * kDeg || std::abs(rest - at) < 15.0f * kDeg;
+			return look;
+		}
+
+		static bool Other(float now, float made) { return std::abs(WrapPi(now - made)) > 60.0f * kDeg || (std::abs(made) > kFront && std::abs(now) < kFront); }
+
+		float Off() const
+		{
+			if (!held) return 0.0f;
+			const float off = WrapPi(std::clamp(rest, -kHalf, kHalf) - key - look);
+			return !back && std::abs(off) < 0.5f * kDeg ? 0.0f : off;
+		}
+	};
 
 	struct EyeFilter
 	{

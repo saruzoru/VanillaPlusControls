@@ -20,6 +20,9 @@ namespace VPC::PackOrder
 	void KeepOff(const std::filesystem::path& submod);
 
 	void OnDataLoaded();
+	bool OwnGetUp();
+	bool PlayerGetUp();
+	bool IsGetUpPack(const std::filesystem::path& submod);
 	bool Served(std::string_view path);
 
 	bool Foreign(std::string_view boundName, bool firstPerson = false);

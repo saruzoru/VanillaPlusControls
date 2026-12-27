@@ -200,6 +200,8 @@ namespace VPC
 		float sprintJumpAirSpeedMult{ 1.10f };
 		bool exitSneakOnSprint{ true };
 		bool drawnSprintAsSheathed{ true };
+		bool fastGetUp{ true };
+		bool npcFastGetUp{ true };
 		bool slowerUphill{ true };
 		float uphillSlowdownOOC{ 0.22f };
 		float uphillSlowdownCombat{ 0.09f };
@@ -288,11 +290,14 @@ namespace VPC
 
 		bool mountedCasting{ true };
 		bool mountedLeftHand{ true };
+		bool mountedBlock{ true };
 		float mountedAttackSpeedMult{ 1.35f };
+		float mountedOneHandSpeed{ 0.93f };
 		bool mountedFirstPerson{ false };
 		bool mountedStartFirstPerson{ true };
 		float mountedViewBob{ 35.0f };
 		float mountedEyeForward{ 5.0f };
+		float mountedLookLimit{ 90.0f };
 
 		bool underwaterCombat{ true };
 		bool noBowUnderwater{ false };

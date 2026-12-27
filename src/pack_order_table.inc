@@ -6,6 +6,7 @@
 { "character/_1stperson/animations/openanimationreplacer/vpc-fist1/guard", 5000010, -2147479890 },
 { "character/_1stperson/animations/openanimationreplacer/vpc-um1/arms", 2100001100, 2099991100 },
 { "character/animations/openanimationreplacer/vpc-dw/guard", 500000, -2147480000 },
+{ "character/animations/openanimationreplacer/vpc-getup/player", 5000014, -2147479800 },
 { "character/animations/openanimationreplacer/vpc-fall/ground", 1999999999, -2147479840 },
 { "character/animations/openanimationreplacer/vpc-land2/after", 2000000000, -2147479830 },
 { "character/animations/openanimationreplacer/vpc-land/land", 4999990, -2147479990 },

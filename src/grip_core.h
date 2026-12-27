@@ -94,18 +94,21 @@ namespace VPC::GripCore
 			4.0f * lead * (1.0f - lead), 4.0f * follow * (1.0f - follow) };
 	}
 
-	inline void Arc(Bone* pose, const Rig& rig, const Arms& arms, const Change& phase, bool first)
+	inline void Arc(Bone* pose, const Rig& rig, const Arms& arms, const Change& phase, bool first, bool left = false)
 	{
 		if (!rig.parent || !arms.Valid(rig.n)) return;
 		for (int i = 0; i < 2; ++i) {
-			const float u = (i ? phase.lift : phase.reach) * (first ? 0.55f : 1.0f);
+			const bool holds = (i == 1) != left;
+			const float u = (holds ? phase.lift : phase.reach) * (first ? 0.55f : 1.0f), side = left ? -1.0f : 1.0f;
 			Xf hand{};
 			if (u < 0.001f || !Model(pose, rig, arms.hand[i], hand)) continue;
-			const V3 via = i ? V3{ -2.4f, -1.0f, 3.8f } : V3{ -3.2f, 3.5f, 1.2f };
-			const Q4 q = Mul(AxisAngle({ 0.0f, 1.0f, 0.0f }, (i ? -7.0f : 12.0f) * kDeg * u), hand.q);
+			const V3 via = holds ? V3{ -2.4f * side, -1.0f, 3.8f } : V3{ -3.2f * side, 3.5f, 1.2f };
+			const Q4 q = Mul(AxisAngle({ 0.0f, 1.0f, 0.0f }, (holds ? -7.0f : 12.0f) * side * kDeg * u), hand.q);
 			Reach(pose, rig, arms.upper[i], arms.fore[i], arms.hand[i], Add(hand.t, Scale(via, u)), Norm(q));
 		}
 	}
+
+	inline float InFist(float progress, bool first) { return Smooth01(first ? progress / 0.92f : (progress - 0.32f) / 0.60f); }
 
 	inline bool WrongGrip(bool two, float apart, float off)
 	{

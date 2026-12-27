@@ -22,6 +22,7 @@ namespace VPC::Offsets
 	inline constexpr auto GetSubmergeLevel = RELOCATION_ID(36452, 37448);
 
 	inline constexpr auto ActorDealDamage = RELOCATION_ID(37673, 38627);
+	inline constexpr auto HitPopulate = RELOCATION_ID(42832, 44001);
 	inline constexpr auto MeleeCollision = RELOCATION_ID(37650, 38603);
 	inline constexpr auto StaminaRegen = RELOCATION_ID(37510, 38452);
 	inline constexpr REL::VariantID ProcessHit{ 37633, 38586, 0x62F270 };

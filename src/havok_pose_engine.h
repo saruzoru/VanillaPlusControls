@@ -22,6 +22,7 @@ namespace VPC::PoseEngine
 		std::chrono::steady_clock::time_point poseTime{};
 		std::uint64_t gripChange{};
 		bool gripReady{}, gripRun{};
+		bool gripInLeft{}, gripWait{}, gripSprint{};
 		RE::FormID meleeWeapon{};
 		bool firstView{}, trackFeet{};
 		RE::NiPoint3 groundPosition{};
