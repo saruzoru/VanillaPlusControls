@@ -25,6 +25,8 @@ namespace VPC::Grip
 
 		constexpr RE::FormID kUnarmed = 0x000001F4;
 		constexpr float kBlend = 0.28f;
+		constexpr float kMeleeBlend = 0.095f;
+		constexpr float kReadyBlend = 0.055f;
 		constexpr float kSettleMax = 2.0f;
 		constexpr RE::FormID kBothHands = 0x00013F45;
 		constexpr RE::FormID kIronWarhammer = 0x00013981;
@@ -88,6 +90,14 @@ namespace VPC::Grip
 
 		struct Settle
 		{
+			struct View
+			{
+				RE::BSTSmartPointer<RE::BShkbAnimationGraph> graph;
+				float original{};
+			};
+			std::array<View, 2> views{};
+			float fade{ kBlend }, exitAt{ -1.0f };
+			bool timingClosed{};
 			bool on{ false };
 			bool melee{ false };
 			bool two{ false };
@@ -97,6 +107,46 @@ namespace VPC::Grip
 			int right{ 0 }, left{ 0 };
 			int frames{ 0 }, outs{ 0 }, calm{ 0 };
 			float t{ 0.0f };
+
+			void QuickExit(RE::PlayerCharacter* pc)
+			{
+				if (timingClosed || views.back().graph) return;
+				if (exitAt < 0.0f) exitAt = t;
+				RE::BSTSmartPointer<RE::BSAnimationGraphManager> manager;
+				if (!pc->GetAnimationGraphManager(manager) || !manager) return;
+				const RE::BSFixedString blend("blendDefault");
+				std::size_t n = views.front().graph ? 1 : 0;
+				for (auto& graph : manager->graphs) {
+					if (n == views.size()) break;
+					if (!graph || graph.get() == views.front().graph.get()) continue;
+					int r = -1, l = -1, state = -1;
+					float value = 0.0f;
+					if (!graph->GetGraphVariableInt("currentDefaultState", state) || state != 10 ||
+						!graph->GetGraphVariableInt("iRightHandType", r) || r != right ||
+						!graph->GetGraphVariableInt("iLeftHandType", l) || l != left ||
+						!graph->GetGraphVariableFloat(blend, value) || !(value > kReadyBlend && value <= 0.5f)) continue;
+					if (Offsets::SetGraphVariableFloat(graph.get(), blend, kReadyBlend)) views[n++] = { graph, value };
+				}
+			}
+
+			void RestoreTiming()
+			{
+				timingClosed = true;
+				for (auto& view : views) {
+					if (!view.graph) continue;
+					const RE::BSFixedString blend("blendDefault");
+					float current = 0.0f;
+					if (view.graph->GetGraphVariableFloat(blend, current) && current == kReadyBlend)
+						Offsets::SetGraphVariableFloat(view.graph.get(), blend, view.original);
+					view = {};
+				}
+			}
+
+			void Stop()
+			{
+				RestoreTiming();
+				on = false;
+			}
 		};
 		Settle g_settle;
 
@@ -755,6 +805,7 @@ namespace VPC::Grip
 		void StartSettle(RE::PlayerCharacter* a_pc, bool a_two)
 		{
 			auto& s = g_settle;
+			s.Stop();
 			s = {};
 			s.on = true;
 			s.two = a_two;
@@ -762,14 +813,15 @@ namespace VPC::Grip
 			s.left = TypeOf(a_pc->GetEquippedObject(true));
 			s.hands = HeldForms(a_pc);
 
-			PoseEngine::RequestHoldLower(kBlend, true);
+			if (g_request.down && g_request.melee && g_request.two != a_two && !IsStaffMelee()) s.fade = kMeleeBlend;
+			PoseEngine::RequestHoldLower(s.fade, true);
 			a_pc->OnItemEquipped(true);
 		}
 
 		void EndSettle(RE::PlayerCharacter* a_pc, bool a_ok)
 		{
 			auto& s = g_settle;
-			s.on = false;
+			s.Stop();
 			auto* st = a_pc->AsActorState();
 
 			if (a_ok && (st->GetWeaponState() == RE::WEAPON_STATE::kDrawing || st->GetWeaponState() == RE::WEAPON_STATE::kWantToDraw)) {
@@ -790,22 +842,33 @@ namespace VPC::Grip
 			auto& s = g_settle;
 			if (!s.on) return;
 			if (s.two != g_two.load() || s.hands != HeldForms(a_pc)) {
-				s.on = false;
+				s.Stop();
 				return;
 			}
 			s.t += a_dt;
 			++s.frames;
 			const bool types = (s.right < 0 || GraphInt(a_pc, "iRightHandType") == s.right) && (s.left < 0 || GraphInt(a_pc, "iLeftHandType") == s.left);
-			const bool equipping = GraphBool(a_pc, "IsEquipping");
+			const auto state = s.melee ? GraphInt(a_pc, "currentDefaultState") : -1;
+			const bool equipping = GraphBool(a_pc, "IsEquipping") || state == 10;
+			if (s.melee && !s.timingClosed && ((s.exitAt >= 0.0f && (!equipping || !types || s.t - s.exitAt >= 0.12f)) ||
+				g_sheathe || a_pc->IsBlocking() || Barred(a_pc) || Offsets::InMidair(a_pc) || a_pc->AsActorState()->IsSprinting()))
+				s.RestoreTiming();
+			if (s.melee && (GraphBool(a_pc, "IsUnequipping") || GraphBool(a_pc, "IsStaggering") ||
+				Dodge::IsDodging(a_pc) || PlayerStep::PoseActive() || a_pc->IsInKillMove())) {
+				s.Stop();
+				return;
+			}
 			if (SwingActive(a_pc)) {
-				s.on = false;
+				s.Stop();
 				return;
 			}
 			if (equipping) {
 				s.sawEquip = true;
 				s.calm = 0;
 				if (types && s.outs < 40) {
-					const bool moving = s.t < 0.40f && s.outs < 30 && (GraphInt(a_pc, "iSyncIdleLocomotion") > 0 || IsActorMoving(a_pc->AsActorState())) &&
+					if (s.melee) s.QuickExit(a_pc);
+
+					const bool moving = !s.outs && GraphInt(a_pc, "iSyncIdleLocomotion") > 0 &&
 						!a_pc->AsActorState()->IsSprinting() && !Offsets::InMidair(a_pc);
 					++s.outs;
 					a_pc->NotifyAnimationGraph(moving ? "WeapEquip_OutMoving" : "WeapEquip_Out");
@@ -813,15 +876,19 @@ namespace VPC::Grip
 				}
 			} else if (types) {
 				++s.calm;
-				if (!s.sawEquip && !s.forced && s.calm >= 4 && ((s.right > 0 && s.right < 9) || (s.left > 0 && s.left < 9))) {
-					const auto state = a_pc->AsActorState()->GetWeaponState();
-					if ((state == RE::WEAPON_STATE::kDrawing || state == RE::WEAPON_STATE::kWantToDraw) &&
+				if (s.melee && s.sawEquip && state == 1 && !GraphBool(a_pc, "IsUnequipping")) {
+					EndSettle(a_pc, true);
+					return;
+				}
+				if (!s.sawEquip && !s.forced && s.calm >= (s.melee ? 2 : 4) && ((s.right > 0 && s.right < 9) || (s.left > 0 && s.left < 9))) {
+					const auto weapon = a_pc->AsActorState()->GetWeaponState();
+					if ((weapon == RE::WEAPON_STATE::kDrawing || weapon == RE::WEAPON_STATE::kWantToDraw) &&
 						!Barred(a_pc) && !GraphBool(a_pc, "IsUnequipping")) {
 						EndSettle(a_pc, true);
 						return;
 					}
 					if (Barred(a_pc) || NotNow(a_pc, false, true)) {
-						s.on = false;
+						s.Stop();
 						return;
 					}
 					s.forced = true;
@@ -875,7 +942,7 @@ namespace VPC::Grip
 			if (!Barred(a_pc)) {
 				StartSettle(a_pc, false);
 			} else if (g_settle.on) {
-				g_settle.on = false;
+				g_settle.Stop();
 			}
 		}
 
@@ -892,6 +959,7 @@ namespace VPC::Grip
 		{
 			if (!SwapOut(pc, "already sheathing")) return;
 			g_remember = 0;
+			g_settle.Stop();
 			g_settle = {};
 			g_showExit = true;
 			pc->OnItemEquipped(false);
@@ -1463,6 +1531,7 @@ namespace VPC::Grip
 
 	void ResetKey()
 	{
+		g_settle.RestoreTiming();
 		if (g_request.down) NoteGrip(g_request, "Canceled on pause or reset");
 		if (g_key.down && !g_key.done) NoteGrip(g_key, "Canceled on pause or reset");
 		g_key = {};
@@ -1472,7 +1541,10 @@ namespace VPC::Grip
 	void Update(float a_dt)
 	{
 		auto* pc = RE::PlayerCharacter::GetSingleton();
-		if (!g_hooksOk || !pc) return;
+		if (!g_hooksOk || !pc) {
+			g_settle.Stop();
+			return;
+		}
 		if (!g_mainKnown) {
 			g_mainKnown = true;
 			g_mainThread = ::GetCurrentThreadId();
@@ -1490,7 +1562,7 @@ namespace VPC::Grip
 			SpellArt(nullptr);
 			g_sheathe = false;
 			SwapOut(pc, "no body");
-			g_settle.on = false;
+			g_settle.Stop();
 			return;
 		}
 
@@ -1590,7 +1662,7 @@ namespace VPC::Grip
 		}
 
 		const bool shown = g_two.load() && (!g_settle.on || across);
-		const auto ramp = [a_dt](float& t, bool up) { t = std::clamp(t + (up ? a_dt : -a_dt) / kBlend, 0.0f, 1.0f); };
+		const auto ramp = [a_dt](float& t, bool up) { t = std::clamp(t + (up ? a_dt : -a_dt) / g_settle.fade, 0.0f, 1.0f); };
 		ramp(g_handsT, shown);
 		g_hands.store(GripCore::Smooth01(g_handsT));
 		const bool leftWorn = g_two.load() && g_swap.left && !g_swap.dual;
@@ -1628,6 +1700,7 @@ namespace VPC::Grip
 
 	void OnSaveGame()
 	{
+		g_settle.RestoreTiming();
 		auto* pc = RE::PlayerCharacter::GetSingleton();
 		{
 			std::lock_guard lk(g_lock);
@@ -1666,6 +1739,7 @@ namespace VPC::Grip
 		g_waitSheathe = 0.0f;
 		SwapOut(RE::PlayerCharacter::GetSingleton(), "reset");
 		g_swap = {};
+		g_settle.Stop();
 		g_settle = {};
 		g_showExit.store(false);
 		g_nodeMoved = false;

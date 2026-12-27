@@ -8,7 +8,7 @@ Grip switching and first-person views for horseback, Vampire Lord and werewolf a
 
 Enable Beast head camera and choose werewolf or Vampire Lord to keep third-person animations and controls. Use the view key or zoom in. Turn the option off for the usual first-person view. The head camera follows the animated head after transformation. Replacer heads may place the eyes differently.
 
-Ground melee attacks queue one follow-up. Extra taps do not stack. Hold attack during a swing to charge the next power attack after recovery. Releasing after the hold threshold keeps the request for up to 0.6 seconds. With grip switching enabled, hold Sheathe or use your assigned grip key. Select a grip during a swing to use it for the next queued melee attack. The current swing finishes in its original grip. A grip change can pause the attack timer for up to 0.6 seconds.
+Ground melee attacks queue one follow-up. Extra taps do not stack. Hold attack during a swing to charge the next power attack after recovery. Releasing after the hold threshold keeps the request for up to 0.6 seconds. With grip switching enabled, hold Sheathe or use your assigned grip key. Select a grip during a swing to use it for the next queued melee attack. The current swing finishes in its original grip. The hand pose blends over 95 ms for swords, axes and maces. A grip change can pause the attack timer for up to 0.6 seconds.
 
 With Smooth transitions on, arm movement carries into grip changes and attacks. Moving third-person swings adjust the planted foot. With built-in aim assist on, another enemy must stay the better target for 0.12 seconds to draw a swing away from a valid target. Steering overrides the delay.
 

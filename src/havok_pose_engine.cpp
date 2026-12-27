@@ -1010,6 +1010,10 @@ namespace VPC::PoseEngine
 				if (freshLast && (start || wasActive)) {
 					st.source = st.last;
 					st.start = now;
+					if (st.grip && st.duration <= 0.10f) {
+						st.start -= std::chrono::duration_cast<std::chrono::steady_clock::duration>(
+							std::chrono::duration<float>(std::min(dt, 0.025f)));
+					}
 					if (!start) {
 						st.duration = smooth ? 0.085f : 0.18f;
 						st.legDuration = req.isMoving ? 0.0f : st.duration;
@@ -9794,6 +9798,7 @@ namespace VPC::PoseEngine
 
 			if (GetConfig().logDiagnostics) {
 				const bool interesting = lower.find("1hm_") != std::string::npos || lower.find("sprint") != std::string::npos ||
+					lower.find("2hm_idle") != std::string::npos || lower.find("2hw_idle") != std::string::npos ||
 					lower.find("jump") != std::string::npos || lower.find("dw_") != std::string::npos || lower.find("swim") != std::string::npos ||
 						lower.find("block") != std::string::npos || lower.find("attack") != std::string::npos || lower.find("equip") != std::string::npos;
 				if (interesting) {
