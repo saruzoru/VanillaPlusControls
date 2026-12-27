@@ -1176,6 +1176,13 @@ namespace VPC::Grip
 		float HoldTime() { return std::clamp(GetConfig().gripHoldTime, 0.15f, 1.5f); }
 		float HeldFor(const Key& a_key) { return std::max(a_key.duration, std::chrono::duration<float>(a_key.last - a_key.at).count()); }
 
+		void NoteGrip(const Key& k, std::string_view result)
+		{
+			if (!GetConfig().logDiagnostics) return;
+
+			RecordInput(k.own ? "Grip key" : "Sheathe", result, k.own ? -1.0f : (k.held ? HeldFor(k) : k.duration) * 1000.0f);
+		}
+
 		int WeaponState(const RE::PlayerCharacter* a_pc)
 		{
 			const auto* st = a_pc->AsActorState();
@@ -1203,6 +1210,7 @@ namespace VPC::Grip
 
 		void SendTap(RE::PlayerCharacter* a_pc, const Key& a_key, const char* a_how)
 		{
+			NoteGrip(a_key, a_key.meleeTap ? "Tap during charge" : "Tap to sheathe");
 			if (a_key.meleeTap) {
 				if (!g_sheathe && a_key.hands == HeldForms(a_pc) && !Barred(a_pc)) DualMounted::CancelMeleeTap(a_pc);
 				return;
@@ -1222,6 +1230,7 @@ namespace VPC::Grip
 			const char* why = Barred(a_pc);
 			if (!why) why = NotNow(a_pc);
 			if (why) {
+				if (!a_key.waits || a_key.why != why) NoteGrip(a_key, why);
 				a_key.why = a_key.say = why;
 				a_key.waits = true;
 				return false;
@@ -1259,12 +1268,17 @@ namespace VPC::Grip
 		void QueueGrip(RE::PlayerCharacter* a_pc, Key& k)
 		{
 			k.done = true;
-			if (!SameStance(a_pc, k)) return;
+			if (!SameStance(a_pc, k)) {
+				NoteGrip(k, "Canceled after an equipment change");
+				return;
+			}
 
 			if (g_request.down && SameStance(a_pc, g_request)) {
+				NoteGrip(k, "Already queued");
 				LogPress(a_pc, k, "already queued");
 				return;
 			}
+			NoteGrip(k, k.afterSwing ? "Queued until the attack ends" : g_settle.on ? "Queued until the weapon is ready" : "Queued");
 			g_request = k;
 			g_request.handler = nullptr;
 		}
@@ -1275,6 +1289,7 @@ namespace VPC::Grip
 			auto& pending = g_request;
 			if (!k.down && !pending.down) return;
 			if (!GetConfig().enabled || !GetConfig().gripSwitch || !CustomKeys::Gameplay()) {
+				if (pending.down || !k.done) NoteGrip(pending.down ? pending : k, "Canceled outside gameplay");
 				k = {};
 				pending = {};
 				return;
@@ -1287,12 +1302,15 @@ namespace VPC::Grip
 					if (!was.done && was.taken && SameStance(a_pc, was) && !Barred(a_pc) && st &&
 						st->GetWeaponState() == RE::WEAPON_STATE::kDrawn && !pending.down) {
 						SendTap(a_pc, was, "its release was not seen: a tap");
+					} else if (!was.done) {
+						NoteGrip(was, "Release not received");
 					}
 				} else if (!k.taken && HeldFor(k) >= HoldTime()) Tell(k);
 			}
 
 			if (!pending.down) return;
 			const auto* st = a_pc->AsActorState();
+			const char* result = nullptr;
 			pending.age += a_dt;
 			if (!st || !GripReady(st->GetWeaponState()) || g_sheathe || !SameStance(a_pc, pending) ||
 				Barred(a_pc) || a_pc->IsInKillMove() || st->IsBleedingOut()) {
@@ -1307,13 +1325,16 @@ namespace VPC::Grip
 				if (pending.swingTime < 5.0f) return;
 				pending.why = "attack did not end";
 			} else if (TryHold(a_pc, pending)) {
+				result = pending.say;
 				if (pending.why) Tell(pending);
 			} else {
 				const bool stillHeld = k.down && k.done && !pending.own && k.at == pending.at;
 				if (stillHeld || (pending.recovery += a_dt) < 0.60f) return;
+				result = "Canceled while waiting";
 				if (!pending.afterSwing) Tell(pending);
 			}
 			const Key was = std::exchange(pending, Key{});
+			NoteGrip(was, result ? result : was.why ? was.why : "Grip changed");
 			LogPress(a_pc, was, was.why ? std::format("not changed: {}", was.why) : std::string("grip changed"));
 		}
 	}
@@ -1365,10 +1386,15 @@ namespace VPC::Grip
 		if (taken && !k.done && (k.duration >= HoldTime() || (k.held && HeldFor(k) >= HoldTime()))) QueueGrip(a_pc, k);
 		if (!up) return taken;
 		const Key was = std::exchange(k, Key{});
-		if (!taken) LogPress(a_pc, was, std::format("{}; the game had the key", was.why));
-		else if (!was.done && SameStance(a_pc, was) && !Barred(a_pc)) {
+		if (!taken) {
+			NoteGrip(was, was.why ? was.why : "Passed to the game");
+			LogPress(a_pc, was, std::format("{}; the game had the key", was.why));
+		} else if (!was.done && SameStance(a_pc, was) && !Barred(a_pc)) {
+			if (g_request.down) NoteGrip(g_request, "Canceled by a tap");
 			g_request = {};
 			SendTap(a_pc, was, "a tap");
+		} else if (!was.done) {
+			NoteGrip(was, "Stance or hands changed");
 		}
 		return taken;
 	}
@@ -1391,6 +1417,7 @@ namespace VPC::Grip
 			RememberStance(a_pc, k);
 			QueueGrip(a_pc, k);
 		} else {
+			NoteGrip(k, no.why);
 			Tell(k);
 			LogPress(a_pc, k, no.why);
 		}
@@ -1398,6 +1425,8 @@ namespace VPC::Grip
 
 	void ResetKey()
 	{
+		if (g_request.down) NoteGrip(g_request, "Canceled on pause or reset");
+		if (g_key.down && !g_key.done) NoteGrip(g_key, "Canceled on pause or reset");
 		g_key = {};
 		g_request = {};
 	}

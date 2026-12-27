@@ -126,6 +126,43 @@ namespace
         ui.popWrap();
     }
 
+    struct InputRow {
+        char action[32]{};
+        char outcome[96]{};
+        float heldMs{};
+        std::uint64_t swing{};
+        bool first{};
+    };
+    std::array<InputRow, 6> inputHistory{};
+    std::mutex inputMutex;
+    bool captureInputs = false;
+
+    void SyncInputHistory()
+    {
+        std::scoped_lock guard(inputMutex);
+        captureInputs = edit.enabled && edit.logDiagnostics;
+        if (!captureInputs) inputHistory = {};
+    }
+
+    void DrawInputHistory()
+    {
+        if (!edit.enabled || !edit.logDiagnostics) return;
+        decltype(inputHistory) rows;
+        {
+            std::scoped_lock guard(inputMutex);
+            rows = inputHistory;
+        }
+        ui.separator(Tr("Recent inputs"));
+        if (!rows.front().action[0]) Note("No grip or attack inputs recorded yet.");
+        for (const auto& row : rows) {
+            if (!row.action[0]) break;
+            std::string line = Tr(row.action);
+            if (row.swing) line += fmt::format(" #{}", row.swing);
+            if (row.heldMs >= 0.0f) line += fmt::format("   {:.0f} {}", row.heldMs, Tr("ms"));
+            Note(fmt::format("{}   /   {}   /   {}", line, Tr(row.first ? "First person" : "Third person"), Tr(row.outcome)).c_str());
+        }
+    }
+
     template<class T>
     T& Value(Config& config, const FieldDesc& f)
     {
@@ -724,6 +761,7 @@ namespace
             }
             const auto title = filtering ? fmt::format("{} / {}", Tr(Title(cat.page)), Tr(cat.title)) : std::string(cat.title);
             dirty |= DrawGroup(title.c_str(), rows, GroupNote(cat.id));
+            if (!filtering && cat.id == Group::Troubleshooting) DrawInputHistory();
             if (cat.id == Group::AttackTurning && !filtering) {
                 const float base = edit.attackBaseTurnDegPerSec > 0.5f ? edit.attackBaseTurnDegPerSec : 360.0f;
                 Note(fmt::format("{} {:.0f}   /   {} {:.0f}   /   {} {:.0f} {}", Tr("Windup"),
@@ -771,6 +809,7 @@ namespace
     Config pending{};
     void QueueSave()
     {
+        SyncInputHistory();
         auto* tasks = SKSE::GetTaskInterface();
         if (!tasks) { g_lastSaveFailed = true; return; }
         {
@@ -869,6 +908,24 @@ namespace
 
 namespace VPC
 {
+    void RecordInput(std::string_view action, std::string_view outcome, float heldMs, std::uint64_t swing)
+    {
+        using namespace Settings;
+        const auto& cfg = GetConfig();
+        if (!cfg.logDiagnostics || !cfg.enabled) return;
+        const auto* camera = RE::PlayerCamera::GetSingleton();
+        InputRow row{};
+        action.copy(row.action, sizeof(row.action) - 1);
+        outcome.copy(row.outcome, sizeof(row.outcome) - 1);
+        row.heldMs = heldMs;
+        row.swing = swing;
+        row.first = camera && camera->IsInFirstPerson();
+        std::scoped_lock guard(inputMutex);
+        if (!captureInputs) return;
+        std::move_backward(inputHistory.begin(), inputHistory.end() - 1, inputHistory.end());
+        inputHistory.front() = row;
+    }
+
     namespace
     {
         struct MarkerVec2 { float x, y; };
@@ -1024,6 +1081,7 @@ namespace VPC
         ui.swatch = reinterpret_cast<decltype(ui.swatch)>(::GetProcAddress(m, "igColorButton"));
         ui.headers = reinterpret_cast<decltype(ui.headers)>(::GetProcAddress(m, "igTableHeadersRow"));
         edit = startup = GetConfig();
+        SyncInputHistory();
         LoadTranslations();
         static const auto path = fmt::format("Vanilla Plus Controls/{}", Tr("Settings"));
         add(path.c_str(), &DrawMenuPanel);

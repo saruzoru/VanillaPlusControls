@@ -8,6 +8,10 @@ Grip switching and first-person views for horseback, Vampire Lord and werewolf a
 
 Ground melee attacks queue one follow-up. Extra taps do not stack. Hold attack during a swing to charge the next power attack after recovery. Releasing after the hold threshold keeps the request for up to 0.6 seconds. With grip switching enabled, hold Sheathe or use your assigned grip key. A grip change requested during a swing waits for the attack to finish.
 
+With Smooth transitions on, arm movement carries into grip changes and attacks. Moving third-person swings adjust the planted foot. With built-in aim assist on, another enemy must stay the better target for 0.12 seconds to draw a swing away from a valid target. Steering overrides the delay.
+
+Enable Diagnostic logging under Advanced in F1 to see the last six grip and attack events.
+
 To translate the F1 menu, edit `SKSE/Plugins/VanillaPlusControls_Translations.txt`. Translate the text after each tab, save as UTF-8 and restart Skyrim. Empty translations use English.
 
 The optional NPC dodge setting reads matching roll and sidestep clips from supported OAR packs in The Ultimate Dodge Mod format. Restart after changing the setting.
@@ -20,7 +24,7 @@ The optional NPC dodge setting reads matching roll and sidestep clips from suppo
 
 ## Compatibility
 
-- AE 1.6.1170: grip changes and attack buffering need in-game testing.
+- AE 1.6.1170: combat transitions, aim assist and input timing need in-game testing.
 - SE 1.5.97, other 1.6.x versions and 1.7.x: not tested.
 - Skyrim VR: built in, never run. Needs [VR Address Library for SKSEVR](https://www.nexusmods.com/skyrimspecialedition/mods/58101). Please report issues. The horseback eye view is for SE and AE.
 
@@ -42,6 +46,7 @@ cmake --build build --target VanillaPlusControls -j 4
 
 - [CommonLibSSE-NG](https://github.com/alandtse/CommonLibSSE-NG) by alandtse and contributors
 - [Classic Sprinting Redone](https://github.com/Vermunds/ClassicSprintingRedone-SE) by Vermunds: hold to sprint, see [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)
+- [Freeflow Combat](https://www.nexusmods.com/skyrimspecialedition/mods/204740) by Praisetheford for animation and timing reference
 - [Combat Gameplay Overhaul](https://www.nexusmods.com/skyrimspecialedition/mods/33767) by DServant: reference for jump movement, leaning and grip timing
 - Hook addresses: Open Animation Replacer and True Directional Movement by Ersh, Valhalla Combat and Shield of Stamina by dTry, PGPatcher by hakasapl, Sink Or Swim, Immersive Weapon Switch
 

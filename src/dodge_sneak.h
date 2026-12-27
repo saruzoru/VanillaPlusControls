@@ -15,6 +15,7 @@ namespace VPC::Dodge
 
 	bool IsDodging(const RE::Actor* actor);
 	bool HasActiveIFrames(const RE::Actor* actor);
+	void ReportPoseFailure(std::uint32_t generation);
 
 	bool EndForJump(RE::Actor* actor, float& outX, float& outY);
 	bool EndedForJump();

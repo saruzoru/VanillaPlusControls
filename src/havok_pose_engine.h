@@ -17,6 +17,13 @@ namespace VPC::PoseEngine
 		bool isSprinting{ false };
 		bool isBlocking{ false };
 		bool isAttacking{ false };
+		enum class MeleePhase : std::uint8_t { off, ready, draw, swing, hold };
+		MeleePhase meleePhase{ MeleePhase::off };
+		std::chrono::steady_clock::time_point poseTime{};
+		RE::FormID meleeWeapon{};
+		bool firstView{}, trackFeet{};
+		RE::NiPoint3 groundPosition{};
+		float groundHeading{}, groundScale{ 1.0f };
 		bool bowAim{ false };
 		bool bowOver{ false };
 		bool guardHeld{ false };
@@ -33,6 +40,7 @@ namespace VPC::PoseEngine
 
 		bool dodgeActive{ false };
 		bool dodgeUseRoll{ true };
+		std::uint32_t dodgeGeneration{ 0 };
 		const char* dodgePackClip{ nullptr };
 		std::uint8_t dodgeDir8{ 0 };
 		float dodgeElapsed{ 0.0f };
@@ -157,7 +165,7 @@ namespace VPC::PoseEngine
 	std::uint32_t BashStarts();
 	bool GuardClipPose(std::array<std::array<float, 4>, 8>& out);
 
-	void OnBlockedHit(RE::Actor* player, float strength, bool stagger);
+	void OnBlockedHit(RE::Actor* player, float strength, bool stagger, float side);
 
 	struct BowLowerTimes
 	{
@@ -180,7 +188,7 @@ namespace VPC::PoseEngine
 
 	std::string DodgeBodyFault(RE::Actor* actor);
 
-	bool DodgeClipsThere(RE::Actor* actor, int dir = -1, bool roll = true);
+	bool DodgeClipsThere(RE::Actor* actor, int dir = -1, bool roll = true, std::string_view stepPath = {});
 	void PublishMainThreadSnapshot(float dt);
 	void UpdateActorSnapshot(const ActorPoseRequest& req);
 	bool TryGetSnapshot(RE::FormID formID, ActorPoseRequest& out);

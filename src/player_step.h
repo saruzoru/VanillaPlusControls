@@ -14,7 +14,7 @@ namespace VPC::PlayerStep
 
 	bool Rolls(RE::PlayerCharacter* pc, float dirX, float dirY);
 
-	void Start(RE::PlayerCharacter* pc, float dirX, float dirY);
+	bool Start(RE::PlayerCharacter* pc, float dirX, float dirY, std::uint32_t generation);
 	void Tick(RE::PlayerCharacter* pc, float dt);
 	void Abort();
 	void Reset();

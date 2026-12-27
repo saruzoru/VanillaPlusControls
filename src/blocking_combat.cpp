@@ -379,6 +379,28 @@ namespace VPC::Blocking
 			}
 		};
 
+		float BlockHitSide(const RE::Actor* player, const RE::Actor* aggressor, const RE::NiPoint3& contact)
+		{
+			const auto origin = player->GetPosition();
+			const float yaw = player->GetAngleZ();
+			if (!std::isfinite(yaw)) return 0.0f;
+			const float sx = std::sin(yaw), cy = std::cos(yaw);
+			const auto sideOf = [&](const RE::NiPoint3& point, bool onGuard) {
+				const float x = point.x - origin.x, y = point.y - origin.y;
+				const float distance = std::hypot(x, y);
+				if (!std::isfinite(distance) || distance < 6.0f) return 0.0f;
+				if (onGuard && (distance > 110.0f || !(std::abs(point.z - origin.z) <= 180.0f))) return 0.0f;
+				const float left = y * sx - x * cy;
+
+				if (std::abs(left) < std::max(6.0f, 0.18f * distance) || x * sx + y * cy < -0.15f * distance) return 0.0f;
+				return std::clamp(1.35f * (left / distance), -1.0f, 1.0f);
+			};
+			if (contact.x != 0.0f || contact.y != 0.0f || contact.z != 0.0f) {
+				if (const float side = sideOf(contact, true); side != 0.0f) return side;
+			}
+			return aggressor ? sideOf(aggressor->GetPosition(), false) : 0.0f;
+		}
+
 		void StartPlayerBlockImpact(RE::Actor* player, RE::Actor* aggressor, const RE::HitData& hitData, bool isProj,
 			RumbleScale& rumble)
 		{
@@ -398,7 +420,9 @@ namespace VPC::Blocking
 			g_lastImpact.victim = player->GetFormID();
 			g_lastImpact.at = NowTicks();
 
-			if (cfg.blockImpactRecoil && !cfg.noBlockStun) PoseEngine::OnBlockedHit(player, impact, stagger);
+			if (cfg.blockImpactRecoil && !cfg.noBlockStun) {
+				PoseEngine::OnBlockedHit(player, impact, stagger, BlockHitSide(player, aggressor, hitData.hitPosition));
+			}
 
 			const bool freezeActors = cfg.blockImpactFreeze && hold > 0.0f && !g_hasPrecision.load();
 			if (freezeActors && aggressor && !isProj) AddFreeze(aggressor->GetFormID(), 0.0f, snap + hold + 0.01f);

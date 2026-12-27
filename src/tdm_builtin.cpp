@@ -295,6 +295,59 @@ namespace VPC::TDMBuiltin
 			return const_cast<RE::Actor*>(a)->IsHostileToActor(const_cast<RE::PlayerCharacter*>(pc)) || a->IsInCombat();
 		}
 
+		struct MeleeAim
+		{
+			using Clock = std::chrono::steady_clock;
+			RE::ActorHandle target{}, challenger{};
+			Clock::time_point seen{}, since{};
+			float camera{}, steering{};
+			bool moving{};
+			std::uint32_t swing{};
+		};
+		MeleeAim g_meleeAim;
+		std::atomic_uint32_t g_aimSwing{ 0 };
+
+		struct MeleeChoice
+		{
+			RE::ActorHandle handle{};
+			RE::FormID id{};
+			float yaw{}, range{};
+		};
+
+		MeleeChoice ChooseMeleeAim(RE::PlayerCharacter* pc, const RE::ActorHandle& best, const MeleeAim& previous,
+			float camera, float steering, float angle, bool moving, bool windup, MeleeAim::Clock::time_point now)
+		{
+			auto check = [&](const RE::ActorHandle& handle, bool recheck) -> MeleeChoice {
+				auto actor = handle.get();
+				if (!actor || actor->IsPlayerTeammate()) return {};
+				const auto dp = actor->GetPosition() - pc->GetPosition();
+				const float range = std::hypot(dp.x, dp.y);
+				const float yaw = std::atan2(dp.x, dp.y);
+				if (!(range <= 500.0f && std::abs(WrapPi(yaw - steering)) <= angle)) return {};
+				if (recheck) {
+					const float dist = dp.Length();
+					if (!IsValidLockTarget(pc, actor.get()) || dist < 10.0f ||
+						(dp.x * std::sin(camera) + dp.y * std::cos(camera)) / dist < 0.25f) return {};
+				}
+				return { handle, actor->GetFormID(), yaw, range };
+			};
+			const auto next = check(best, false);
+			if (!next.handle || !windup) return next;
+			const auto swing = g_aimSwing.load(std::memory_order_relaxed);
+			g_meleeAim = { best, {}, now, now, camera, steering, moving, swing };
+			if (!previous.target || previous.target == best || previous.swing != swing || now - previous.seen > 160ms ||
+				previous.moving != moving || std::abs(WrapPi(camera - previous.camera)) > 0.001f ||
+				std::abs(WrapPi(steering - previous.steering)) > 0.001f) return next;
+			const auto since = best == previous.challenger ? previous.since : now;
+			if (now - since >= 120ms) return next;
+			const auto old = check(previous.target, true);
+			if (!old.handle) return next;
+			g_meleeAim.target = old.handle;
+			g_meleeAim.challenger = best;
+			g_meleeAim.since = since;
+			return old;
+		}
+
 		bool LockStillValid(const RE::PlayerCharacter* pc, const RE::Actor* a)
 		{
 			if (!pc || !a || a == pc || a->IsDead() || a->IsDisabled() || !a->Is3DLoaded()) return false;
@@ -1229,6 +1282,7 @@ namespace VPC::TDMBuiltin
 
 	void Update(float dt)
 	{
+		const auto previousAim = std::exchange(g_meleeAim, MeleeAim{});
 		const bool builtin = GetExternalMods().UseBuiltinTDM();
 		if ((!builtin || !GetConfig().targetLockEnabled) && g_lockedTarget) {
 			g_lockedTarget.reset();
@@ -1422,24 +1476,19 @@ namespace VPC::TDMBuiltin
 			float targetYaw = steerYaw;
 
 			if (cfg.aimAssist && meleeAttack && !releaseRun && !DualMounted::IsHoldingAttack() && (!attackRate || attackPhase < 2) && cfg.meleeMagnetismAngle > 1.0f) {
-				if (auto best = FindBestLockTarget(false, false); best.get()) {
-					const auto taPtr = best.get();
-					auto* ta = taPtr.get();
-					const auto dp = ta->GetPosition() - pc->GetPosition();
-					const float tYaw = std::atan2(dp.x, dp.y);
-					if (!ta->IsPlayerTeammate() && std::hypot(dp.x, dp.y) <= 500.0f &&
-						std::abs(WrapPi(tYaw - steerYaw)) <= cfg.meleeMagnetismAngle * (3.14159265f / 180.0f)) {
-						if (cfg.logDiagnostics && std::abs(WrapPi(tYaw - steerYaw)) > 0.05f) {
-							static RE::FormID s_last = 0;
-							static int s_logged = 0;
-							if (ta->GetFormID() != s_last && s_logged++ < 60) {
-								s_last = ta->GetFormID();
-								logger::info("Aim assist: melee swing turned toward {:08X} ({:.0f} deg off the steering, {:.0f} units)",
-									ta->GetFormID(), std::abs(WrapPi(tYaw - steerYaw)) * 57.2958f, std::hypot(dp.x, dp.y));
-							}
+				const auto aim = ChooseMeleeAim(pc, FindBestLockTarget(false, false), previousAim, camYaw, steerYaw,
+					cfg.meleeMagnetismAngle * (3.14159265f / 180.0f), g_hasDesiredYaw, attackPhase < 2, MeleeAim::Clock::now());
+				if (aim.handle) {
+					if (cfg.logDiagnostics && std::abs(WrapPi(aim.yaw - steerYaw)) > 0.05f) {
+						static RE::FormID s_last = 0;
+						static int s_logged = 0;
+						if (aim.id != s_last && s_logged++ < 60) {
+							s_last = aim.id;
+							logger::info("Aim assist: melee swing turned toward {:08X} ({:.0f} deg off the steering, {:.0f} units)",
+								aim.id, std::abs(WrapPi(aim.yaw - steerYaw)) * 57.2958f, aim.range);
 						}
-						targetYaw = tYaw;
 					}
+					targetYaw = aim.yaw;
 				}
 			}
 			constexpr float kBaseTurnRadPerSec = 3.14159265f * 2.0f;
@@ -1480,9 +1529,13 @@ namespace VPC::TDMBuiltin
 	{
 		if (!tag) return;
 		if (_stricmp(tag, "preHitFrame") == 0) g_attackPhase.store(1);
-		else if (_stricmp(tag, "weaponSwing") == 0 || _stricmp(tag, "weaponLeftSwing") == 0) g_attackPhase.store(2);
-		else if (_stricmp(tag, "HitFrame") == 0) g_attackPhase.store(3);
-		else if (_stricmp(tag, "attackStop") == 0) g_attackPhase.store(0);
+		else {
+			if (_stricmp(tag, "weaponSwing") == 0 || _stricmp(tag, "weaponLeftSwing") == 0) g_attackPhase.store(2);
+			else if (_stricmp(tag, "HitFrame") == 0) g_attackPhase.store(3);
+			else if (_stricmp(tag, "attackStop") == 0) g_attackPhase.store(0);
+			else return;
+			g_aimSwing.fetch_add(1, std::memory_order_relaxed);
+		}
 	}
 
 	RE::ActorHandle GetCurrentTargetLock()
@@ -1538,6 +1591,7 @@ namespace VPC::TDMBuiltin
 
 	void ResetInputState()
 	{
+		g_meleeAim = {};
 		g_lastSteeringTick.store(0, std::memory_order_relaxed);
 		g_sneakSteering = false;
 		g_rawMoveX = 0.0f;

@@ -6,6 +6,7 @@
 #include "config.h"
 #include "dodge_sneak.h"
 #include "dual_mounted.h"
+#include "havok_pose_engine.h"
 #include "offsets.h"
 #include "tdm_builtin.h"
 
@@ -68,6 +69,7 @@ namespace VPC::PlayerStep
 		struct State
 		{
 			std::uint32_t token{ 0 };
+			std::uint32_t generation{ 0 };
 			bool active{ false };
 			bool abort{ false };
 			int clip{ 0 };
@@ -157,11 +159,12 @@ namespace VPC::PlayerStep
 		return std::abs(WrapPi(std::atan2(dirX, dirY) - front)) < kRollWithin * kDeg;
 	}
 
-	void Start(RE::PlayerCharacter* pc, float dirX, float dirY)
+	bool Start(RE::PlayerCharacter* pc, float dirX, float dirY, std::uint32_t generation)
 	{
-		if (!pc) return;
+		if (!pc) return false;
 		auto* root = pc->Get3D(false);
 		State s{};
+		s.generation = generation;
 		s.scale = root ? std::clamp(root->world.scale, 0.2f, 5.0f) : 1.0f;
 		s.active = true;
 		s.dir = s.way = Unit({ dirX, dirY, 0.0f });
@@ -180,11 +183,11 @@ namespace VPC::PlayerStep
 		const bool mixed = GetConfig().playerDodgeStyle == 3;
 		s.clip = NearestClip(WrapPi(heading - (faces ? enemy : s.yaw)), rest, mixed ? kMixed : 0, mixed ? kMixedEnd : 8);
 
-		if (s.clip == kForward) {
-			static bool s_left = false;
-			if (s_left) s.clip = kForwardMirrored;
-			s_left = !s_left;
-		}
+		static bool s_left = false;
+		const bool forward = s.clip == kForward;
+		if (forward && s_left) s.clip = kForwardMirrored;
+		if (!PoseEngine::DodgeClipsThere(pc, -1, false, s.Clip().path)) return false;
+		if (forward) s_left = !s_left;
 		s.onFrom = s.Clip().lands - kOnBefore;
 		for (float at = 0.25f; at < s.onFrom; at += 1.0f / 120.0f) {
 			if (s.Speed(at) < kOnSpeed) s.onFrom = at;
@@ -208,6 +211,7 @@ namespace VPC::PlayerStep
 			logger::info("Step: {:.0f} deg from his front, from {:.0f} u/s, movement {}, {}; {} from {:.2f} s, turned {:.0f} deg", WrapPi(heading - s.yaw) / kDeg, Len(v0), s.goHeld ? "held" : "not held",
 				faces ? fmt::format("turns {:.0f} deg to an enemy", WrapPi(enemy - s.yaw) / kDeg) : "keeps his heading", s.Clip().path, s.skip, rest / kDeg);
 		}
+		return true;
 	}
 
 	void Tick(RE::PlayerCharacter* pc, float dt)
@@ -681,8 +685,8 @@ namespace VPC::PlayerStep
 			for (std::int32_t i = 1; i < c.numBones; ++i) tl_in[i] = Mix(p.shown[i], tl_in[i], w);
 		}
 		if (!Sample(c, clip.path, std::min(at, kClipLength - 0.001f), tl_step)) {
-			if (GetConfig().logDiagnostics) logger::warn("Step: {} is not loaded", clip.path);
-			finish();
+			if (s.generation && !s.abort && s.t < Length(s)) Dodge::ReportPoseFailure(s.generation);
+			else finish();
 			return;
 		}
 

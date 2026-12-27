@@ -90,6 +90,41 @@ namespace VPC::Dodge
 		float g_slideSneakNextTry{ 0.0f };
 		int g_slideSneakTries{ 0 };
 
+		struct PoseWatch
+		{
+			std::atomic<std::uint32_t> ticket{};
+			std::uint32_t serial{};
+
+			std::uint32_t Begin()
+			{
+				serial += 2;
+				if (!serial) serial = 2;
+				ticket.store(serial, std::memory_order_relaxed);
+				return serial;
+			}
+
+			void Miss(std::uint32_t generation)
+			{
+				if (!generation) return;
+				const auto missed = generation | 1u;
+				ticket.compare_exchange_strong(generation, missed, std::memory_order_relaxed);
+			}
+
+			bool Failed(std::uint32_t generation, bool& previous)
+			{
+				if (ticket.load(std::memory_order_relaxed) != (generation | 1u)) {
+					previous = false;
+					return false;
+				}
+				ticket.store(generation, std::memory_order_relaxed);
+				const auto* camera = RE::PlayerCamera::GetSingleton();
+				const bool third = camera && camera->IsInThirdPerson();
+				const bool twice = std::exchange(previous, third);
+				return third && twice;
+			}
+		};
+		PoseWatch g_poseWatch;
+
 		struct ActiveDodge
 		{
 			bool useRoll{ true };
@@ -109,6 +144,8 @@ namespace VPC::Dodge
 			bool toSneak{ false };
 			bool isSneakRoll{ false };
 			bool isStep{ false };
+			std::uint32_t generation{ 0 };
+			bool missedPose{ false };
 			bool cut{ false };
 			bool isSlide{ false };
 			float blendOutStart{ -1.0f };
@@ -254,10 +291,10 @@ namespace VPC::Dodge
 			return false;
 		}
 
-		bool ClipsFit(RE::Actor* a, int dir = -1, bool roll = true)
+		bool ClipsFit(RE::Actor* a, int dir = -1, bool roll = true, bool selectStep = false)
 		{
 			const auto why = PoseEngine::DodgeBodyFault(a);
-			if (why.empty()) return ClipsThere(a, dir, roll);
+			if (why.empty()) return selectStep || ClipsThere(a, dir, roll);
 			static std::unordered_set<RE::FormID> s_logged;
 			if (s_logged.size() < 20 && s_logged.insert(a->GetFormID()).second) {
 				logger::warn("Dodge: off for {} ({:08X}): {}", a->IsPlayerRef() ? "the player, Sneak only sneaks" : "an NPC", a->GetFormID(), why);
@@ -544,6 +581,11 @@ namespace VPC::Dodge
 		}
 	}
 
+	void ReportPoseFailure(std::uint32_t generation)
+	{
+		g_poseWatch.Miss(generation);
+	}
+
 	bool IsDodging(const RE::Actor* actor)
 	{
 		if (!actor) return false;
@@ -686,7 +728,8 @@ namespace VPC::Dodge
 
 		const bool sneakRoll = actor->IsPlayerRef() && SneakRoll::Applies(RE::PlayerCharacter::GetSingleton());
 		if (sneakRoll) forceRoll = true;
-		if (!ClipsFit(actor, sneakRoll || (actor->IsPlayerRef() && !forceRoll) ? -1 : dir8, forceRoll)) return false;
+		const bool step = actor->IsPlayerRef() && !forceRoll;
+		if (!ClipsFit(actor, sneakRoll ? -1 : dir8, forceRoll, step)) return false;
 
 		{
 			std::shared_lock lk(g_dodgeMutex);
@@ -700,7 +743,6 @@ namespace VPC::Dodge
 
 		auto* stG = actor->AsActorState();
 		const bool sheathedNow = !stG || !stG->IsWeaponDrawn();
-		const bool step = actor->IsPlayerRef() && !forceRoll;
 		const bool useGraph = !step && !sneakRoll && cfg.dodgeUseGraph && !(sheathedNow && cfg.dodgeSheathedProcedural);
 		if (cfg.logDiagnostics && actor->IsPlayerRef() && !step && !sneakRoll && cfg.dodgeUseGraph && !useGraph) {
 			logger::info("Dodge: weapons sheathed -> VPC's own roll (bDodgeSheathedProcedural)");
@@ -741,12 +783,9 @@ namespace VPC::Dodge
 		}
 
 		const float cost = forceRoll ? cfg.rollStaminaCost : cfg.stepStaminaCost;
-		if (!actor->IsPlayerRef() || !cfg.noStaminaOutsideCombat || actor->IsInCombat()) {
-			if (auto* avo = actor->AsActorValueOwner()) {
-				if (avo->GetActorValue(RE::ActorValue::kStamina) < 5.0f) return false;
-				avo->ModActorValue(RE::ACTOR_VALUE_MODIFIER::kDamage, RE::ActorValue::kStamina, -cost);
-			}
-		}
+		auto* payer = !actor->IsPlayerRef() || !cfg.noStaminaOutsideCombat || actor->IsInCombat() ? actor->AsActorValueOwner() : nullptr;
+		if (payer && payer->GetActorValue(RE::ActorValue::kStamina) < 5.0f) return false;
+		if (payer && !step) payer->ModActorValue(RE::ACTOR_VALUE_MODIFIER::kDamage, RE::ActorValue::kStamina, -cost);
 
 		float lx = 0.0f, ly = 1.0f;
 		Dir8ToLocalXY(dir8, lx, ly);
@@ -764,6 +803,10 @@ namespace VPC::Dodge
 
 		ActiveDodge ad{};
 		ad.useRoll = forceRoll;
+		if (actor->IsPlayerRef() && !graphDriven && !sneakRoll) {
+			const auto* camera = RE::PlayerCamera::GetSingleton();
+			if (camera && camera->IsInThirdPerson()) ad.generation = g_poseWatch.Begin();
+		}
 		ad.dir8 = dir8 % 8;
 		if (!actor->IsPlayerRef() && cfg.npcDodgePacks) {
 			PoseEngine::ActorPoseRequest probe{};
@@ -798,9 +841,10 @@ namespace VPC::Dodge
 				ad.worldDirX = way->x;
 				ad.worldDirY = way->y;
 			}
+			if (!PlayerStep::Start(RE::PlayerCharacter::GetSingleton(), ad.worldDirX, ad.worldDirY, ad.generation)) return false;
+			if (payer) payer->ModActorValue(RE::ACTOR_VALUE_MODIFIER::kDamage, RE::ActorValue::kStamina, -cost);
 			g_blendGameSpeedFirst.store(-1.0f);
 			g_blendGameSpeedLast.store(-1.0f);
-			PlayerStep::Start(RE::PlayerCharacter::GetSingleton(), ad.worldDirX, ad.worldDirY);
 			ad.isStep = true;
 			ad.duration = PlayerStep::Duration();
 		}
@@ -1186,6 +1230,11 @@ namespace VPC::Dodge
 				if (d.isStep && !d.cut && d.elapsed < d.duration) d.duration = PlayerStep::Duration();
 				if (d.isSneakRoll && !d.cut && d.elapsed < d.duration) d.duration = SneakRoll::Duration();
 				const bool wasActive = d.elapsed < d.duration;
+				if (wasActive && d.generation && !d.cut && g_poseWatch.Failed(d.generation, d.missedPose)) {
+					if (d.isStep) PlayerStep::Reset();
+					d.duration = d.elapsed;
+					d.iFrameEnd = 0.0f;
+				}
 				if (wasActive) {
 					if (auto* pc = RE::PlayerCharacter::GetSingleton(); pc && pc->GetFormID() == it->first && Offsets::InMidair(pc)) {
 						if (d.airFrames++ == 0) d.firstAir = d.elapsed;
@@ -1472,6 +1521,7 @@ namespace VPC::Dodge
 			req.formID = fid;
 			req.isPlayer = actor->IsPlayerRef();
 			req.dodgeActive = true;
+			req.dodgeGeneration = d.generation;
 			req.dodgeUseRoll = d.useRoll;
 			req.dodgePackClip = d.packClip;
 			req.dodgeDir8 = d.dir8;
@@ -1495,6 +1545,7 @@ namespace VPC::Dodge
 
 	void ResetState()
 	{
+		g_poseWatch.ticket.store(0, std::memory_order_relaxed);
 		PlayerStep::Reset();
 		SneakRoll::Reset();
 		{

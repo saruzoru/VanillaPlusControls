@@ -351,4 +351,5 @@ namespace VPC
 	void ApplyAutoAimSettings();
 	void SyncESPGlobals();
 	void InstallMenu();
+	void RecordInput(std::string_view action, std::string_view outcome, float heldMs = -1.0f, std::uint64_t swing = 0);
 }
