@@ -6,7 +6,7 @@
 
 namespace VPC::HoldClip
 {
-	void AfterActivate(RE::hkbClipGenerator* clip, const RE::hkbContext& ctx);
+	bool AfterActivate(RE::hkbClipGenerator* clip, const RE::hkbContext& ctx);
 
 	float FitPose(RE::hkbClipGenerator* clip, const RE::hkbContext& ctx);
 }

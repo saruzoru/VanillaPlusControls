@@ -955,7 +955,7 @@ namespace VPC::DualMounted
 				GetUnifiedMoveInput(bx, by, bowInput);
 				auto* avo = pc->AsActorValueOwner();
 				const float stamina = avo ? avo->GetActorValue(RE::ActorValue::kStamina) : 0.0f;
-				const float maxStamina = avo ? std::max(1.0f, avo->GetPermanentActorValue(RE::ActorValue::kStamina)) : 100.0f;
+				const float maxStamina = avo ? std::max(1.0f, pc->GetActorValueMax(RE::ActorValue::kStamina)) : 100.0f;
 				if (stamina <= 1.0f) {
 					if (!s_bowSpent) Offsets::FlashHUDMeter(RE::ActorValue::kStamina);
 					s_bowSpent = true;
@@ -1206,7 +1206,7 @@ namespace VPC::DualMounted
 					auto* ctl = RE::PlayerControls::GetSingleton();
 					auto* avo = pc->AsActorValueOwner();
 					const float stamina = avo ? avo->GetActorValue(RE::ActorValue::kStamina) : 0.0f;
-					const float maxStamina = avo ? std::max(1.0f, avo->GetPermanentActorValue(RE::ActorValue::kStamina)) : 100.0f;
+					const float maxStamina = avo ? std::max(1.0f, pc->GetActorValueMax(RE::ActorValue::kStamina)) : 100.0f;
 					const float sm = avo ? std::clamp(avo->GetActorValue(RE::ActorValue::kSpeedMult) / 100.0f, 0.3f, 3.0f) : 1.0f;
 
 					static bool s_spent = false;
@@ -2039,6 +2039,21 @@ namespace VPC::DualMounted
 			return std::chrono::duration<float, std::milli>(std::chrono::steady_clock::now() - g_pressT0).count();
 		}
 
+		bool WaitForPreviousHold(bool& pending, bool& power)
+		{
+			if (!HoldGate::Enabled()) return false;
+			if (g_holdStarted.load() && !g_releasing.load() && !g_releaseRequested && g_holdStartTime >= g_pressT0) {
+				pending = false;
+				power = true;
+				g_lhHoldStage = 0;
+				return true;
+			}
+			if (!g_holdStarted.load() && !g_releasing.load() && !PoseEngine::HoldReleaseActive()) return false;
+			if (GetConfig().logDiagnostics && !std::exchange(g_powerRejectLogged, true))
+				logger::info("Hold decide: waiting for the previous power attack to end");
+			return true;
+		}
+
 		const char* HandItemName(RE::TESForm* f)
 		{
 			if (!f) return "H2H";
@@ -2509,6 +2524,7 @@ namespace VPC::DualMounted
 					const bool unwanted = !HoldGate::Enabled();
 					const bool resumed = !unwanted && ev->holder && ev->holder->IsPlayerRef() && g_jumpHoldWeapon.load() != 0;
 					if (!resumed) {
+						if (!g_holdStarted.load()) g_releasing.store(false);
 						g_releaseArmed.store(false);
 						g_holdStartTime = std::chrono::steady_clock::now();
 					}
@@ -4443,6 +4459,8 @@ namespace VPC::DualMounted
 					return;
 				} else if (ev->IsHeld()) {
 					if (g_atkPending && heldFor() >= holdDelay) {
+						if (WaitForPreviousHold(g_atkPending, g_atkPower)) return;
+
 						if (chainAlt && g_lhHoldStage == 0 &&
 							std::chrono::steady_clock::now() - g_lastDwAttack > std::chrono::milliseconds(2500)) {
 							g_holdRight = true;
@@ -4688,6 +4706,7 @@ namespace VPC::DualMounted
 
 			if (isLeftAtk && g_latkPending && ev->IsHeld() && LeftWeaponBesideMagic(pc)) {
 				if (g_lhHoldStage == 0 && std::min(ev->HeldDuration(), MsSincePress() * 0.001f + 0.02f) < holdDelay) return;
+				if (WaitForPreviousHold(g_latkPending, g_latkPower)) return;
 				const auto nowL = std::chrono::steady_clock::now();
 				const bool ok = doAct(RE::DEFAULT_OBJECT::kActionLeftPowerAttack);
 				if (!ok && g_lhHoldStage == 0) {
@@ -4718,6 +4737,7 @@ namespace VPC::DualMounted
 					return;
 				} else if (ev->IsHeld()) {
 					if (g_latkPending && heldFor() >= holdDelay) {
+						if (WaitForPreviousHold(g_latkPending, g_latkPower)) return;
 						const bool ok = doAct(RE::DEFAULT_OBJECT::kActionLeftPowerAttack);
 						if (cfg.logDiagnostics && (ok || !g_powerRejectLogged)) {
 							logger::info("Hold decide: power (left button) at {:.0f} ms accepted={}", MsSincePress(), ok);
@@ -6268,7 +6288,7 @@ namespace VPC::DualMounted
 				auto* controls = RE::ControlMap::GetSingleton();
 				auto* avo = pc->AsActorValueOwner();
 				const float stamina = avo ? avo->GetActorValue(RE::ActorValue::kStamina) : 0.0f;
-				const float maxStamina = avo ? std::max(1.0f, avo->GetPermanentActorValue(RE::ActorValue::kStamina)) : 100.0f;
+				const float maxStamina = avo ? std::max(1.0f, pc->GetActorValueMax(RE::ActorValue::kStamina)) : 100.0f;
 				const bool was = g_blockSprint.load();
 
 				const bool bashNow = st && (st->GetAttackState() == RE::ATTACK_STATE_ENUM::kBash || (st->GetAttackState() < RE::ATTACK_STATE_ENUM::kBowDraw && PoseEngine::BashRuns()));

@@ -28,6 +28,11 @@ namespace VPC::Blocking
 			return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
 		}
 
+		float StaminaSpent(RE::Actor& actor)
+		{
+			return std::max(0.0f, -actor.GetActorValueModifier(RE::ACTOR_VALUE_MODIFIER::kDamage, RE::ActorValue::kStamina));
+		}
+
 		struct StaminaSample
 		{
 			RE::FormID owner{};
@@ -40,44 +45,46 @@ namespace VPC::Blocking
 					*this = {};
 					return;
 				}
-				constexpr auto stamina = RE::ActorValue::kStamina;
 				const auto id = actor.GetFormID();
-				const float current = values->GetActorValue(stamina);
-				if (id == owner && previous >= 0.0f && current < previous &&
-					current < values->GetPermanentActorValue(stamina)) {
-					values->ModActorValue(RE::ACTOR_VALUE_MODIFIER::kDamage, stamina, previous - current);
-					previous = values->GetActorValue(stamina);
+				const float spent = StaminaSpent(actor);
+				if (id == owner && previous >= 0.0f && spent > previous) {
+					values->ModActorValue(RE::ACTOR_VALUE_MODIFIER::kDamage, RE::ActorValue::kStamina, spent - previous);
+					previous = StaminaSpent(actor);
 				} else {
 					owner = id;
-					previous = current;
+					previous = spent;
 				}
 			}
 		};
 
 		StaminaSample g_riderStamina, g_horseStamina;
+		float g_sprintSpent{ -1.0f };
 
 		void UpdateSprintFloor(RE::PlayerCharacter& pc, float dt)
 		{
-			static float s_previous = -1.0f;
 			static bool s_logged = false;
 			const auto& cfg = GetConfig();
 			auto* values = pc.AsActorValueOwner();
 			auto* st = pc.AsActorState();
 			if (!cfg.enabled || cfg.sprintStaminaFloor <= 0.0f || !values || !st || !st->IsSprinting() || pc.IsOnMount() || pc.IsDead()) {
-				s_previous = -1.0f;
+				g_sprintSpent = -1.0f;
 				s_logged = false;
 				return;
 			}
 			constexpr auto stamina = RE::ActorValue::kStamina;
 			const float current = values->GetActorValue(stamina);
-			const float floor = values->GetPermanentActorValue(stamina) * cfg.sprintStaminaFloor / 100.0f;
-			const float back = std::min(s_previous, floor) - current;
-			if (s_previous >= 0.0f && back > 0.0f && s_previous - current <= std::max(1.5f, 90.0f * std::clamp(dt, 0.0f, 0.1f))) {
+			const float floor = pc.GetActorValueMax(stamina) * cfg.sprintStaminaFloor / 100.0f;
+			const float spent = StaminaSpent(pc);
+			const float loss = spent - g_sprintSpent;
+			const float back = std::min(loss, floor - current);
+			if (g_sprintSpent >= 0.0f && back > 0.0f && loss <= std::max(1.5f, 90.0f * std::clamp(dt, 0.0f, 0.1f))) {
 				values->ModActorValue(RE::ACTOR_VALUE_MODIFIER::kDamage, stamina, back);
 				if (!s_logged && cfg.logDiagnostics) logger::info("Sprint: free from {:.0f} stamina down (at {:.1f})", floor, current);
 				s_logged = true;
+				g_sprintSpent = StaminaSpent(pc);
+			} else {
+				g_sprintSpent = spent;
 			}
-			s_previous = values->GetActorValue(stamina);
 		}
 
 		bool PlayerFightingNow(RE::PlayerCharacter* pc, bool& byTarget)
@@ -121,17 +128,19 @@ namespace VPC::Blocking
 			auto* av = horse->AsActorValueOwner();
 			logger::info("Mounted sprint: horse stamina {:.0f} / {:.0f}, player in combat {} (game flag {}, enemy targeting {}), "
 			             "free-stamina refund {}", av ? av->GetActorValue(RE::ActorValue::kStamina) : -1.0f,
-				av ? av->GetPermanentActorValue(RE::ActorValue::kStamina) : -1.0f, fighting ? "yes" : "no",
+				av ? horse->GetActorValueMax(RE::ActorValue::kStamina) : -1.0f, fighting ? "yes" : "no",
 				pc->IsInCombat() ? "yes" : "no", byTarget ? "yes" : "no", enabled && !fighting ? "ON" : "off");
 		}
 
 		void UpdateStamina(RE::PlayerCharacter* pc, bool enabled)
 		{
 			bool byTarget = false;
-			const bool fighting = pc && !pc->IsDead() && PlayerFightingNow(pc, byTarget);
-			LogMountedStamina(pc, enabled, fighting, byTarget);
-			if (!enabled || !pc || pc->IsDead() || fighting) {
-				ResetStamina();
+			const bool eligible = enabled && pc && !pc->IsDead();
+			const bool fighting = eligible && PlayerFightingNow(pc, byTarget);
+			if (eligible) LogMountedStamina(pc, enabled, fighting, byTarget);
+			if (!eligible || fighting) {
+				g_riderStamina = {};
+				g_horseStamina = {};
 				return;
 			}
 			g_riderStamina.Update(*pc);
@@ -718,6 +727,7 @@ namespace VPC::Blocking
 	{
 		g_riderStamina = {};
 		g_horseStamina = {};
+		g_sprintSpent = -1.0f;
 	}
 
 	void ResetState()

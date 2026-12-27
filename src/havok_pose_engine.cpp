@@ -21,9 +21,7 @@
 #include "dual_mounted.h"
 #include "havok_clip_replacer.h"
 #include "havok_ctx_call.h"
-#include "mounted_arms.h"
 #include "mounted_casting.h"
-#include "mounted_first_person.h"
 #include "mounted_left_swing.h"
 #include "mounted_left_swing_core.h"
 #include "mounted_view_core.h"
@@ -51,7 +49,12 @@ namespace VPC::PoseEngine
 		std::unordered_set<const RE::hkbClipGenerator*> g_mountedFastClips;
 		std::unordered_map<const RE::hkbClipGenerator*, float> g_chargeElapsed;
 		std::unordered_set<const RE::hkbClipGenerator*> g_chargeClips;
-		std::unordered_map<const RE::hkbClipGenerator*, bool> g_attackClips;
+		struct ActiveAttack
+		{
+			bool swing{};
+			std::chrono::steady_clock::time_point releaseUntil{};
+		};
+		std::unordered_map<const RE::hkbClipGenerator*, ActiveAttack> g_attackClips;
 		std::unordered_set<const RE::hkbClipGenerator*> g_swimSprintClips;
 
 		struct SwimSwapState
@@ -971,7 +974,8 @@ namespace VPC::PoseEngine
 			}
 			if (!st.source.empty() && std::ssize(st.source) == count) {
 				const float el = std::chrono::duration<float>(now - st.start).count();
-				const float tu = el / std::max(0.05f, st.duration), tl = el / std::max(0.05f, st.legDuration);
+				const float tu = el / std::max(0.05f, st.duration);
+				const float tl = st.legDuration > 0.0f ? el / st.legDuration : 1.0f;
 				if (tu >= 1.0f && tl >= 1.0f) {
 					st.source.clear();
 				} else {
@@ -1346,65 +1350,13 @@ namespace VPC::PoseEngine
 			++s_seen.frames;
 		}
 
-		void HoldInView(const RE::hkbContext& ctx, const ActorPoseRequest& req, const BoneMaskCache& masks, const MountedFirstPerson::PoseView* view, float dt,
-			RE::hkQsTransform* pose, std::int32_t numBones)
-		{
-			static float s_w = 0.0f;
-			static bool s_torch = false;
-			if (masks.isFirstPerson) return;
-			const bool on = view && (view->bow || view->torch) && req.rideFree;
-			if (on && s_w <= 0.0f) s_torch = view->torch;
-			s_w = !view ? 0.0f : std::clamp(s_w + (on && s_torch == view->torch ? dt / 0.30f : -dt / (s_torch ? 0.20f : 0.10f)), 0.0f, 1.0f);
-			SkeletonInfo sk{};
-			if (s_w <= 0.0f || !GetSkeletonInfo(ctx, numBones, sk) || !sk.parents) return;
-			const CastAim::Bones bones = CastBones(masks, sk, numBones, req);
-			const int node = masks.heldIdx[0];
-			if (!bones.Valid() || node <= 0 || node >= numBones) return;
-			thread_local std::vector<RE::hkQsTransform> tl_clip;
-			thread_local std::vector<StepCore::Bone> tl_bones, tl_from;
-			tl_clip.assign(pose, pose + numBones);
-			if (s_torch && !SampleClipIntoPose(ctx, "Animations\\Torch_SprintForward.hkx", 0.10f, 1.0f, &masks.validBoneMask, tl_clip.data(), numBones)) return;
-			ReadBones(pose, numBones, tl_bones);
-			ReadBones(tl_clip.data(), numBones, tl_from);
-			tl_from[0] = {};
-			const auto& arm = bones.arm[0];
-			const auto usable = [&](std::int32_t i) { return i == node || (i < std::ssize(masks.armBonesL) && masks.armBonesL[i]); };
-
-			const float w = s_w * view->view * (s_torch ? 1.0f : 0.35f);
-			if (s_torch) {
-				for (std::int32_t i = 1; i < numBones; ++i) {
-					if (!usable(i) || i == arm.clavicle || i == arm.upper || i == arm.forearm || i == arm.hand || i == arm.pauldron) continue;
-					tl_bones[i].q = StepCore::Norm(StepCore::Slerp(tl_bones[i].q, tl_from[i].q, StepCore::Smooth01(w)));
-				}
-			} else {
-				MountedView::PointHeld(tl_from.data(), bones, 0, node, { -0.45f, 0.75f, 0.5f });
-			}
-			MountedView::SwingInput in{};
-			in.yaw = view->yaw;
-			in.pitch = view->pitch;
-			MountedView::CastPose held{ w, 0.0f, 0.0f, 0.0f };
-			if (!s_torch) held.rest = { 19.0f, 28.0f, -26.0f };
-			MountedView::CastArm(tl_bones.data(), tl_from.data(), bones, 0, held, in);
-			for (std::int32_t i = 1; i < numBones; ++i) {
-				const auto& q = tl_bones[i].q;
-				if (usable(i) && (!IsValidPoseTransform(pose[i]) || !std::isfinite(q.x + q.y + q.z + q.w))) return;
-			}
-			for (std::int32_t i = 1; i < numBones; ++i) {
-				if (!usable(i)) continue;
-				const auto& q = tl_bones[i].q;
-				pose[i].rotation.vec.quad = _mm_setr_ps(q.x, q.y, q.z, q.w);
-			}
-		}
-
-		const std::vector<std::int16_t>* RiderPartners(const RE::hkbContext& ctx, const SkeletonInfo& sk, const BoneMaskCache& masks, std::int32_t numBones,
-			const std::vector<std::uint8_t>** fingers = nullptr)
+		const std::vector<std::int16_t>* RiderPartners(const RE::hkbContext& ctx, const SkeletonInfo& sk, const BoneMaskCache& masks, std::int32_t numBones)
 		{
 			struct Partners
 			{
 				const void* skeleton{ nullptr };
 				const void* node{ nullptr };
 				std::vector<std::int16_t> of;
-				std::vector<std::uint8_t> fingers[2];
 			};
 			thread_local Partners tl_partners;
 			if (tl_partners.skeleton != sk.refPose || tl_partners.node != masks.tagNode || std::ssize(tl_partners.of) != numBones) {
@@ -1412,16 +1364,12 @@ namespace VPC::PoseEngine
 				if (!SkeletonBoneNames(GetAnimGraph(ctx), names) || std::ssize(names) < numBones) return nullptr;
 				std::unordered_map<std::string_view, std::int16_t> at;
 				for (std::int32_t i = 0; i < numBones; ++i) at.emplace(names[i], static_cast<std::int16_t>(i));
-				tl_partners = { sk.refPose, masks.tagNode, {}, {} };
-				for (int side = 0; side < 2; ++side) {
-					for (std::int32_t i = 0; i < numBones; ++i) tl_partners.fingers[side].push_back(names[i].starts_with(side == 0 ? "NPC L Finger" : "NPC R Finger") ? 1 : 0);
-				}
+				tl_partners = { sk.refPose, masks.tagNode, {} };
 				for (std::int32_t i = 0; i < numBones; ++i) {
 					const auto it = at.find(MountedLeftSwing::Partner(names[i]));
 					tl_partners.of.push_back(it != at.end() ? it->second : static_cast<std::int16_t>(i));
 				}
 			}
-			if (fingers) *fingers = tl_partners.fingers;
 			return &tl_partners.of;
 		}
 
@@ -1452,18 +1400,6 @@ namespace VPC::PoseEngine
 			tl_upper = masks.upperBody;
 			if (spine > 0 && spine < numBones) tl_upper[spine] = 1;
 			if (!MountedLeftSwing::Swing(tl_bones.data(), tl_other.data(), tl_rest.data(), sk.parents, partners->data(), tl_upper.data(), numBones, shield, weapon, tl_work)) return;
-
-			MountedFirstPerson::PoseView view{};
-			if (MountedFirstPerson::GetPoseView(view)) {
-				StepCore::Rig rig{};
-				rig.n = numBones;
-				rig.parent = sk.parents;
-				StepCore::Xf shoulder{}, elbow{}, hand{};
-				const auto atBone = [&](int i, StepCore::Xf& x) { return i > 0 && StepCore::Model(tl_bones.data(), rig, i, x); };
-				if (atBone(masks.arm.lUpperArm, shoulder) && atBone(masks.arm.lForearm, elbow) && atBone(masks.arm.lHand, hand)) {
-					MountedArms::LeftCut(StepCore::Sub(elbow.t, shoulder.t), StepCore::Sub(hand.t, elbow.t), hand.q, release);
-				}
-			}
 			for (std::int32_t i = 1; i < numBones; ++i) {
 				const auto& q = tl_bones[i].q;
 				if (tl_upper[i] && (!IsValidPoseTransform(pose[i]) || !std::isfinite(q.x + q.y + q.z + q.w))) return;
@@ -1474,8 +1410,7 @@ namespace VPC::PoseEngine
 			}
 		}
 
-		void ApplyMountedCast(const RE::hkbContext& ctx, const ActorPoseRequest& req, const BoneMaskCache& masks, const MountedFirstPerson::PoseView* view, float dt,
-			RE::hkQsTransform* pose, std::int32_t numBones)
+		void ApplyMountedCast(const RE::hkbContext& ctx, const ActorPoseRequest& req, const BoneMaskCache& masks, RE::hkQsTransform* pose, std::int32_t numBones)
 		{
 			using Phase = MountedCasting::Phase;
 			struct Arm
@@ -1485,13 +1420,17 @@ namespace VPC::PoseEngine
 				const void* skeleton{ nullptr };
 				std::vector<RE::hkQsTransform> clip;
 			};
-			HoldInView(ctx, req, masks, view, dt, pose, numBones);
 			static Arm s_arm[2];
 			static float s_close = 0.0f, s_yaw = 0.0f, s_pitch = 0.0f;
 			static int s_logs = 0;
 			MountedCasting::Arms now{};
-			const bool have = !masks.isFirstPerson && req.rideFree && req.playableRace && MountedCasting::GetArms(now);
 			if (masks.isFirstPerson) return;
+			const bool have = req.rideFree && req.playableRace && MountedCasting::GetArms(now);
+			if (!req.rideFree && s_arm[0].weight <= 0.0f && s_arm[1].weight <= 0.0f) return;
+			static std::chrono::steady_clock::time_point s_last{};
+			const auto sample = std::chrono::steady_clock::now();
+			const float dt = std::clamp(std::chrono::duration<float>(sample - s_last).count(), 0.0f, 0.1f);
+			s_last = sample;
 			if (!have && s_arm[0].weight <= 0.0f && s_arm[1].weight <= 0.0f) return;
 			SkeletonInfo sk{};
 			if (!req.rideFree || !GetSkeletonInfo(ctx, numBones, sk) || !sk.parents) {
@@ -1536,7 +1475,7 @@ namespace VPC::PoseEngine
 				}
 				const Phase phase = have ? now.phase[side] : Phase::kRest;
 				const bool staff = have && now.staff[side], out = phase == Phase::kRelease || phase == Phase::kFlow;
-				const bool on = have && now.spell[side] && (phase != Phase::kRest || (view && !staff));
+				const bool on = have && now.spell[side] && phase != Phase::kRest;
 				const bool fresh = a.weight <= 0.0f;
 				toward(a.weight, on, phase == Phase::kRest ? 0.30f : 0.16f, 0.30f);
 				if (a.weight <= 0.0f) {
@@ -1549,8 +1488,6 @@ namespace VPC::PoseEngine
 					if (staff) {
 						path = side == 0 ? (out ? "Animations\\StfMagic_AimConLoop.hkx" : "Animations\\StfMagic_ChargeLoop.hkx")
 						                 : "Animations\\StfMagicRight_AimConLoop.hkx";
-					} else if (phase == Phase::kRest) {
-						path = side == 0 ? "Animations\\MLh_Idle.hkx" : "Animations\\MRh_Idle.hkx";
 					} else if (phase == Phase::kRelease && !now.self[side]) {
 						path = side == 0 ? "Animations\\MLh_Release.hkx" : "Animations\\MRh_Release.hkx";
 					} else if (out && now.self[side]) {
@@ -1604,7 +1541,6 @@ namespace VPC::PoseEngine
 					if (held) tl_bones[i].t = StepCore::Lerp(tl_bones[i].t, tl_from[i].t, w);
 				}
 				MountedView::CastPose casting{ a.weight, a.raise, a.thrust, s_close * (1.0f - 0.6f * a.thrust) };
-				if (view && !staff) casting.rest = { 18.0f, 26.0f, -28.0f };
 				MountedView::CastArm(tl_bones.data(), tl_from.data(), bones, side, casting, in);
 				any = shown[side] = true;
 			}
@@ -1637,61 +1573,12 @@ namespace VPC::PoseEngine
 			for (int side = 0; side < 2; ++side) {
 				const Phase phase = have ? now.phase[side] : Phase::kRest;
 				if (phase != s_was[side] && phase != Phase::kRest && GetConfig().logDiagnostics && s_logs++ < 120) {
-					logger::info("Mounted casting: {} arm {}, {:.0f} deg aside, {:.0f} up, weight {:.2f}, {}, {} finger joints", side == 0 ? "left" : "right",
+					logger::info("Mounted casting: {} arm {}, {:.0f} deg aside, {:.0f} up, weight {:.2f}, {} finger joints", side == 0 ? "left" : "right",
 						phase == Phase::kCharge ? "charges" : phase == Phase::kRelease ? "lets go" : "holds the stream", s_yaw / StepCore::kDeg, s_pitch / StepCore::kDeg,
-						s_arm[side].weight, view ? "first person" : "third person", fingers[side]);
+						s_arm[side].weight, fingers[side]);
 				}
 				s_was[side] = phase;
 			}
-		}
-
-		void CloseOnReins(const RE::hkbContext& ctx, const BoneMaskCache& masks, const MountedFirstPerson::PoseView& view, float dt, RE::hkQsTransform* pose, std::int32_t numBones)
-		{
-			static float s_closed[2]{};
-			MountedCasting::Arms cast{};
-			const bool spells = MountedCasting::GetArms(cast);
-			for (int side = 0; side < 2; ++side) {
-				const bool open = spells && cast.spell[side] && !cast.staff[side];
-				s_closed[side] = open ? 0.0f : std::clamp(s_closed[side] + (view.reins[side] ? dt / 0.2f : -dt / 0.15f), 0.0f, 1.0f);
-			}
-			if (s_closed[0] + s_closed[1] <= 0.0f) return;
-			SkeletonInfo sk{};
-			const std::vector<std::uint8_t>* fingers = nullptr;
-			const auto* partners = GetSkeletonInfo(ctx, numBones, sk) ? RiderPartners(ctx, sk, masks, numBones, &fingers) : nullptr;
-			constexpr const char* kClip = "Animations\\horse_rider\\Patch\\MC_1HM_Idle.hkx";
-			if (!partners || !fingers) return;
-			for (int side = 0; side < 2; ++side) {
-				const float w = s_closed[side];
-				if (w <= 0.0f) continue;
-				if (side == 0) {
-					SampleClipIntoPose(ctx, kClip, 0.0f, StepCore::Smooth01(w) * view.view, &fingers[0], pose, numBones);
-					continue;
-				}
-				thread_local std::vector<RE::hkQsTransform> tl_clip;
-				tl_clip.assign(pose, pose + numBones);
-				if (!SampleClipIntoPose(ctx, kClip, 0.0f, 1.0f, &fingers[0], tl_clip.data(), numBones)) continue;
-				for (std::int32_t i = 1; i < numBones; ++i) {
-					const int from = (*partners)[i];
-					if (!fingers[1][i] || from == i || !IsValidPoseTransform(pose[i]) || !IsValidPoseTransform(tl_clip[from])) continue;
-					const auto* a = pose[i].rotation.vec.quad.m128_f32;
-					const auto* b = tl_clip[from].rotation.vec.quad.m128_f32;
-					const auto q = StepCore::Norm(StepCore::Slerp({ a[0], a[1], a[2], a[3] }, MountedLeftSwing::Mirrored({ b[0], b[1], b[2], b[3] }), StepCore::Smooth01(w) * view.view));
-					if (std::isfinite(q.x + q.y + q.z + q.w)) pose[i].rotation.vec.quad = _mm_setr_ps(q.x, q.y, q.z, q.w);
-				}
-			}
-		}
-
-		void ApplyMountedView(const RE::hkbContext& ctx, const ActorPoseRequest& req, const BoneMaskCache& masks, RE::hkQsTransform* pose, std::int32_t numBones)
-		{
-			if (masks.isFirstPerson) return;
-			static std::chrono::steady_clock::time_point s_last{};
-			const auto now = std::chrono::steady_clock::now();
-			const float dt = std::clamp(std::chrono::duration<float>(now - s_last).count(), 0.0f, 0.1f);
-			s_last = now;
-			MountedFirstPerson::PoseView view{};
-			const bool first = req.rideFree && req.playableRace && MountedFirstPerson::GetPoseView(view);
-			if (first) CloseOnReins(ctx, masks, view, dt, pose, numBones);
-			ApplyMountedCast(ctx, req, masks, first ? &view : nullptr, dt, pose, numBones);
 		}
 
 		struct LungeRecovery
@@ -8557,6 +8444,11 @@ namespace VPC::PoseEngine
 
 			const std::uint8_t d = req.dodgeDir8 % 8;
 			const char* relClip = req.dodgeIsSlide ? kSlideClip : req.dodgeUseRoll ? kRollClips8[d] : StepClip(d, req.isPlayer, masks.isFirstPerson);
+			const auto* pack = req.dodgePackClip;
+			if (pack && !req.isPlayer && !req.dodgeIsSlide && !masks.isFirstPerson) {
+				auto* binding = ClipReplacer::FindLoadedAnimation(ctx, pack);
+				if (binding && binding->animation) relClip = pack;
+			}
 			const float dur = std::max(0.15f, req.dodgeDuration);
 
 			float sampleTime = req.dodgeElapsed;
@@ -8607,6 +8499,7 @@ namespace VPC::PoseEngine
 			}
 
 			if (wFull <= 0.001f || !DodgeClipFits(ctx, req, masks, relClip, numBones)) return;
+			if (pack && relClip == pack) normProg = std::clamp(req.dodgeElapsed / dur, 0.0f, 1.0f);
 
 			thread_local std::vector<std::uint8_t> tl_gameBones;
 			tl_gameBones = masks.nonCamera1P;
@@ -9483,7 +9376,7 @@ namespace VPC::PoseEngine
 				CallClipActivate(clip, ctx);
 			});
 			if (wholeSwing) clip->startTime = savedSwing;
-			else if (actor && actor->IsPlayerRef()) HoldClip::AfterActivate(clip, ctx);
+			const bool holdRelease = !wholeSwing && actor && actor->IsPlayerRef() && HoldClip::AfterActivate(clip, ctx);
 			if (actor && actor->IsPlayerRef()) BeastCombat::NoteSwing(clip, ctx);
 			if (redraw) {
 				clip->startTime = savedDraw;
@@ -9513,6 +9406,7 @@ namespace VPC::PoseEngine
 			std::string lower = orig;
 			std::transform(lower.begin(), lower.end(), lower.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
 			NoteOtherClip(clip, ctx, lower, actor->GetFormID());
+			Movement::NoteSitClip(clip, lower);
 
 			if (lower.find("jumpland") != std::string::npos) {
 				g_playerLandClipAt.store(std::chrono::steady_clock::now().time_since_epoch().count());
@@ -9652,9 +9546,13 @@ namespace VPC::PoseEngine
 				const bool isMeleeAtk = (isJlha || lower.find("attack") != std::string::npos) &&
 					lower.find("block") == std::string::npos && lower.find("bash") == std::string::npos &&
 					lower.find("bow") == std::string::npos && lower.find("crossbow") == std::string::npos;
-				if (isMeleeAtk) {
+				if (isMeleeAtk || holdRelease) {
 					std::unique_lock lk(g_mountedFastMutex);
-					g_attackClips[clip] = lower.find("attack") != std::string::npos;
+					ActiveAttack active{};
+					active.swing = holdRelease || lower.find("attack") != std::string::npos;
+
+					if (holdRelease) active.releaseUntil = std::chrono::steady_clock::now() + std::chrono::seconds(4);
+					g_attackClips[clip] = active;
 				}
 			}
 
@@ -9761,7 +9659,7 @@ namespace VPC::PoseEngine
 				if (hasReq && req.isPlayer && !g_attackClips.empty()) {
 					const auto it = g_attackClips.find(clip);
 					attackClip = it != g_attackClips.end();
-					swingClip = attackClip && it->second;
+					swingClip = attackClip && it->second.swing;
 				}
 				if (!g_mountedFastClips.empty() && g_mountedFastClips.contains(clip)) {
 					clipDt = dt * std::clamp(GetConfig().mountedAttackSpeedMult, 1.0f, 2.0f);
@@ -9863,6 +9761,7 @@ namespace VPC::PoseEngine
 		{
 			FrameCost::Scope fc(FrameCost::kClipDeactivate);
 			ClipReplacer::OnClipDeactivate(clip);
+			Movement::ForgetSitClip(clip);
 			BeastCombat::ForgetSwing(clip);
 			if (clip == g_gameSprintClip.load(std::memory_order_relaxed)) g_gameSprintClip.store(nullptr);
 			if (clip == g_runClip.load(std::memory_order_relaxed)) g_runClip.store(nullptr);
@@ -10061,7 +9960,9 @@ namespace VPC::PoseEngine
 
 			const float airPoseW = req.isPlayer ? req.airPoseWeight : (req.isInAir ? 1.0f : 0.0f);
 			const float airAtkW = req.isPlayer ? req.airAttackLegWeight : (req.isInAir ? 1.0f : 0.0f);
-			if (!oarOwnsClips && (req.isInAir || airPoseW > 0.001f || airAtkW > 0.001f) && !req.isMounted && !req.isSwimming) {
+
+			const bool aiming1P = masks->isFirstPerson && req.isPlayer && req.rightHandType == 7 && req.isAttacking;
+			if (!aiming1P && !oarOwnsClips && (req.isInAir || airPoseW > 0.001f || airAtkW > 0.001f) && !req.isMounted && !req.isSwimming) {
 				const bool combatClip = clipNm.find("attack") != std::string::npos || clipNm.find("bash") != std::string::npos || clipNm.find("block") != std::string::npos;
 				const bool staleGroundLocomotion = clipNm.find("walk") != std::string::npos || clipNm.find("run") != std::string::npos || clipNm.find("sprint") != std::string::npos;
 				if (cfg.jumpAttacks && combatClip) {
@@ -10707,6 +10608,21 @@ namespace VPC::PoseEngine
 			if (s_logged.fetch_add(1) < 10) logger::warn("Dodge: {} was {:.1f} long on the final pose, {:.1f} in the skeleton: something else writes the pose too. The roll was laid over it again", wrong->name, length, rest);
 		}
 
+		struct BowRoot
+		{
+			const RE::BShkbAnimationGraph* graph{};
+			std::int64_t stamp{};
+			std::vector<RE::hkQsTransform> pose;
+		};
+		std::mutex g_bowRootLock;
+		BowRoot g_bowRoot;
+
+		bool AirDraw(const ActorPoseRequest& req)
+		{
+			return req.isPlayer && req.rightHandType == 7 && req.isAttacking && req.isWeaponDrawn && req.playableRace &&
+				!req.isMounted && !req.isSwimming && !req.dodgeActive && (req.isInAir || req.inJumpState || req.airPoseWeight > 0.001f);
+		}
+
 		void HookedStateMachineGenerate(
 			RE::hkbStateMachine* sm,
 			const RE::hkbContext& ctx,
@@ -10731,7 +10647,17 @@ namespace VPC::PoseEngine
 					RE::hkQsTransform* rootPose = nullptr;
 					std::int32_t rootBones = 0;
 					const auto rootMasks = GetOrBuildMasks(rootAg);
-					if (rootMasks && rootMasks->initialized && GetTrack2Pose(output, rootPose, rootBones)) CaptureRootHips(ctx, *rootMasks, rootPose, rootBones);
+					if (!rootMasks || !rootMasks->initialized || !GetTrack2Pose(output, rootPose, rootBones)) return;
+					if (!rootMasks->isFirstPerson) CaptureRootHips(ctx, *rootMasks, rootPose, rootBones);
+					else if (!REL::Module::IsVR()) {
+						ActorPoseRequest draw{};
+						if (TryGetSnapshot(owner->GetFormID(), draw) && AirDraw(draw)) {
+							std::lock_guard lock(g_bowRootLock);
+							g_bowRoot.graph = rootAg;
+							g_bowRoot.stamp = g_bowClock.load();
+							g_bowRoot.pose.assign(rootPose, rootPose + rootBones);
+						}
+					}
 					return;
 				}
 				if (a[0] != b[0] || std::strcmp(a, b) != 0) return;
@@ -10750,6 +10676,16 @@ namespace VPC::PoseEngine
 				RE::hkQsTransform* pose1P = nullptr;
 				std::int32_t numBones1P = 0;
 				if (!GetTrack2Pose(output, pose1P, numBones1P)) return;
+
+				if (!REL::Module::IsVR() && AirDraw(req)) {
+					std::lock_guard lock(g_bowRootLock);
+					if (std::exchange(g_bowRoot.graph, nullptr) == ag && g_bowRoot.stamp == g_bowClock.load() &&
+						std::ssize(g_bowRoot.pose) == numBones1P) {
+						std::copy(g_bowRoot.pose.begin(), g_bowRoot.pose.end(), pose1P);
+						static bool shown = false;
+						if (cfg.logDiagnostics && !std::exchange(shown, true)) logger::info("Bow in air: first-person root draw retained");
+					}
+				}
 				Grip::OnGenerate(ag, true);
 				ApplySneakRoll(ctx, req, *masks, pose1P, numBones1P);
 				ApplyHoldRaise(*masks, pose1P, numBones1P);
@@ -10953,7 +10889,7 @@ namespace VPC::PoseEngine
 			ApplyLandingDip(ctx, req, *masks, pose, numBones);
 			ApplyFistBash(ctx, req, *masks, pose, numBones);
 			ApplyGrip(ctx, req, *masks, pose, numBones);
-			ApplyMountedView(ctx, req, *masks, pose, numBones);
+			ApplyMountedCast(ctx, req, *masks, pose, numBones);
 			TraceLanding(ctx, req, *masks, pose, numBones);
 			TraceBash(ctx, req, *masks, pose, numBones);
 			TracePose(ctx, req, *masks, pose, numBones);
@@ -10983,17 +10919,18 @@ namespace VPC::PoseEngine
 		return {};
 	}
 
-	bool DodgeClipsThere(RE::Actor* actor)
+	bool DodgeClipsThere(RE::Actor* actor, int dir, bool roll)
 	{
 		RE::BSTSmartPointer<RE::BSAnimationGraphManager> manager;
-		if (!actor || !actor->GetAnimationGraphManager(manager) || !manager) return true;
+		if (!actor || !GetConfig().poseEngine || !actor->GetAnimationGraphManager(manager) || !manager) return false;
 		const auto* camera = RE::PlayerCamera::GetSingleton();
 		const bool first = actor->IsPlayerRef() && camera && camera->IsInFirstPerson();
 		for (const auto& graph : manager->graphs) {
 			if (!graph || (LowerStr(graph->projectName.c_str() ? graph->projectName.c_str() : "").find("firstperson") != std::string::npos) != first) continue;
-			return ClipReplacer::DodgeClipsThere(*graph);
+			const char* required = dir < 0 ? "" : roll ? kRollClips8[dir % 8] : StepClip(static_cast<std::uint8_t>(dir), actor->IsPlayerRef(), first);
+			return ClipReplacer::DodgeClipsThere(*graph, required);
 		}
-		return true;
+		return false;
 	}
 
 	bool LandClipTrackingActive()
@@ -11189,7 +11126,17 @@ namespace VPC::PoseEngine
 		g_holdRaise.applied = g_holdRaise.token;
 	}
 
-	void RequestHoldLower(float duration)
+	bool HoldReleaseActive()
+	{
+		std::shared_lock lk(g_mountedFastMutex);
+		const auto now = std::chrono::steady_clock::now();
+		for (const auto& entry : g_attackClips) {
+			if (entry.second.releaseUntil > now) return true;
+		}
+		return false;
+	}
+
+	void RequestHoldLower(float duration, bool upperOnly)
 	{
 		std::lock_guard lk(g_holdRaiseMutex);
 		for (auto* s : { &g_holdRaise, &g_holdLower1P }) {
@@ -11197,7 +11144,7 @@ namespace VPC::PoseEngine
 			s->cancel = false;
 			s->lower = true;
 			s->duration = std::clamp(duration, 0.05f, 2.0f);
-			s->legDuration = std::min(0.25f, s->duration);
+			s->legDuration = upperOnly && s == &g_holdRaise ? 0.0f : std::min(0.25f, s->duration);
 		}
 	}
 

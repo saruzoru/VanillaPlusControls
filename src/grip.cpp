@@ -130,6 +130,9 @@ namespace VPC::Grip
 			bool told{ false };
 			bool waits{ false };
 			bool own{ false };
+			bool afterSwing{ false };
+			float swingTime{ 0.0f }, recovery{ 0.0f };
+			std::array<RE::FormID, 2> hands{};
 			int held{ 0 };
 			int frames{ 0 };
 			const char* why{ nullptr };
@@ -697,10 +700,25 @@ namespace VPC::Grip
 			}
 			if (const char* why = Barred(a_pc)) return { why, a_pc->IsOnMount() ? "not on a mount" : st->IsSwimming() ? "not while swimming" : nullptr };
 			if (a_pc->IsInKillMove() || st->IsBleedingOut()) return { "kill move or bleeding out" };
-			if (a_pc->IsAttacking()) return { "attacking", "not during an attack" };
 			if (a_pc->IsBlocking()) return { "blocking", "not while blocking" };
 			if (Casting(a_pc)) return { "casting", "not while casting" };
 			return {};
+		}
+
+		std::array<RE::FormID, 2> HeldForms(const RE::PlayerCharacter* pc)
+		{
+			const auto id = [pc](bool left) {
+				const auto* item = pc->GetEquippedObject(left);
+				return item ? item->GetFormID() : RE::FormID{};
+			};
+			return { id(false), id(true) };
+		}
+
+		bool SwingActive(const RE::PlayerCharacter* pc)
+		{
+			const auto* st = pc->AsActorState();
+			return (st && st->GetAttackState() != RE::ATTACK_STATE_ENUM::kNone) || pc->IsAttacking() ||
+				DualMounted::IsHoldingAttack() || DualMounted::IsReleasingHold() || GraphBool(pc, "IsAttacking") || PoseEngine::HoldReleaseActive();
 		}
 
 		const char* NotNow(const RE::PlayerCharacter* a_pc, bool sheathing = false)
@@ -736,7 +754,7 @@ namespace VPC::Grip
 			g_seenTypes[0].store(-1);
 			g_seenTypes[1].store(-1);
 			g_watch.store(true);
-			PoseEngine::RequestHoldLower(kBlend);
+			PoseEngine::RequestHoldLower(kBlend, true);
 			a_pc->OnItemEquipped(true);
 		}
 
@@ -1229,8 +1247,23 @@ namespace VPC::Grip
 
 			if (t < HoldTime() || (!k.up && k.held == 0 && k.frames < 3)) return;
 			if (k.taken && !k.done) {
-				if (!TryHold(a_pc, k) && (k.up || t > HoldTime() + 0.4f)) Tell(k);
-				else if (k.done && k.why) Tell(k);
+				const auto* st = a_pc->AsActorState();
+				if (!st || st->GetWeaponState() != RE::WEAPON_STATE::kDrawn || g_sheathe || k.hands != HeldForms(a_pc) ||
+					Barred(a_pc) || a_pc->IsInKillMove() || st->IsBleedingOut()) {
+					k.done = true;
+					k.why = "stance or hands changed";
+				} else if (SwingActive(a_pc)) {
+					k.afterSwing = true;
+					if (!DualMounted::IsHoldingAttack()) k.swingTime += a_dt;
+					if (k.swingTime < 5.0f) return;
+					k.done = true;
+					k.why = "attack did not end";
+				} else if (TryHold(a_pc, k)) {
+					if (k.why) Tell(k);
+				} else if (k.afterSwing) {
+					if ((k.recovery += a_dt) < 0.45f) return;
+					k.done = true;
+				} else if (k.up || t > HoldTime() + 0.4f) Tell(k);
 			} else if (!k.taken) {
 				Tell(k);
 			}
@@ -1268,6 +1301,10 @@ namespace VPC::Grip
 			const auto no = Refuse(a_pc);
 			k.down = true;
 			k.taken = !no.why;
+			if (k.taken) {
+				k.hands = HeldForms(a_pc);
+				k.afterSwing = SwingActive(a_pc);
+			}
 			k.why = no.why;
 			k.say = no.say;
 			k.handler = a_handler;
@@ -1304,7 +1341,11 @@ namespace VPC::Grip
 		const std::string_view why = no.why ? no.why : "";
 		k = {};
 		k.down = k.own = true;
-		k.taken = why.empty() || why == "attacking" || why == "blocking" || why == "casting";
+		k.taken = why.empty() || why == "blocking" || why == "casting";
+		if (k.taken) {
+			k.hands = HeldForms(a_pc);
+			k.afterSwing = SwingActive(a_pc);
+		}
 		k.why = no.why;
 		k.say = no.say;
 		k.device = a_device;
@@ -1317,7 +1358,7 @@ namespace VPC::Grip
 
 	void ResetKey()
 	{
-		if (g_key.own) g_key = {};
+		if (g_key.own || g_key.afterSwing) g_key = {};
 		g_key.quiet = 1.0f;
 	}
 
@@ -1337,6 +1378,7 @@ namespace VPC::Grip
 		}
 		const auto* st = pc->AsActorState();
 		if (!st || !pc->Get3D()) {
+			g_key = {};
 			RestoreSpells(pc, "no body");
 			SpellArt(nullptr);
 			g_sheathe = false;
@@ -1479,7 +1521,7 @@ namespace VPC::Grip
 		std::int32_t right = 0, left = 0;
 		if (!a_graph->GetGraphVariableInt(s_right, right) || !a_graph->GetGraphVariableInt(s_left, left)) return;
 		const int now = right * 16 + left, was = g_seenTypes[a_firstPerson ? 1 : 0].exchange(now);
-		if (was >= 0 && was != now) PoseEngine::RequestHoldLower(kBlend);
+		if (was >= 0 && was != now) PoseEngine::RequestHoldLower(kBlend, true);
 	}
 
 	void NotePose(const GripCore::Got& a_got, bool a_firstPerson)

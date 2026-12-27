@@ -15,7 +15,8 @@ namespace VPC::ClipReplacer
 	void ScheduleCustomClipPreload(RE::BShkbAnimationGraph& graph, bool a_player = false);
 	void PollPendingLoads();
 
-	bool DodgeClipsThere(RE::BShkbAnimationGraph& graph);
+	bool DodgeClipsThere(RE::BShkbAnimationGraph& graph, std::string_view required);
+	const char* NpcDodgeClip(RE::Actor* actor, const char* path);
 
 	std::string GetBoundAnimationName(const RE::hkbContext& ctx, std::uint16_t bindingIndex);
 

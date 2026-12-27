@@ -321,6 +321,7 @@ namespace VPC
     {
         const auto old = g_config;
         g_config = updated;
+        spdlog::default_logger()->flush_on(updated.logDiagnostics ? spdlog::level::info : spdlog::level::warn);
         SaveConfig();
         const bool master = old.enabled != updated.enabled;
         if (master || old.noStaminaOutsideCombat != updated.noStaminaOutsideCombat)

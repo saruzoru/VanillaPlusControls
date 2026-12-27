@@ -52,7 +52,7 @@ namespace
 			auto sink = std::make_shared<spdlog::sinks::basic_file_sink_mt>(logFile.string(), true);
 			auto log = std::make_shared<spdlog::logger>("global log"s, std::move(sink));
 			log->set_level(spdlog::level::info);
-			log->flush_on(spdlog::level::info);
+			log->flush_on(spdlog::level::warn);
 			spdlog::set_default_logger(std::move(log));
 			spdlog::set_pattern("[%H:%M:%S.%e] [%l] %v"s);
 		} catch (const std::exception&) {}
@@ -274,7 +274,7 @@ namespace
 }
 
 SKSEPluginInfo(
-    .Version = {2, 1, 0, 0},
+    .Version = {2, 2, 0, 0},
     .Name = "VanillaPlusControls",
     .Author = "Saruzoru",
     .StructCompatibility = SKSE::StructCompatibility::Independent,
@@ -287,8 +287,9 @@ SKSEPluginLoad(const SKSE::LoadInterface* skse)
 	InitLogging();
 	::_set_purecall_handler(&PurecallHandler);
 
-	logger::info("VanillaPlusControls 2.1.0 loading (CommonLibSSE-NG)");
+	logger::info("VanillaPlusControls 2.2.0 loading (CommonLibSSE-NG)");
 	VPC::LoadConfig();
+	if (VPC::GetConfig().logDiagnostics) spdlog::default_logger()->flush_on(spdlog::level::info);
 	VPC::PackOrder::Latch();
 	VPC::PlainJumps::Latch();
 	VPC::PackOrder::Apply();

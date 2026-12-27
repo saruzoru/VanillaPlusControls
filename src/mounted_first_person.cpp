@@ -5,8 +5,6 @@
 
 #include "beast_arms_skin.h"
 #include "config.h"
-#include "mounted_arms.h"
-#include "mounted_casting.h"
 #include "mounted_change_core.h"
 #include "mounted_hood_palette.h"
 #include "mounted_view_core.h"
@@ -50,33 +48,21 @@ namespace VPC::MountedFirstPerson
 		};
 		static_assert(sizeof(SmoothCamRequest) == 0x10 && sizeof(SmoothCamMessage) == 0x10);
 
-		constexpr int kNeckPart = 20;
-		constexpr std::string_view kNeckLine[]{ "HorseSpine4", "HorseNeck1", "HorseNeck2", "HorseNeck3", "HorseNeck4", "HorseScull" };
-		constexpr int kNeckBones = static_cast<int>(std::size(kNeckLine));
 		constexpr std::uint32_t kNotDrawn = 0xFFFFFFFFu;
 		struct Changed
 		{
-			struct Bone
-			{
-				std::uint32_t index{ 0 };
-				int part{ 0 };
-			};
 			RE::NiPointer<RE::NiSkinInstance> skin;
 			RE::NiPointer<RE::BSGeometry> mesh;
 			const void* pointers{ nullptr };
 			const void* parent{ nullptr };
 			std::uint64_t hangs{ 0 };
-			std::vector<Bone> bones;
-			int jaw{ -1 };
-			std::vector<std::uint32_t> line;
+			std::uint32_t count{ 0 };
+			std::vector<std::uint32_t> bones;
 			std::vector<std::uint32_t> used;
-			std::vector<int> part;
 			std::vector<const RE::NiTransform*> was;
-			std::vector<RE::NiTransform> own;
 			std::uint32_t frame{ kNotDrawn };
 			std::uint32_t before{ kNotDrawn };
-			bool in{ false }, whole{ false };
-			bool head{ false }, arms{ false };
+			bool in{ false }, head{ false };
 		};
 		struct Rigid
 		{
@@ -139,27 +125,19 @@ namespace VPC::MountedFirstPerson
 
 			RE::NiPointer<RE::NiAVObject> root, head, mount;
 			EyeFilter filter;
-			V3 beforeSwing{};
-			float swing{ 0.0f };
-			Follow slope, away;
 			float bob{ 0.35f }, scale{ 1.0f };
-			float yaw{ 0.0f }, pitch{ 0.0f }, slip{ 0.0f }, relBefore{ 0.0f };
-			float tilt{ 0.0f }, tiltFrom{ 0.0f };
-			bool turnedOver{ false }, held{ false };
-			RE::NiPoint3 base{}, eye{}, set{};
+			float yaw{ 0.0f }, pitch{ 0.0f };
+			RE::NiPoint3 eye{};
 
 			Parts parts;
 			Parts whole;
 			RE::NiTransform neck{};
 			RE::NiTransform point{};
 			const void* piecesOf{ nullptr };
-			const void* piecesOfMount{ nullptr };
 			const void* wholeOf{ nullptr };
 			int piecesAge{ 0 }, wholeAge{ 0 };
 			std::uint64_t mark{ 0 };
 			bool hidden{ false }, gone{ false };
-			bool rendered{ false };
-			int pictures{ 0 }, armed{ 0 };
 
 			bool decided{ false };
 			bool keep{ false };
@@ -184,7 +162,7 @@ namespace VPC::MountedFirstPerson
 			int apart{ 0 };
 			bool ready{ false };
 
-			int logs{ 0 }, shots{ 0 };
+			int logs{ 0 };
 			RE::NiPoint3 lastLocal{};
 			bool lastValid{ false };
 			float most{ 0.0f }, mostRaw{ 0.0f }, time{ 0.0f }, mostGap{ 0.0f };
@@ -196,19 +174,11 @@ namespace VPC::MountedFirstPerson
 			return *s;
 		}
 
-		std::atomic<float> g_poseYaw{ 0.0f }, g_posePitch{ 0.0f }, g_poseIn{ 0.0f };
-		std::atomic_bool g_poseMelee{ false };
-		std::atomic<std::uint32_t> g_poseTick{ 0 };
-
 		using FnUpdate = void (*)(RE::HorseCameraState*, RE::BSTSmartPointer<RE::TESCameraState>&);
-		using FnLook = void (*)(RE::HorseCameraState*, const RE::NiPoint2&);
 		using FnButton = void (*)(RE::PlayerInputHandler*, RE::ButtonEvent*, RE::PlayerControlsData*);
-		using FnLaunch = bool (*)(RE::PlayerCharacter*, RE::NiAVObject*, float&, float&, RE::NiPoint3&);
 		using FnDraw = std::uintptr_t (*)(std::uintptr_t, std::uintptr_t, std::uintptr_t, std::uintptr_t);
 		FnUpdate g_origUpdate{ nullptr };
-		FnLook g_origLook{ nullptr };
 		FnButton g_origButton{ nullptr };
-		FnLaunch g_origLaunch{ nullptr };
 		FnDraw g_origDraw{ nullptr };
 		FnDraw g_origShadow{ nullptr };
 
@@ -216,7 +186,6 @@ namespace VPC::MountedFirstPerson
 		RE::NiPoint3 ToNi(const V3& v) { return { v.x, v.y, v.z }; }
 		float Blend(const State& s) { return Smooth01(s.in); }
 		bool Logs(State& s) { return GetConfig().logDiagnostics && s.logs++ < 200; }
-		std::string ArmsSeen(const State& s) { return s.pictures ? std::format(", arms drawn in {} of {} pictures", s.armed, s.pictures) : std::string(); }
 
 		bool Enabled(const State& s)
 		{
@@ -272,20 +241,18 @@ namespace VPC::MountedFirstPerson
 		void Drop(State& s, const char* why)
 		{
 			if (s.in > 0.0f && Logs(s)) {
-				logger::info("Mounted first person: out at once ({}); {:.1f} s, eye at most {:.0f} units/s over the horse (head {:.0f}), at most {:.1f} from the head{}", why,
-					s.time, s.most, s.mostRaw, s.mostGap, ArmsSeen(s));
+				logger::info("Mounted first person: out at once ({}); {:.1f} s, eye at most {:.0f} units/s over the horse (head {:.0f}), at most {:.1f} from the head", why,
+					s.time, s.most, s.mostRaw, s.mostGap);
 			}
-			s.pictures = s.armed = 0;
 			s.cutAt = 0;
 			s.in = 0.0f;
 			s.view = s.shot = s.tween = false;
 			s.filter = {};
-			s.swing = 0.0f;
-			s.slope = s.away = {};
-			s.slip = s.tilt = s.tiltFrom = 0.0f;
-			s.turnedOver = s.held = false;
 			s.lastValid = false;
+			s.apart = 0;
 			s.most = s.mostRaw = s.time = s.mostGap = 0.0f;
+			s.parts = {};
+			s.piecesOf = nullptr;
 			s.root = nullptr;
 			s.head = nullptr;
 			s.mount = nullptr;
@@ -293,7 +260,6 @@ namespace VPC::MountedFirstPerson
 			s.changing = 0.0f;
 			s.entering = false;
 			HoldSmoothCam(s, false);
-			g_poseIn.store(0.0f);
 		}
 
 		void Cut(State& s, const char* why, bool loading)
@@ -315,7 +281,6 @@ namespace VPC::MountedFirstPerson
 			s.seated = s.changed = s.want = s.decided = s.keep = false;
 			s.parts = {};
 			s.piecesOf = nullptr;
-			MountedArms::Forget();
 		}
 
 		void Decide(State& s)
@@ -388,7 +353,7 @@ namespace VPC::MountedFirstPerson
 		{
 			RE::NiPoint3 at{};
 			float sine{ 0.0f }, cosine{ 1.0f };
-			float slope{ 0.0f }, size{ 1.0f };
+			float size{ 1.0f };
 			bool apart{ false };
 
 			V3 In(const RE::NiPoint3& p) const
@@ -397,39 +362,29 @@ namespace VPC::MountedFirstPerson
 				return { d.x * cosine - d.y * sine, d.x * sine + d.y * cosine, d.z };
 			}
 			RE::NiPoint3 Out(const V3& v) const { return { at.x + v.x * cosine + v.y * sine, at.y - v.x * sine + v.y * cosine, at.z + v.z }; }
-			V3 Own(const RE::NiPoint3& p) const { return Rot(Up(-slope), In(p)); }
 		};
-		bool HorseFrame(const State& s, Frame& f, float& heading)
+		bool HorseFrame(const State& s, Frame& f)
 		{
 			auto* pc = RE::PlayerCharacter::GetSingleton();
 			RE::NiPointer<RE::Actor> mount;
 			if (!s.mount || !s.head || !pc || !pc->GetMount(mount) || !mount || mount->Get3D(false) != s.mount.get()) return false;
 			const auto& turn = s.mount->world.rotate.entry;
-			heading = std::hypot(turn[0][1], turn[1][1]) > 0.1f ? std::atan2(turn[0][1], turn[1][1]) : mount->GetAngleZ();
+			const float heading = std::hypot(turn[0][1], turn[1][1]) > 0.1f ? std::atan2(turn[0][1], turn[1][1]) : mount->GetAngleZ();
 			f.at = s.mount->world.translate;
 			f.sine = std::sin(heading);
 			f.cosine = std::cos(heading);
-			f.slope = std::asin(std::clamp(turn[2][1], -1.0f, 1.0f));
 			f.size = std::clamp(s.mount->world.scale, 0.3f, 3.0f);
 			f.apart = !(f.at.GetDistance(s.head->world.translate) < 600.0f);
-			return Finite(f.at) && std::isfinite(heading + f.slope) && Finite(s.head->world.translate);
+			return Finite(f.at) && std::isfinite(heading + f.size + s.scale) && Finite(s.head->world.translate);
 		}
 
-		V3 Carried(const State& s, const Frame& f, const V3& head)
-		{
-			const float sits = 1.0f - Smooth01(s.changing);
-			const float ground = Ground(s.slope.at.x, f.slope);
-			return Add(MountedView::Lerp(Rot(Up(ground), head), OnSlope(head, ground, f.size), sits), Scale(s.away.at, sits));
-		}
 		RE::NiPoint3 EyeAt(const State& s, const Frame& f, const V3& head)
 		{
-			const auto eye = f.Out(Add(Carried(s, f, head), s.glide.off)) + ToNi(Scale(EyeOffset(s.yaw, s.pitch), s.scale));
+			const auto eye = f.Out(Add(head, s.glide.off)) + ToNi(Scale(EyeOffset(s.yaw, 0.0f), s.scale));
 			if (s.changing <= 0.0f || !s.mount) return eye;
 			const V3 at = f.In(eye);
 			return f.Out(MountedView::Lerp(at, Scale(ClearOfHorse(Scale(at, 1.0f / f.size)), f.size), Smooth01(s.changing)));
 		}
-
-		bool NeckLine(const State& s, const Frame& f, V3 (&out)[kNeckBones]);
 
 		RE::NiMatrix3 Turn(float yaw, float pitch)
 		{
@@ -456,22 +411,21 @@ namespace VPC::MountedFirstPerson
 			o->Update(ud);
 		}
 
-		void Place(State& s, RE::NiNode* root, const RE::NiPoint3& shake)
+		void Place(State& s, RE::NiNode* root)
 		{
+			s.camera.reset(root);
+			s.cameraWas = root->local;
 			const float u = Blend(s);
-			RE::NiPoint3 to = s.base + (s.eye - s.base) * u;
+			const auto base = root->world.translate;
+			RE::NiPoint3 to = base + (s.eye - base) * u;
 			to.z += 18.0f * s.scale * std::sin(std::numbers::pi_v<float> * u);
-			to += shake;
-			const auto turn = Turn(s.yaw, s.pitch);
-			const auto write = [&](const RE::NiPoint3& at) { PutAt(root, at, turn); };
-			write(to);
-
+			const auto turn = s.tween || s.glide.on ? Turn(s.yaw, s.pitch) : root->world.rotate;
+			PutAt(root, to, turn);
 			if (auto* cam = RE::Main::WorldRootCamera(); cam && u > 0.0f) {
 				const auto off = cam->world.translate - root->world.translate;
 				const float l = off.Length();
-				if (std::isfinite(l) && l > 0.5f && l < 2000.0f) write(to - off * u);
+				if (std::isfinite(l) && l > 0.5f && l < 2000.0f) PutAt(root, to - off * u, turn);
 			}
-			s.set = root->world.translate;
 		}
 
 		float IniFloat(const char* name, float fallback)
@@ -488,11 +442,19 @@ namespace VPC::MountedFirstPerson
 		{
 			auto& s = S();
 			s.shot = false;
+			if (!Enabled(s) && !s.seated && !s.decided && s.in <= 0.0f) {
+				g_origUpdate(self, next);
+				return;
+			}
 			auto* pc = RE::PlayerCharacter::GetSingleton();
 			auto* cam = static_cast<RE::PlayerCamera*>(self->camera);
 			const bool loading = Loading();
-			if (loading && s.in > 0.0f) Cut(s, "loading screen", true);
-			if (!pc || !cam || loading || (s.in <= 0.0f && !Enabled(s))) {
+			if (!pc || !cam || loading || !Enabled(s)) {
+				if (Enabled(s) && s.in > 0.0f) Cut(s, loading ? "loading screen" : "off", loading);
+				if (!Enabled(s)) {
+					Drop(s, "off");
+					EndRide(s);
+				}
 				g_origUpdate(self, next);
 				return;
 			}
@@ -500,141 +462,54 @@ namespace VPC::MountedFirstPerson
 			bool gettingOff = false;
 			const char* no = Obstacle(s, pc, self, gettingOff);
 			const bool view = !no;
+			if (!view && s.in > 0.0f && s.want && !gettingOff) {
+				Cut(s, no, false);
+				g_origUpdate(self, next);
+				return;
+			}
 			const bool entering = view && s.entering;
 			const bool again = view && !entering && s.in <= 0.0f && s.cutAt != 0 && (s.cutLoading || ::GetTickCount64() - s.cutAt < 1000);
 			if (view) s.cutAt = 0;
 			if (view != s.view) {
 				if (Logs(s)) {
-					if (view) logger::info("Mounted first person: in, zoom {:.2f}, near plane {:.0f}, field of view {:.0f}", self->currentZoomOffset, IniFloat("fNearDistance:Display", 15.0f), cam->GetRuntimeData2().worldFOV);
-					else logger::info("Mounted first person: out ({}); {:.1f} s, eye at most {:.0f} units/s over the horse (head {:.0f}), at most {:.1f} from the head{}", no, s.time, s.most, s.mostRaw, s.mostGap, ArmsSeen(s));
+					if (view) logger::info("Mounted first person: rider eye view, zoom {:.2f}, field of view {:.0f}", self->currentZoomOffset, cam->GetRuntimeData2().worldFOV);
+					else logger::info("Mounted first person: out ({}), {:.1f} s, at most {:.1f} from the head", no, s.time, s.mostGap);
 				}
-				s.pictures = s.armed = 0;
 				s.most = s.mostRaw = s.time = s.mostGap = 0.0f;
 				s.view = view;
-				s.turnedOver = true;
-				if (s.in <= 0.0f && cam->cameraRoot) s.pitch = std::asin(std::clamp(cam->cameraRoot->world.rotate.entry[2][1], -1.0f, 1.0f));
 			}
-			const bool wasFull = s.in >= 1.0f, wasIn = s.in > 0.0f;
+			const bool wasIn = s.in > 0.0f;
 			s.in = entering || again ? 1.0f : std::clamp(s.in + (view ? dt / 0.40f : -dt / 0.35f), 0.0f, 1.0f);
-			if (entering || again) {
-				s.turnedOver = false;
-				s.tilt = s.tiltFrom = s.slip = 0.0f;
-			}
-			{
-				const auto* actor = pc->AsActorState();
-				const bool sits = actor && actor->GetSitSleepState() == RE::SIT_SLEEP_STATE::kIsSitting;
-				const bool changing = view && !sits && GetConfig().keepFirstPerson;
-				s.changing = entering ? 1.0f : std::clamp(s.changing + (changing ? dt / 0.15f : -dt / 0.40f), 0.0f, 1.0f);
-				s.glide.Step(dt);
-			}
-			const bool full = s.in >= 1.0f;
+			const auto* actor = pc->AsActorState();
+			const bool sits = actor && actor->GetSitSleepState() == RE::SIT_SLEEP_STATE::kIsSitting;
+			const bool changing = view && !sits && GetConfig().keepFirstPerson;
+			s.changing = entering ? 1.0f : std::clamp(s.changing + (changing ? dt / 0.15f : -dt / 0.40f), 0.0f, 1.0f);
+			s.glide.Step(dt);
 			if (view && !wasIn) {
 				s.parts.pieces.clear();
 				CollectPieces(s, pc);
 				s.piecesAge = 20;
 			}
+			const bool full = s.in >= 1.0f;
 			HoldSmoothCam(s, full && view);
 			if (s.in <= 0.0f) {
-				if (wasFull) self->posOffsetActual = self->posOffsetExpected;
-				if (s.filter.valid) Drop(s, "third person");
+				if (wasIn) Drop(s, "third person");
 				g_origUpdate(self, next);
 				return;
 			}
 			const float want = GetConfig().cameraMovement ? std::clamp(GetConfig().mountedViewBob * 0.01f, 0.0f, 1.0f) : 0.0f;
 			s.bob += ((gettingOff && !GetConfig().keepFirstPerson ? 1.0f : want) - s.bob) * (1.0f - std::exp(-dt / 0.15f));
-
-			if (full) {
-				const float least = IniFloat("fVanityModeMinDist:Camera", 155.0f), most = IniFloat("fVanityModeMaxDist:Camera", 600.0f);
-				self->posOffsetActual = { 0.0f, least + (most - least) * self->currentZoomOffset + self->pitchZoomOffset, 90.0f };
-			} else if (wasFull) {
-				self->posOffsetActual = self->posOffsetExpected;
-			}
 			g_origUpdate(self, next);
-			if (full) self->posOffsetActual = {};
-			auto* root = cam->cameraRoot.get();
-			if (cam->currentState.get() != self || !root) return;
-
-			Frame f;
-			float heading = 0.0f;
-			const auto& w = root->world.rotate;
-			const V3 look{ w.entry[0][1], w.entry[1][1], w.entry[2][1] };
-			const bool placed = HorseFrame(s, f, heading);
-			if (placed) s.apart = f.apart ? s.apart + 1 : 0;
-			if (!placed || s.apart > 10 || (f.apart && !s.filter.valid) || !std::isfinite(look.x + look.y + look.z) || !Finite(root->world.translate) || Len(look) < 0.5f) {
-				Cut(s, "no place for the eye", false);
-				return;
-			}
-
-			const float rel = WrapPi(self->freeRotation.x);
-			constexpr float kQuarter = 90.0f * kDeg;
-			const bool held = std::abs(std::abs(rel) - kQuarter) < 0.002f;
-			if (held && !s.held && std::abs(s.relBefore) > kQuarter + 0.01f && rel * s.relBefore > 0.0f) s.slip += s.relBefore - rel;
-			s.held = held;
-			s.relBefore = rel;
-			s.slip *= std::exp(-dt * 5.0f);
-			if (std::hypot(look.x, look.y) > 0.02f) s.yaw = WrapPi(std::atan2(look.x, look.y) + s.slip);
-			else s.yaw = WrapPi(s.yaw - s.glide.yaw);
-			const float up = std::asin(std::clamp(look.z / Len(look), -1.0f, 1.0f)), share = s.view ? 1.0f - Blend(s) : Blend(s);
-			if (s.turnedOver) {
-				s.tilt = s.pitch - up;
-				s.tiltFrom = std::max(share, 0.05f);
-				s.turnedOver = false;
-			}
-			s.pitch = up + (s.tiltFrom > 0.0f ? s.tilt * std::min(1.0f, share / s.tiltFrom) : 0.0f);
-			if (entering) s.glide.Begin({}, {}, s.foot.yaw - s.yaw, s.foot.pitch - s.pitch, 3.5f);
-			s.yaw = WrapPi(s.yaw + s.glide.yaw);
-			s.pitch = std::clamp(s.pitch + s.glide.pitch, -1.5f, 1.5f);
-			s.base = root->world.translate;
-			if (!s.slope.valid) s.slope.Step({ f.slope, 0.0f, 0.0f }, 6.0f, 0.0f);
-			s.eye = entering ? s.foot.at : EyeAt(s, f, s.filter.valid ? s.filter.out : f.Own(s.head->world.translate));
-			Place(s, root, {});
-			self->translation = s.set;
+			if (cam->currentState.get() != self || !cam->cameraRoot || !s.head) return;
 			s.shot = true;
-			if (std::exchange(s.tween, false)) {
-				s.piecesAge = 20;
-				if (Logs(s)) logger::info("Mounted first person: back from the menu at the rider's eye");
-			}
-
-			g_poseYaw.store(WrapPi(s.yaw - heading));
-			g_posePitch.store(s.pitch);
-			g_poseIn.store(Blend(s));
-			g_poseTick.store(::GetTickCount());
+			if (std::exchange(s.tween, false)) s.piecesAge = 20;
 
 			if (const auto faded = cam->GetRuntimeData().objectFadeHandle; faded && full) {
-				if (const auto who = RE::TESObjectREFR::LookupByHandle(faded); who.get() == pc) {
-					RE::NiPoint3 above = s.eye + RE::NiPoint3{ 0.0f, 0.0f, 60.0f };
+				if (const auto who = RE::TESObjectREFR::LookupByHandle(faded); who.get() == pc && Finite(s.head->world.translate)) {
+					RE::NiPoint3 above = s.head->world.translate + RE::NiPoint3{ 0.0f, 0.0f, 60.0f };
 					cam->CheckCameraCollision(above, false);
 				}
 			}
-		}
-
-		void HookedLook(RE::HorseCameraState* self, const RE::NiPoint2& input)
-		{
-			auto& s = S();
-			auto* pc = RE::PlayerCharacter::GetSingleton();
-			if (!s.view || !pc) {
-				g_origLook(self, input);
-				return;
-			}
-			const float before = WrapPi(self->freeRotation.x);
-			g_origLook(self, input);
-
-			constexpr float kMost = kLookSide * kDeg, kSoft = kSideSoft * kDeg;
-			float turn = WrapPi(self->freeRotation.x - before);
-			if (turn * before > 0.0f) turn *= 1.0f - 0.85f * Smooth01((std::abs(before) - kSoft) / (kMost - kSoft));
-			float to = before + turn;
-			if (std::abs(to) > kMost) {
-				const float back = 360.0f * kDeg * std::clamp(RE::GetSecondsSinceLastFrame(), 0.0f, 0.1f);
-				to = std::copysign(std::max(kMost, std::min(std::abs(to), std::abs(before)) - back), before);
-			}
-			self->freeRotation.x = s.relBefore = to;
-
-			const float up = -pc->GetAngleX();
-			const float held = std::clamp(up, -kLookDown * kDeg, kLookUp * kDeg);
-			if (!std::isfinite(up)) return;
-			if (std::abs(held - up) > 1e-4f) pc->SetLooking(-held);
-			self->freeRotation.y = held;
-			self->pitchZoomOffset = 0.0f;
 		}
 
 		void ViewKey(State& s, RE::HorseCameraState* st, RE::ButtonEvent* ev, RE::PlayerControlsData* data, bool may)
@@ -658,10 +533,6 @@ namespace VPC::MountedFirstPerson
 			if (!up) return;
 			if (ours && s.keyDone) {
 				st->freeRotation = look;
-			} else if (s.in > 0.0f) {
-				s.slip += WrapPi(look.x - st->freeRotation.x);
-				s.relBefore = WrapPi(st->freeRotation.x);
-				st->freeRotation.y = look.y;
 			}
 			s.keyAt = 0;
 			s.keyDone = false;
@@ -713,7 +584,6 @@ namespace VPC::MountedFirstPerson
 			before.swap(skins);
 			rigid.clear();
 			s.piecesOf = s.root.get();
-			s.piecesOfMount = s.mount.get();
 			s.piecesAge = 0;
 			static const RE::BSFixedString* s_face = new RE::BSFixedString("BSFaceGenNiNodeSkinned");
 			auto* face = s.root->GetObjectByName(*s_face);
@@ -755,23 +625,20 @@ namespace VPC::MountedFirstPerson
 			};
 
 			Bones::Trees trees;
-			const auto bone = [&](const RE::NiSkinInstance* skin, std::uint32_t i) {
-				const auto at = trees.Find(skin, i);
-				if (at.node && underHead(at.node)) return kNeckPart;
-				if (!at.node) {
-					for (auto up = at; up && !up.node; up = Bones::Trees::Parent(up)) {
-						if (Bones::Trees::Name(up) == "NPC Head [Head]"sv) return kNeckPart;
-					}
+			const auto headBone = [&](const RE::NiSkinInstance* skin, std::uint32_t i) {
+				auto at = trees.Find(skin, i);
+				for (int depth = 0; at && depth < 64; ++depth, at = Bones::Trees::Parent(at)) {
+					if (at.node) return underHead(at.node);
+					if (Bones::Trees::Name(at) == "NPC Head [Head]"sv) return true;
 				}
-				return MountedArms::PartOf(at);
+				return false;
 			};
-			std::vector<RE::BSGeometry*> skinned, bridles;
-			const auto look = [&](RE::BSGeometry* g, bool rider) {
-				const bool head = rider && ofHead(g);
+			RE::BSVisit::TraverseScenegraphGeometries(s.root.get(), [&](RE::BSGeometry* g) {
+				const bool head = ofHead(g);
 				const auto& skin = g->GetGeometryRuntimeData().skinInstance;
 				const auto count = Bones::BoneCount(skin.get());
 				if (!count || !skin->boneWorldTransforms) {
-					if ((head || (rider && MountedArms::OnBack(g, s.root.get()))) && OfTriangles(g)) rigid.push_back({ RE::NiPointer<RE::NiAVObject>(g) });
+					if (head && OfTriangles(g)) rigid.push_back({ RE::NiPointer<RE::NiAVObject>(g) });
 					else if (head) add(g, false);
 					return RE::BSVisit::BSVisitControl::kContinue;
 				}
@@ -780,7 +647,7 @@ namespace VPC::MountedFirstPerson
 				std::uint64_t hangs = 14695981039346656037ull;
 				for (const RE::NiAVObject* o = g->parent; o && o != s.root.get() && o != s.mount.get(); o = o->parent) hangs = (hangs ^ reinterpret_cast<std::uintptr_t>(o)) * 1099511628211ull;
 				const auto old = std::ranges::find(before, skin, &Changed::skin);
-				if (old != before.end() && old->pointers == skin->boneWorldTransforms && old->parent == skin->rootParent && old->head == head && old->hangs == hangs) {
+				if (old != before.end() && old->pointers == skin->boneWorldTransforms && old->parent == skin->rootParent && old->head == head && old->hangs == hangs && old->count == count) {
 					c = std::move(*old);
 					old->skin = nullptr;
 				} else {
@@ -789,41 +656,15 @@ namespace VPC::MountedFirstPerson
 					c.parent = skin->rootParent;
 					c.hangs = hangs;
 					c.head = head;
-					if (rider) {
-						std::uint32_t inHead = 0;
-						for (std::uint32_t i = 0; i < count; ++i) {
-							const int part = !skin->boneWorldTransforms[i] ? MountedArms::kNoPart : head ? kNeckPart : bone(skin.get(), i);
-							inHead += part == kNeckPart;
-							c.arms |= part >= 0 && part < 10;
-							if (part != MountedArms::kNoPart) c.bones.push_back({ i, part });
-						}
-						c.whole = inHead == count;
-					} else if (MountedArms::Bridle bridle; MountedArms::FindBridle(trees, skin.get(), bridle)) {
-						c.jaw = bridle.jaw;
-						for (int k = 0; k < MountedArms::kReinsParts; ++k) c.bones.push_back({ static_cast<std::uint32_t>(bridle.carrier[k]), MountedArms::kReinsPart + k });
-					} else {
-						for (const auto& name : kNeckLine) {
-							for (std::uint32_t i = 0; i < count; ++i) {
-								if (skin->boneWorldTransforms[i] && Bones::Trees::Name(trees.Find(skin.get(), i)) == name) {
-									c.line.push_back(i);
-									break;
-								}
-							}
-						}
+					c.count = count;
+					for (std::uint32_t i = 0; i < count; ++i) {
+						if (skin->boneWorldTransforms[i] && (head || headBone(skin.get(), i))) c.bones.push_back(i);
 					}
 				}
 				c.mesh.reset(g);
-				if (c.arms) skinned.push_back(g);
-				if (!rider && !c.bones.empty()) bridles.push_back(g);
 				skins.push_back(std::move(c));
 				return RE::BSVisit::BSVisitControl::kContinue;
-			};
-			RE::BSVisit::TraverseScenegraphGeometries(s.root.get(), [&](RE::BSGeometry* g) { return look(g, true); });
-			if (s.mount) RE::BSVisit::TraverseScenegraphGeometries(s.mount.get(), [&](RE::BSGeometry* g) { return look(g, false); });
-			std::unordered_set<const RE::NiAVObject*> gone;
-			for (const auto& r : rigid) gone.insert(r.object.get());
-			for (const auto& p : pieces) gone.insert(p.object.get());
-			MountedArms::Collect(s.root.get(), skinned, s.mount.get(), bridles, gone);
+			});
 		}
 
 		void CollectWhole(State& s, RE::NiAVObject* root)
@@ -845,11 +686,11 @@ namespace VPC::MountedFirstPerson
 					c.skin = skin;
 					c.mesh.reset(g);
 					c.pointers = skin->boneWorldTransforms;
-					c.whole = true;
+					c.count = count;
 					const auto old = std::ranges::find(before, skin, &Changed::skin);
 					c.frame = old != before.end() ? old->frame : skin->frameID;
 					for (std::uint32_t i = 0; i < count; ++i) {
-						if (skin->boneWorldTransforms[i]) c.bones.push_back({ i, kNeckPart });
+						if (skin->boneWorldTransforms[i]) c.bones.push_back(i);
 					}
 					skins.push_back(std::move(c));
 				}
@@ -860,30 +701,7 @@ namespace VPC::MountedFirstPerson
 		bool Attached(const State& s, const RE::NiAVObject* o)
 		{
 			for (int i = 0; o && i < 64; ++i, o = o->parent) {
-				if (o == s.root.get() || o == s.mount.get() || o == s.wholeOf) return true;
-			}
-			return false;
-		}
-		bool Culled(const RE::NiAVObject* o)
-		{
-			for (int i = 0; o && i < 64; ++i, o = o->parent) {
-				if (o->GetAppCulled()) return true;
-			}
-			return false;
-		}
-
-		bool NeckLine(const State& s, const Frame& f, V3 (&out)[kNeckBones])
-		{
-			for (const auto& c : s.parts.skins) {
-				const auto* skin = c.skin.get();
-				if (c.line.size() != kNeckBones || !skin->boneWorldTransforms || skin->boneWorldTransforms != c.pointers || !Attached(s, c.mesh.get())) continue;
-				bool fine = true;
-				for (int i = 0; i < kNeckBones; ++i) {
-					const auto* at = skin->boneWorldTransforms[c.line[i]];
-					fine = fine && at && Finite(at->translate) && at->translate.GetDistance(f.at) < 400.0f * f.size;
-					if (fine) out[i] = f.In(at->translate);
-				}
-				if (fine) return true;
+				if (o == s.root.get() || o == s.wholeOf) return true;
 			}
 			return false;
 		}
@@ -920,7 +738,6 @@ namespace VPC::MountedFirstPerson
 			if (skin->boneMatrices && skin->prevBoneMatrices && size) std::memcpy(skin->boneMatrices, skin->prevBoneMatrices, size);
 			skin->frameID = kNotDrawn;
 		}
-		bool Proof(const Changed& c) { return c.arms && GetConfig().logDiagnostics; }
 
 		void DrawIn(State& s, Parts& parts, const RE::NiTransform& point)
 		{
@@ -929,26 +746,21 @@ namespace VPC::MountedFirstPerson
 				auto* skin = c.skin.get();
 				c.was.clear();
 				c.used.clear();
-				c.part.clear();
-				if (c.bones.empty() || !skin->boneWorldTransforms || skin->boneWorldTransforms != c.pointers || !Attached(s, c.mesh.get())) continue;
-				c.own.resize(c.bones.size());
-				const auto* jaw = c.jaw >= 0 ? skin->boneWorldTransforms[c.jaw] : nullptr;
-				for (std::size_t k = 0; k < c.bones.size(); ++k) {
-					const auto [i, part] = c.bones[k];
-					const auto* at = skin->boneWorldTransforms[i];
-					const bool strap = part >= MountedArms::kReinsPart && part < MountedArms::kReinsPart + MountedArms::kReinsParts;
-					if (!at || (part != kNeckPart && (!MountedArms::Moves(part) || (strap && !jaw)))) continue;
-					if (part != kNeckPart) c.own[k] = strap ? MountedArms::MovedReins(part - MountedArms::kReinsPart, *at, *jaw) : MountedArms::Moved(part, *at);
+				if (c.bones.empty() || !skin->boneWorldTransforms || skin->boneWorldTransforms != c.pointers ||
+					!Attached(s, c.mesh.get()) || Bones::BoneCount(skin) != c.count || c.mesh->GetGeometryRuntimeData().skinInstance.get() != skin) continue;
+				c.was.reserve(c.bones.size());
+				c.used.reserve(c.bones.size());
+				for (const auto i : c.bones) {
+					auto& at = skin->boneWorldTransforms[i];
+					if (!at) continue;
 					c.used.push_back(i);
-					c.part.push_back(part);
 					c.was.push_back(at);
-					skin->boneWorldTransforms[i] = part == kNeckPart ? &point : &c.own[k];
+					at = &point;
 				}
-				c.in = !c.used.empty();
-				if (c.in) MountedHoodPalette::In(skin, c.used);
-				else if (!Proof(c)) continue;
+				if (c.used.empty()) continue;
+				c.in = true;
+				MountedHoodPalette::In(skin, c.used);
 				if (skin->frameID != c.frame) Again(skin);
-				else if (Proof(c)) skin->frameID = kNotDrawn;
 			}
 			for (auto& r : parts.rigid) {
 				auto& o = *r.object;
@@ -973,11 +785,9 @@ namespace VPC::MountedFirstPerson
 				c->frame = c->skin->frameID;
 				if (!c->in) continue;
 
-				if (auto** at = c->skin->boneWorldTransforms) {
-					const auto* from = c->own.data();
+				if (auto** at = c->skin->boneWorldTransforms; at == c->pointers && Bones::BoneCount(c->skin.get()) == c->count) {
 					for (std::size_t k = 0; k < c->used.size(); ++k) {
-						const auto* is = at[c->used[k]];
-						if (is == &point || (is >= from && is < from + c->own.size())) at[c->used[k]] = c->was[k];
+						if (at[c->used[k]] == &point) at[c->used[k]] = c->was[k];
 					}
 				}
 				c->in = false;
@@ -1000,14 +810,13 @@ namespace VPC::MountedFirstPerson
 				auto* skin = c.skin.get();
 				if (real) c.before = skin->frameID;
 				bool any = false;
-				if (auto** at = skin->boneWorldTransforms; at && c.in) {
+				if (auto** at = skin->boneWorldTransforms; c.in && at == c.pointers && Bones::BoneCount(skin) == c.count) {
 					for (std::size_t k = 0; k < c.used.size(); ++k) {
-						if (c.part[k] != kNeckPart) continue;
 						any = true;
 						if (auto& is = at[c.used[k]]; is == (real ? &point : c.was[k])) is = real ? c.was[k] : &point;
 					}
 				}
-				if (!real && skin->frameID != c.before && (any || Proof(c))) Again(skin);
+				if (!real && skin->frameID != c.before && any) Again(skin);
 			}
 			for (auto& r : parts.rigid) {
 				if (r.in) r.object->world = real ? r.was : point;
@@ -1023,8 +832,8 @@ namespace VPC::MountedFirstPerson
 			}
 			s.point = body->world;
 			s.point.scale = 0.0001f;
-			DrawIn(s, s.whole, s.point);
 			s.gone = true;
+			DrawIn(s, s.whole, s.point);
 		}
 
 		const char* Leave(const State& s, RE::PlayerCharacter* pc, const RE::PlayerCamera* cam)
@@ -1157,50 +966,43 @@ namespace VPC::MountedFirstPerson
 			if (menu && !std::exchange(s.tween, true) && Logs(s)) logger::info("Mounted first person: holding the rider's eye through the menu");
 			auto* root = cam->cameraRoot.get();
 			if (root) Watch(s, pc, root);
-			if (s.in <= 0.0f || (!s.shot && !s.tween) || !root || !s.root || pc->Get3D(false) != s.root.get()) return;
+			if (!Enabled(s) || s.in <= 0.0f || (!s.shot && !s.tween) || !root || !s.root || pc->Get3D(false) != s.root.get()) return;
 			Frame f;
-			float heading = 0.0f;
-			if (!HorseFrame(s, f, heading)) return;
-			if (s.tween) {
-				s.camera.reset(root);
-				s.cameraWas = root->local;
+			if (!HorseFrame(s, f) || !Finite(root->world.translate)) return;
+			s.apart = f.apart ? s.apart + 1 : 0;
+			if (s.apart > 10 || (f.apart && !s.filter.valid)) {
+				Cut(s, "no place for the eye", false);
+				return;
+			}
+			if (!s.tween) {
+				const auto& turn = root->world.rotate.entry;
+				const V3 look{ turn[0][1], turn[1][1], turn[2][1] };
+				const float length = Len(look);
+				if (!std::isfinite(length) || length < 0.5f) return;
+				const float yaw = std::atan2(look.x, look.y);
+				const float pitch = std::asin(std::clamp(look.z / length, -1.0f, 1.0f));
+				if (s.entering) s.glide.Begin({}, {}, s.foot.yaw - yaw, s.foot.pitch - pitch, 3.5f);
+				s.yaw = WrapPi(yaw + s.glide.yaw);
+				s.pitch = std::clamp(pitch + s.glide.pitch, -1.5707963f, 1.5707963f);
 			}
 			if (f.apart) {
 				s.eye = EyeAt(s, f, s.filter.out);
-				Place(s, root, {});
+				Place(s, root);
 				s.lastValid = false;
 				HideBody(s, s.root.get());
 				return;
 			}
 
-			const V3 raw = f.Own(s.head->world.translate);
-			if (dt > 0.0f || !s.slope.valid) s.slope.Step({ f.slope, 0.0f, 0.0f }, 6.0f, dt);
+			const V3 raw = f.In(s.head->world.translate);
 			if (s.changing > 0.0f && s.filter.valid && !s.entering && dt > 0.0f) {
 				if (const V3 by = Sub(raw, s.rawBefore); Stepped(by, dt)) {
-					s.glide.Jump(Rot(Up(Ground(s.slope.at.x, f.slope)), by));
+					s.glide.Jump(by);
 					s.filter.slow = Add(s.filter.slow, by);
 				}
 			}
 			s.rawBefore = raw;
 			if (s.entering) s.filter = {};
-
-			V3 eyeHead = raw;
-			if (!s.filter.valid || s.changing > 0.0f) {
-				s.swing = 0.0f;
-			} else {
-				const bool swinging = g_poseMelee.load(std::memory_order_relaxed);
-				if (s.swing <= 0.0f) s.beforeSwing = s.filter.slow;
-				s.swing = std::clamp(s.swing + (swinging ? dt / 0.10f : -dt / 0.24f), 0.0f, 1.0f);
-				const V3 travel = Sub(raw, s.beforeSwing);
-				const float d = Len(travel);
-				if (d > 75.0f * s.scale) s.swing = 0.0f;
-				if (s.swing > 0.0f && d > 0.001f) {
-					const float range = 8.0f * s.scale;
-					const float keep = range * std::tanh(d / range) / d;
-					eyeHead = Sub(raw, Scale(travel, Smooth01(s.swing) * (1.0f - keep)));
-				}
-			}
-			if (dt > 0.0f || !s.filter.valid) s.filter.Step(eyeHead, s.bob, dt, std::lerp(5.0f, kChangeRate, s.changing));
+			s.filter.Step(raw, s.bob, dt, std::lerp(5.0f, kChangeRate, s.changing));
 			if (std::exchange(s.entering, false)) {
 				s.changing = 0.0f;
 				s.glide.off = {};
@@ -1213,31 +1015,11 @@ namespace VPC::MountedFirstPerson
 						Len(off), s.glide.yaw / kDeg);
 				}
 			}
-			V3 line[kNeckBones];
-			const bool neck = NeckLine(s, f, line);
-			if (dt > 0.0f || !s.away.valid) {
-				const V3 free = Sub(f.In(EyeAt(s, f, s.filter.out)), Scale(s.away.at, 1.0f - Smooth01(s.changing)));
-				s.away.Step(neck ? FromNeck(free, line, kNeckBones, f.size) : V3{}, 18.0f, dt);
-			}
 			s.eye = EyeAt(s, f, s.filter.out);
-			RE::NiPoint3 shake = s.tween ? RE::NiPoint3{} : root->world.translate - s.set;
-			if (!Finite(shake)) shake = {};
-			if (shake.Length() > 12.0f) {
-				s.base = root->world.translate;
-				shake = {};
-			}
-			const auto turned = root->local.rotate;
-			const V3 now{ root->world.rotate.entry[0][1], root->world.rotate.entry[1][1], root->world.rotate.entry[2][1] };
-			const bool same = Dot(now, Forward(s.yaw, s.pitch)) > 0.999999f;
-			Place(s, root, shake);
-			if (!same && s.in >= 1.0f && !s.tween) {
-				root->local.rotate = turned;
-				RE::NiUpdateData ud{};
-				root->Update(ud);
-			}
-
-			if (s.view && dt > 0.001f) {
-				const RE::NiPoint3 o = ToNi(Carried(s, f, s.filter.out)), r = ToNi(f.In(s.head->world.translate));
+			if (!Finite(s.eye)) return;
+			Place(s, root);
+			if (GetConfig().logDiagnostics && s.view && dt > 0.001f) {
+				const RE::NiPoint3 o = ToNi(s.filter.out), r = ToNi(raw);
 				if (s.lastValid) {
 					s.most = std::max(s.most, o.GetDistance(s.lastLocal) / dt);
 					s.mostRaw = std::max(s.mostRaw, r.GetDistance(s.lastRaw) / dt);
@@ -1256,61 +1038,15 @@ namespace VPC::MountedFirstPerson
 			}
 			const auto middle = s.head->world.translate + RE::NiPoint3{ 0.0f, 0.0f, 5.0f * s.scale };
 			if (root->world.translate.GetDistance(middle) < (s.in >= 1.0f ? 60.0f : 40.0f) * s.scale) {
-				if (s.piecesOf != s.root.get() || s.piecesOfMount != s.mount.get() || ++s.piecesAge >= 10 || Mark(s, pc) != s.mark) {
+				if (s.piecesOf != s.root.get() || ++s.piecesAge >= 30 || Mark(s, pc) != s.mark) {
 					CollectPieces(s, pc);
 					s.mark = Mark(s, pc);
 				}
-				MountedArms::Frame arms;
-				arms.eye = f.Out(Carried(s, f, s.filter.out)) + ToNi(Scale(EyeOffset(heading, 0.0f), s.scale));
-				arms.sine = f.sine;
-				arms.cosine = f.cosine;
-				arms.scale = s.scale;
-				arms.yaw = WrapPi(s.yaw - heading);
-				arms.pitch = s.pitch;
-				arms.view = Blend(s);
-				arms.half = std::tan(0.5f * std::clamp(cam->GetRuntimeData2().worldFOV, 30.0f, 150.0f) * kDeg);
-				arms.nearest = std::clamp(IniFloat("fNearDistance:Display", 15.0f), 1.0f, 60.0f) + 1.0f;
-				arms.horse = f.at;
-				arms.size = f.size;
-				arms.slope = f.slope;
-				arms.body = (f.Out(Carried(s, f, s.filter.out)) - s.head->world.translate) * Blend(s);
-				if (const float off = arms.body.Length(); off > 45.0f * s.scale) arms.body *= 45.0f * s.scale / off;
-				if (neck) arms.neck = ToNi(Scale(Rot(Up(-f.slope), line[2]), 1.0f / f.size));
-				MountedArms::Step(pc, arms, dt);
 				s.neck = s.head->world;
 				s.neck.scale = 0.002f;
-				s.neck.translate += arms.body;
-				DrawIn(s, s.parts, s.neck);
-				MountedArms::In();
 				s.hidden = true;
-				static int s_logs = 0;
-				const auto has = [&](int from, int to) {
-					return std::ranges::count_if(s.parts.skins, [&](const Changed& c) { return !c.whole && std::ranges::any_of(c.bones, [&](const Changed::Bone& b) { return b.part >= from && b.part <= to; }); });
-				};
-				static std::size_t s_said = 0;
-				const std::size_t all = s.parts.skins.size() * 1000 + s.parts.pieces.size();
-				if (s.piecesAge == 0 && GetConfig().logDiagnostics && all != std::exchange(s_said, all) && s_logs++ < 40) {
-					logger::info("Mounted first person: {} head meshes and {} without a skin drawn in to a point, {} left out, {} meshes drawn in at the neck, {} with arms, {} with reins",
-						std::ranges::count_if(s.parts.skins, &Changed::whole), s.parts.rigid.size(), std::ranges::count_if(s.parts.pieces, [](const Piece& p) { return !p.worn; }),
-						has(kNeckPart, kNeckPart), has(0, 9), has(MountedArms::kReinsPart, MountedArms::kReinsPart + MountedArms::kReinsParts - 1));
-				}
+				DrawIn(s, s.parts, s.neck);
 			}
-		}
-
-		void CountArms(State& s)
-		{
-			if (!GetConfig().logDiagnostics || !s.view || s.in < 1.0f || !s.rendered) return;
-			int arms = 0, drawn = 0;
-			for (const auto& c : s.parts.skins) {
-				if (!c.arms || !Attached(s, c.mesh.get()) || Culled(c.mesh.get())) continue;
-				++arms;
-				drawn += c.skin->frameID != kNotDrawn;
-			}
-			if (!arms) return;
-			++s.pictures;
-			s.armed += drawn == arms;
-			static int s_logs = 0;
-			if (drawn != arms && s_logs++ < 20) logger::info("Mounted first person: {} of {} meshes with his arms were not drawn", arms - drawn, arms);
 		}
 
 		void AfterPicture(State& s)
@@ -1323,30 +1059,31 @@ namespace VPC::MountedFirstPerson
 				*o = nullptr;
 			}
 			if (s.hidden) {
-				CountArms(s);
-				MountedArms::Done();
 				DrawOut(s.parts, s.neck);
 				s.hidden = false;
 			}
 			if (s.gone) DrawOut(s.whole, s.point);
 			else if (s.wholeOf) s.whole = {}, s.wholeOf = nullptr;
-			s.gone = s.rendered = false;
+			s.gone = false;
 			MountedHoodPalette::Out();
 		}
 
 		std::uintptr_t HookedDraw(std::uintptr_t a, std::uintptr_t b, std::uintptr_t c, std::uintptr_t d)
 		{
 			auto& s = S();
+			if (!Enabled(s) && s.in <= 0.0f && !s.seated && !s.decided && s.leaving == Leaving::kNo && !s.wholeOf) return g_origDraw(a, b, c, d);
+			struct Restore
+			{
+				State& state;
+				~Restore() { AfterPicture(state); }
+			} restore{ s };
 			BeforePicture(s);
-			const auto r = g_origDraw(a, b, c, d);
-			AfterPicture(s);
-			return r;
+			return g_origDraw(a, b, c, d);
 		}
 
 		std::uintptr_t HookedShadow(std::uintptr_t a, std::uintptr_t b, std::uintptr_t c, std::uintptr_t d)
 		{
 			auto& s = S();
-			s.rendered = true;
 			if (!s.hidden && !s.gone) return g_origShadow(a, b, c, d);
 			auto& parts = s.hidden ? s.parts : s.whole;
 			const auto& point = s.hidden ? s.neck : s.point;
@@ -1391,32 +1128,6 @@ namespace VPC::MountedFirstPerson
 				return eye + look * std::max(at, nearest);
 			}
 			return eye + look * kFar;
-		}
-
-		bool HookedLaunch(RE::PlayerCharacter* pc, RE::NiAVObject* node, float& pitch, float& heading, RE::NiPoint3& origin)
-		{
-			const bool r = g_origLaunch(pc, node, pitch, heading, origin);
-			auto& s = S();
-			if (!s.view || s.in < 0.5f || !pc || !pc->IsPlayerRef() || !HorseState()) return r;
-			auto* form = pc->GetEquippedObject(false);
-			auto* weapon = form ? form->As<RE::TESObjectWEAP>() : nullptr;
-			if (!weapon || !(weapon->IsBow() || weapon->IsCrossbow())) return r;
-			if (weapon->IsCrossbow()) MountedArms::NoteShot();
-			RE::NiPoint3 from = node ? node->world.translate : origin;
-			if (!Finite(from) || from.GetDistance(s.eye) > 200.0f) from = s.eye;
-			const auto to = PointAlong(pc, s.eye, ToNi(Forward(s.yaw, s.pitch)), 25.0f) - from;
-			const float level = std::hypot(to.x, to.y);
-			if (!Finite(to) || level < 1.0f) return r;
-
-			const float lift = weapon->IsCrossbow() ? IniFloat("f1PBoltTiltUpAngle:Combat", 1.0f) : IniFloat("f1PArrowTiltUpAngle:Combat", 2.0f);
-			const float newPitch = -std::atan2(to.z, level) - lift * kDeg, newHeading = std::atan2(to.x, to.y);
-			if (GetConfig().logDiagnostics && s.shots++ < 60) {
-				logger::info("Mounted first person: shot along the crosshair ({:.0f} deg to the side of the horse, {:.0f} up, {:.0f} units off), turned by {:.1f} / {:.1f} deg",
-					WrapPi(s.yaw - pc->GetAngleZ()) / kDeg, s.pitch / kDeg, to.Length(), WrapPi(newHeading - heading) / kDeg, (pitch - newPitch) / kDeg);
-			}
-			pitch = newPitch;
-			heading = newHeading < 0.0f ? newHeading + 2.0f * kPi : newHeading;
-			return r;
 		}
 
 		std::uintptr_t FindUniqueCall(std::uintptr_t from, std::uintptr_t to, std::uintptr_t target)
@@ -1498,19 +1209,13 @@ namespace VPC::MountedFirstPerson
 		const auto view = REL::Relocation<std::uintptr_t>{ kRenderPlayerView }.address();
 		const auto shadow = REL::Relocation<std::uintptr_t>{ kShadowMaps }.address();
 		auto site = FindUniqueCall(view, view + 0x600, shadow);
-		if (!site) {
-			const auto dest = Offsets::CallTarget(view + 0x2EC);
-			if (dest && Offsets::ExecutablePage(dest) && (REL::Module::IsSE() || !Offsets::IsInsideGameImage(dest))) site = view + 0x2EC;
-		}
+		if (!site) site = Offsets::FindCallTo(view + 0x2EC, shadow);
 		if (site) g_origShadow = reinterpret_cast<FnDraw>(trampoline.write_call<5>(site, &HookedShadow));
 
 		REL::Relocation<std::uintptr_t> state{ RE::VTABLE_HorseCameraState[0] };
 		g_origUpdate = reinterpret_cast<FnUpdate>(state.write_vfunc(0x03, &HookedUpdate));
-		g_origLook = reinterpret_cast<FnLook>(state.write_vfunc(0x0F, &HookedLook));
 		REL::Relocation<std::uintptr_t> input{ RE::VTABLE_HorseCameraState[1] };
 		g_origButton = reinterpret_cast<FnButton>(input.write_vfunc(InputSlot(0x04), &HookedButton));
-		REL::Relocation<std::uintptr_t> player{ RE::VTABLE_PlayerCharacter[0] };
-		g_origLaunch = reinterpret_cast<FnLaunch>(player.write_vfunc(0xA0, &HookedLaunch));
 		MountedHoodPalette::Install();
 		s.ready = true;
 		const auto base = REL::Module::get().base();
@@ -1525,6 +1230,11 @@ namespace VPC::MountedFirstPerson
 		auto* pc = RE::PlayerCharacter::GetSingleton();
 		auto* cam = RE::PlayerCamera::GetSingleton();
 		if (!s.ready || !pc || !cam) return;
+		if (!Enabled(s)) {
+			s.footSeen = false;
+			s.after = 0;
+			return;
+		}
 		const auto* actor = pc->AsActorState();
 		if (s.leaving == Leaving::kHeld && !pc->IsOnMount() && !cam->IsInFirstPerson() && !Leave(s, pc, cam)) {
 			pc->SetHeading(s.shown.yaw < 0.0f ? s.shown.yaw + 2.0f * kPi : s.shown.yaw);
@@ -1547,15 +1257,6 @@ namespace VPC::MountedFirstPerson
 		} else if (s.after != 0 && (s.afterTime += dt) > 15.0f) {
 			s.after = 0;
 		}
-
-		const bool in = s.view && s.in > 0.5f && s.root && HorseState();
-		bool ranged = false;
-		if (auto* form = in ? pc->GetEquippedObject(false) : nullptr) {
-			if (const auto* weapon = form->As<RE::TESObjectWEAP>()) ranged = weapon->IsBow() || weapon->IsCrossbow();
-		}
-		const auto attack = actor ? actor->GetAttackState() : RE::ATTACK_STATE_ENUM::kNone;
-		const bool melee = in && !ranged && attack >= RE::ATTACK_STATE_ENUM::kDraw && attack <= RE::ATTACK_STATE_ENUM::kFollowThrough;
-		g_poseMelee.store(melee);
 	}
 
 	void ResetState()
@@ -1569,29 +1270,14 @@ namespace VPC::MountedFirstPerson
 		s.seated = s.changed = s.want = s.footSeen = s.footFirst = s.keyDone = false;
 		s.keyAt = 0;
 		s.after = 0;
-		s.parts = {};
-		s.piecesOf = nullptr;
-		MountedArms::Forget();
-		g_poseMelee.store(false);
-	}
-
-	bool GetPoseView(PoseView& out)
-	{
-		out.view = g_poseIn.load();
-		if (out.view <= 0.0f || ::GetTickCount() - g_poseTick.load() > 250) return false;
-		out.yaw = g_poseYaw.load();
-		out.pitch = g_posePitch.load();
-		out.melee = g_poseMelee.load();
-		for (int i = 0; i < 2; ++i) out.reins[i] = MountedArms::OnReins(i);
-		out.bow = MountedArms::LeftHolds() == MountedArms::Held::kBow;
-		out.torch = MountedArms::LeftHolds() == MountedArms::Held::kTorch;
-		return true;
+		s.whole = {};
+		s.wholeOf = nullptr;
 	}
 
 	bool LookRay(RE::NiPoint3& eye, RE::NiPoint3& look)
 	{
 		const auto& s = S();
-		if (!s.ready || !s.view || s.in < 0.5f || !HorseState()) return false;
+		if (!Enabled(s) || !s.view || !s.shot || s.tween || !s.filter.valid || s.in < 0.5f || !HorseState()) return false;
 		eye = s.eye;
 		look = ToNi(Forward(s.yaw, s.pitch));
 		return Finite(eye);

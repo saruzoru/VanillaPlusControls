@@ -151,6 +151,7 @@ namespace VPC
 		float rollWindupSpeed{ 1.4f };
 
 		float dodgeLandingBuffer{ 0.30f };
+		bool npcDodgePacks{ false };
 		bool npcDodgeEnabled{ true };
 		std::int32_t npcDodgeStyle{ 1 };
 		std::int32_t npcDodgeWho{ 1 };
@@ -199,7 +200,6 @@ namespace VPC
 		bool exitSneakOnSprint{ true };
 		bool drawnSprintAsSheathed{ true };
 		bool slowerUphill{ true };
-		bool repairSpeedMult{ true };
 		float uphillSlowdownOOC{ 0.22f };
 		float uphillSlowdownCombat{ 0.09f };
 

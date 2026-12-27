@@ -33,6 +33,7 @@ namespace VPC::PoseEngine
 
 		bool dodgeActive{ false };
 		bool dodgeUseRoll{ true };
+		const char* dodgePackClip{ nullptr };
 		std::uint8_t dodgeDir8{ 0 };
 		float dodgeElapsed{ 0.0f };
 		float dodgeDuration{ 0.87f };
@@ -173,12 +174,13 @@ namespace VPC::PoseEngine
 	void DropHoldRaise();
 	void CancelHoldRaise(RE::FormID formID);
 
-	void RequestHoldLower(float duration);
+	void RequestHoldLower(float duration, bool upperOnly = false);
+	bool HoldReleaseActive();
 	void ResetState();
 
 	std::string DodgeBodyFault(RE::Actor* actor);
 
-	bool DodgeClipsThere(RE::Actor* actor);
+	bool DodgeClipsThere(RE::Actor* actor, int dir = -1, bool roll = true);
 	void PublishMainThreadSnapshot(float dt);
 	void UpdateActorSnapshot(const ActorPoseRequest& req);
 	bool TryGetSnapshot(RE::FormID formID, ActorPoseRequest& out);

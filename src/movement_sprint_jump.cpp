@@ -22,6 +22,16 @@ namespace VPC::Movement
 {
 	namespace
 	{
+		std::atomic<const RE::hkbClipGenerator*> g_sitClip{};
+		bool g_sitJumpConsumed{};
+
+		bool PlayingIdle(RE::PlayerCharacter* pc)
+		{
+			bool playing = false;
+			return g_sitClip.load(std::memory_order_relaxed) ||
+				(pc->GetGraphVariableBool("bIdlePlaying", playing) && playing);
+		}
+
 		std::chrono::steady_clock::time_point g_walkLeftAt{};
 		bool SprintControlsFree(RE::PlayerCharacter* pc)
 		{
@@ -42,7 +52,7 @@ namespace VPC::Movement
 				bool b = false;
 				if (pc->GetGraphVariableBool(v, b) && b) return false;
 			}
-			if (Dodge::IsDodging(pc)) return false;
+			if (Dodge::IsDodging(pc) || PlayingIdle(pc)) return false;
 			if (!a_stuckNet) {
 				if (BeastCombat::IsBeast(pc)) return false;
 				if (st->GetAttackState() != RE::ATTACK_STATE_ENUM::kNone || st->IsSneaking() || pc->IsBlocking()) return false;
@@ -106,6 +116,34 @@ namespace VPC::Movement
 			RE::FormID heldWeapon{ 0 };
 		};
 		LandJump g_landJump;
+		void ClearQueuedJumps()
+		{
+			g_jumpBufferLeft = 0.0f;
+			g_holdJumpVerify = 0;
+			g_landJump = {};
+			g_dodgeJump = {};
+			g_airSwing = false;
+		}
+
+		bool LeaveGroundSit(RE::PlayerCharacter* pc, RE::ActorState* state)
+		{
+			if (!state || pc->IsOnMount() || pc->GetOccupiedFurniture() ||
+				(state->GetSitSleepState() != RE::SIT_SLEEP_STATE::kNormal && state->GetSitSleepState() != RE::SIT_SLEEP_STATE::kIsSitting) ||
+				state->GetLifeState() != RE::ACTOR_LIFE_STATE::kAlive || state->GetKnockState() != RE::KNOCK_STATE_ENUM::kNormal ||
+				state->GetAttackState() != RE::ATTACK_STATE_ENUM::kNone || pc->IsInKillMove() || TDMBuiltin::IsPlayerAIControlled(pc)) return false;
+			auto* map = RE::ControlMap::GetSingleton();
+			if (!map || !map->AreControlsEnabled(RE::UserEvents::USER_EVENT_FLAG::kJumping)) return false;
+			if (!g_sitClip.load(std::memory_order_relaxed)) {
+				auto* proc = pc->GetActorRuntimeData().currentProcess;
+				auto* idle = proc && proc->high ? proc->high->currentProcessIdle : nullptr;
+				if (!idle || !(idle->animEventName == "IdleSit_CrossLegged" || idle->animEventName == "IdleSitCrossLeggedEnter" ||
+					idle->animEventName == "IdleSitCrossLeggedEnterInstant")) return false;
+			}
+
+			const bool stopped = pc->NotifyAnimationGraph("IdleChairExitStart") || pc->NotifyAnimationGraph("IdleForceDefaultState");
+			if (GetConfig().logDiagnostics) logger::info("Jump while sitting cross-legged: idle exit accepted={}", stopped);
+			return stopped;
+		}
 		bool AirSwingOnGround(const RE::ActorState* a_state)
 		{
 			return g_airSwing && a_state && a_state->GetAttackState() != RE::ATTACK_STATE_ENUM::kNone;
@@ -154,7 +192,7 @@ namespace VPC::Movement
 			auto* map = RE::ControlMap::GetSingleton();
 			return state && !state->IsSwimming() && !pc->IsOnMount() && !Offsets::InMidair(pc) && !pc->IsDead() &&
 				!pc->IsInKillMove() && state->GetKnockState() == RE::KNOCK_STATE_ENUM::kNormal &&
-				state->GetSitSleepState() == RE::SIT_SLEEP_STATE::kNormal &&
+				state->GetSitSleepState() == RE::SIT_SLEEP_STATE::kNormal && !PlayingIdle(pc) && !TDMBuiltin::IsPlayerAIControlled(pc) &&
 				(!map || map->AreControlsEnabled(RE::UserEvents::USER_EVENT_FLAG::kJumping));
 		}
 
@@ -251,16 +289,10 @@ namespace VPC::Movement
 			float appliedPenalty{ 0.0f };
 			bool hasPos{ false };
 		};
-		std::unordered_map<RE::FormID, UphillEntry> g_uphillState;
+		UphillEntry g_uphillState;
 
 		std::atomic<const RE::hkpCharacterContext*> g_groundCtx{ nullptr };
 		std::atomic<float> g_groundScale{ 1.0f };
-
-		void ApplyActorSpeedPenalty(RE::Actor* actor, float wantPenalty)
-		{
-			if (!actor) return;
-			g_uphillState[actor->GetFormID()].appliedPenalty = wantPenalty;
-		}
 
 		void ApplyPlayerAttackMoveSlowdown(RE::PlayerCharacter* pc, float dt)
 		{
@@ -289,9 +321,7 @@ namespace VPC::Movement
 		void PublishGroundScale(RE::PlayerCharacter* pc)
 		{
 			float scale = 1.0f - g_appliedAttackSlowdown / 100.0f;
-			if (auto it = g_uphillState.find(pc->GetFormID()); it != g_uphillState.end()) {
-				scale *= 1.0f - std::clamp(it->second.appliedPenalty, 0.0f, 0.75f);
-			}
+			scale *= 1.0f - std::clamp(g_uphillState.appliedPenalty, 0.0f, 0.75f);
 			auto* ctrl = pc->GetCharController();
 			g_groundScale.store(std::clamp(scale, 0.1f, 1.0f));
 			g_groundCtx.store(ctrl ? &ctrl->context : nullptr);
@@ -304,41 +334,36 @@ namespace VPC::Movement
 			g_groundScale.store(1.0f);
 		}
 
-		void ClearAllUphillPenalties()
-		{
-			for (auto& [fid, st] : g_uphillState) st.appliedPenalty = 0.0f;
-			g_groundScale.store(1.0f);
-		}
-
-		void RepairSavedSpeedMult()
-		{
-			const auto& cfg = GetConfig();
-			auto* pc = RE::PlayerCharacter::GetSingleton();
-			if (!cfg.repairSpeedMult || !pc) return;
-			auto* avo = pc->AsActorValueOwner();
-			if (!avo) return;
-			const float perm = pc->GetActorValueModifier(RE::ACTOR_VALUE_MODIFIER::kPermanent, RE::ActorValue::kSpeedMult);
-			if (perm < -0.5f) {
-				const float before = avo->GetActorValue(RE::ActorValue::kSpeedMult);
-				avo->ModBaseActorValue(RE::ActorValue::kSpeedMult, -perm);
-				logger::warn("Repaired player SpeedMult: removed a saved permanent modifier of {:.1f} (SpeedMult {:.1f} -> {:.1f})",
-					perm, before, avo->GetActorValue(RE::ActorValue::kSpeedMult));
-			} else if (cfg.logDiagnostics) {
-				logger::info("Player SpeedMult {:.1f}, permanent modifier {:.1f} (no repair needed)",
-					avo->GetActorValue(RE::ActorValue::kSpeedMult), perm);
-			}
-		}
-
 		void HookedJumpProcessButton(RE::PlayerInputHandler* self, RE::ButtonEvent* ev, RE::PlayerControlsData* data)
 		{
 			const auto& cfg = GetConfig();
 			auto* pc = RE::PlayerCharacter::GetSingleton();
-			if (!cfg.enabled || !pc || !ev) {
+			if (!pc || !ev) {
 				g_origJumpProcessButton(self, ev, data);
 				return;
 			}
 
 			auto* state = pc->AsActorState();
+			if (ev->IsDown()) {
+				g_sitJumpConsumed = false;
+				const bool seated = state && state->GetSitSleepState() == RE::SIT_SLEEP_STATE::kIsSitting;
+				if ((cfg.enabled || cfg.injectBehaviors) && (seated || PlayingIdle(pc))) {
+					if (cfg.logDiagnostics && seated) logger::info("Jump during sit: ground clip {}, furniture {}, mounted {}, controlled {}",
+						g_sitClip.load(std::memory_order_relaxed) != nullptr, static_cast<bool>(pc->GetOccupiedFurniture()), pc->IsOnMount(), TDMBuiltin::IsPlayerAIControlled(pc));
+					ClearQueuedJumps();
+					g_sitJumpConsumed = LeaveGroundSit(pc, state);
+					if (!g_sitJumpConsumed) g_origJumpProcessButton(self, ev, data);
+					return;
+				}
+			} else if (g_sitJumpConsumed) {
+				if (Keys::LetGo(*ev)) g_sitJumpConsumed = false;
+				return;
+			}
+			if (!cfg.enabled || !state || state->GetSitSleepState() != RE::SIT_SLEEP_STATE::kNormal ||
+				(ev->IsDown() && TDMBuiltin::IsPlayerAIControlled(pc))) {
+				g_origJumpProcessButton(self, ev, data);
+				return;
+			}
 			if (!cfg.jumpOverhaulEnabled) {
 				const bool taken = ev->IsDown() && state && (Water::TryStartSurfaceHop(pc) || (state->IsSwimming() && Water::TryJumpOut(pc)) ||
 					BeastJump::OnPress(pc, self, ev, data, false) == BeastJump::Answer::kTaken);
@@ -619,11 +644,11 @@ namespace VPC::Movement
 		{
 			const auto& cfg = GetConfig();
 			if (!actor || actor->IsDead() || Offsets::InMidair(actor) || (actor->AsActorState() && actor->AsActorState()->IsSwimming())) {
-				ApplyActorSpeedPenalty(actor, 0.0f);
+				g_uphillState = {};
 				return;
 			}
 
-			auto& st = g_uphillState[actor->GetFormID()];
+			auto& st = g_uphillState;
 			const auto pos = actor->GetPosition();
 			if (!st.hasPos) {
 				st.lastX = pos.x; st.lastY = pos.y; st.lastZ = pos.z; st.hasPos = true;
@@ -642,10 +667,26 @@ namespace VPC::Movement
 				if (uphill) {
 					want = actor->IsInCombat() ? cfg.uphillSlowdownCombat : cfg.uphillSlowdownOOC;
 				}
-				ApplyActorSpeedPenalty(actor, want);
+				st.appliedPenalty = want;
 			} else if (!IsActorMoving(actor->AsActorState())) {
-				ApplyActorSpeedPenalty(actor, 0.0f);
+				st.appliedPenalty = 0.0f;
 			}
+		}
+	}
+
+	void NoteSitClip(const RE::hkbClipGenerator* clip, std::string_view path)
+	{
+		if (path.ends_with("idlesit_crosslegged.hkx") || path.ends_with("idlesit_crosslegged_enter.hkx")) {
+			g_sitClip.store(clip, std::memory_order_relaxed);
+		} else {
+			ForgetSitClip(clip);
+		}
+	}
+
+	void ForgetSitClip(const RE::hkbClipGenerator* clip)
+	{
+		if (g_sitClip.load(std::memory_order_relaxed) == clip) {
+			g_sitClip.compare_exchange_strong(clip, nullptr, std::memory_order_relaxed);
 		}
 	}
 
@@ -965,6 +1006,10 @@ namespace VPC::Movement
 		const auto& cfg = GetConfig();
 		auto* pc = RE::PlayerCharacter::GetSingleton();
 		if (!pc) return;
+		if (g_jumpBufferLeft > 0.0f || g_holdJumpVerify || g_landJump.verify > 0.0f || g_dodgeJump.queued || g_landJump.airPress.time_since_epoch().count()) {
+			auto* body = pc->AsActorState();
+			if (!body || body->GetSitSleepState() != RE::SIT_SLEEP_STATE::kNormal || PlayingIdle(pc) || TDMBuiltin::IsPlayerAIControlled(pc)) ClearQueuedJumps();
+		}
 		UpdateDodgeJump(pc, dt);
 		UpdateAirShout(pc, dt);
 
@@ -1273,7 +1318,7 @@ namespace VPC::Movement
 		if (cfg.slowerUphill) {
 			UpdateActorUphill(pc, dt);
 		} else {
-			ClearAllUphillPenalties();
+			g_uphillState = {};
 		}
 		PublishGroundScale(pc);
 	}
@@ -1286,27 +1331,25 @@ namespace VPC::Movement
 		g_sprintHeld = false;
 		g_sprintBlocked = false;
 		g_walkLeftAt = {};
-		g_jumpBufferLeft = 0.0f;
-		g_dodgeJump = DodgeJump{};
+		ClearQueuedJumps();
+		g_sitClip.store(nullptr, std::memory_order_relaxed);
+		g_sitJumpConsumed = false;
 		g_airShout = AirShout{};
 		g_dodgeJumpCarry = 0.0f;
-		g_landJump = LandJump{};
-		g_airSwing = false;
 		g_lastSprintSpeed = 0.0f;
 		g_sinceSprint = 99.0f;
 		g_sprintJumpActive = false;
 		g_prevJumpState = false;
 		SetCarry(nullptr, 0.0f);
 		ClearPlayerAttackMoveSlowdown();
-		ClearAllUphillPenalties();
-		RepairSavedSpeedMult();
-		g_uphillState.clear();
+		g_uphillState = {};
+		g_groundCtx = nullptr;
 	}
 
 	void OnGamePaused()
 	{
-		g_jumpBufferLeft = 0.0f;
-		g_dodgeJump = DodgeJump{};
+		ClearQueuedJumps();
+		g_sitJumpConsumed = false;
 		g_airShout = AirShout{};
 		g_sprintTap.waits = false;
 		if (!g_sprintHeld) return;
@@ -1348,7 +1391,7 @@ namespace VPC::Movement
 		if (!cfg.enabled || cfg.sprintStaminaFloor <= 0.0f || !pc) return false;
 		auto* values = pc->AsActorValueOwner();
 		constexpr auto stamina = RE::ActorValue::kStamina;
-		return values && values->GetActorValue(stamina) <= values->GetPermanentActorValue(stamina) * cfg.sprintStaminaFloor / 100.0f;
+		return values && values->GetActorValue(stamina) <= pc->GetActorValueMax(stamina) * cfg.sprintStaminaFloor / 100.0f;
 	}
 
 	float SecondsSinceJumpAsked()
@@ -1377,8 +1420,6 @@ namespace VPC::Movement
 
 	bool IsUphillSlowdownActive(const RE::Actor* actor)
 	{
-		if (!actor) return false;
-		auto it = g_uphillState.find(actor->GetFormID());
-		return it != g_uphillState.end() && it->second.appliedPenalty > 0.01f;
+		return actor && actor->IsPlayerRef() && g_uphillState.appliedPenalty > 0.01f;
 	}
 }

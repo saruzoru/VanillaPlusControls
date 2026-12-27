@@ -119,6 +119,38 @@ namespace VPC::AnimPacks
 		return SetSubmodDisabled(dir, false);
 	}
 
+	inline std::string_view PackLabel(std::string_view dir)
+	{
+		static constexpr std::pair<std::string_view, std::string_view> names[]{
+			{ "vpc-dw", "Dual Wield Guard" },
+			{ "vpc-fall", "Fall Pose" },
+			{ "vpc-land2", "Fall To Landing" },
+			{ "vpc-hw", "Her Werewolf" },
+			{ "vpc-land", "Landing" },
+			{ "vpc-lf", "Left Fist Power Attack" },
+			{ "vpc-lh", "Left Hand Block Hits" },
+			{ "vpc-run", "One-Handed Sprint" },
+			{ "vpc-arm", "Relaxed Free Arm" },
+			{ "vpc-torch", "Torch Sprint" },
+			{ "vpc-fist", "Unarmed Guard" },
+			{ "vpc-ua", "Underwater Attacks" },
+			{ "vpc-uc", "Underwater Creatures" },
+			{ "vpc-um", "Underwater Movement" },
+			{ "vpc-dw1", "Dual Wield Guard First Person" },
+			{ "vpc-fall1", "Fall Pose First Person" },
+			{ "vpc-lf1", "Left Fist Power Attack First Person" },
+			{ "vpc-fist1", "Unarmed Guard First Person" },
+			{ "vpc-um1", "Underwater Movement First Person" },
+		};
+		if (dir.size() <= 10) {
+			for (const auto& [folder, label] : names)
+				if (dir.size() == folder.size() && _strnicmp(dir.data(), folder.data(), dir.size()) == 0) return label;
+		}
+		constexpr std::string_view prefix = "VanillaPlusControls - ";
+		if (dir.size() > prefix.size() && _strnicmp(dir.data(), prefix.data(), prefix.size()) == 0) return dir.substr(prefix.size());
+		return {};
+	}
+
 	struct Pack
 	{
 		std::string label;
@@ -138,9 +170,8 @@ namespace VPC::AnimPacks
 				const auto& pack = *it;
 				std::error_code ignore, ec2;
 				const std::string packName = PathText::Utf8(pack.path().filename());
-				if (!packName.starts_with("VanillaPlusControls") || !pack.is_directory(ignore)) continue;
-				std::string shortName = packName.substr(std::string_view("VanillaPlusControls").size());
-				if (shortName.starts_with(" - ")) shortName = shortName.substr(3);
+				const auto shortName = PackLabel(packName);
+				if (shortName.empty() || !pack.is_directory(ignore)) continue;
 				Pack p;
 				p.label = shortName;
 				p.firstPerson = fp;

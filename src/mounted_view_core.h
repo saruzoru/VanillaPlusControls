@@ -10,8 +10,7 @@ namespace VPC::MountedView
 	using namespace StepCore;
 
 	constexpr float kEyeAhead = 8.0f, kEyeUp = 9.5f, kEyeSlide = 10.0f, kSlideFrom = 20.0f, kSlideTo = 55.0f;
-	constexpr float kLookDown = 68.0f, kLookUp = 70.0f, kLookSide = 130.0f, kSideSoft = 95.0f;
-	constexpr float kMostGap = 14.0f;
+	constexpr float kMostGap = 2.0f;
 
 	inline V3 Forward(float yaw, float pitch) { return { std::sin(yaw) * std::cos(pitch), std::cos(yaw) * std::cos(pitch), std::sin(pitch) }; }
 	inline V3 EyeOffset(float yaw, float pitch)
@@ -45,85 +44,10 @@ namespace VPC::MountedView
 		}
 	};
 
-	struct Follow
-	{
-		V3 at{}, speed{};
-		bool valid{ false };
-
-		void Step(const V3& to, float rate, float dt)
-		{
-			if (!valid) {
-				at = to;
-				speed = {};
-				valid = true;
-			}
-			const V3 x = Sub(at, to), k = Scale(Add(speed, Scale(x, rate)), dt);
-			const float d = std::exp(-rate * dt);
-			at = Add(to, Scale(Add(x, k), d));
-			speed = Scale(Sub(speed, Scale(k, rate)), d);
-		}
-	};
-
-	inline float Ground(float slow, float slope)
-	{
-		constexpr float kMost = 10.0f * kDeg;
-		const float late = slow - slope;
-		return slope + std::copysign(kMost * (1.0f - std::exp(-std::abs(late) / kMost)), late);
-	}
-
-	inline Q4 Up(float angle) { return AxisAngle({ 1.0f, 0.0f, 0.0f }, angle); }
-
-	constexpr V3 kSeat{ 0.0f, 5.0f, 134.0f };
-	inline V3 OnSlope(const V3& head, float slope, float size)
-	{
-		const V3 seat = Scale(kSeat, size);
-		V3 at = Add(Rot(Up(slope), seat), Rot(Up(0.2f * slope), Sub(head, seat)));
-		at.z += 0.25f * std::max(0.0f, slope / kDeg) * size;
-		return at;
-	}
-
-	inline V3 FromNeck(const V3& eye, const V3* line, int n, float size)
-	{
-		V3 best{};
-		float d = 1e9f;
-		for (int i = 0; i + 1 < n; ++i) {
-			const V3 along = Sub(line[i + 1], line[i]), from = Sub(eye, line[i]);
-			const V3 off = Sub(from, Scale(along, std::clamp(Dot(from, along) / std::max(1e-3f, Dot(along, along)), 0.0f, 1.0f)));
-			if (const float l = Len(off); l < d) {
-				d = l;
-				best = off;
-			}
-		}
-		if (!(d > 1.0f && d < 1000.0f)) return {};
-		const float g = 68.0f * size - d;
-		return Scale(best, 0.5f * (g + std::sqrt(g * g + 64.0f)) / d);
-	}
-
 	struct SwingInput
 	{
-		float yaw{ 0.0f }, pitch{ 0.0f }, view{ 0.0f }, dt{ 0.0f };
-		bool melee{ false }, cast{ false };
+		float yaw{ 0.0f }, pitch{ 0.0f };
 	};
-	struct SwingState
-	{
-		float melee{ 0.0f }, cast{ 0.0f }, lift{ 0.0f };
-
-		bool Any() const { return melee > 0.0f || cast > 0.0f || lift > 0.05f; }
-		void Step(const SwingInput& in)
-		{
-			const auto toward = [&](float& v, bool on, float inTime, float outTime) { v = std::clamp(v + (on ? in.dt / inTime : -in.dt / outTime), 0.0f, 1.0f); };
-			toward(melee, in.melee, 0.12f, 0.25f);
-			toward(cast, in.cast, 0.15f, 0.30f);
-		}
-
-		float Upright(const SwingInput& in) const
-		{
-			const float swing = Smooth01(melee) * (0.8f - 0.3f * Smooth01((-in.pitch / kDeg - 25.0f) / 35.0f));
-			return in.view * std::max(swing, 0.8f * Smooth01(cast));
-		}
-	};
-
-	constexpr float kLiftMost = 30.0f, kLiftBelow = 14.0f, kHandNear = 22.0f;
 
 	inline bool HeadEye(const Bone* pose, const CastAim::Bones& b, const SwingInput& in, V3& eye)
 	{
@@ -131,55 +55,6 @@ namespace VPC::MountedView
 		if (!Model(pose, b.rig, b.head, head)) return false;
 		eye = Add(head.t, EyeOffset(in.yaw, in.pitch));
 		return true;
-	}
-
-	inline bool TurnUpperArm(Bone* pose, const CastAim::Bones& b, int arm, int weapon, float degrees)
-	{
-		Xf up{}, w{};
-		if (!Model(pose, b.rig, b.arm[arm].upper, up) || !Model(pose, b.rig, weapon, w)) return false;
-		const V3 a = Sub(Add(w.t, Rot(w.q, { 0.0f, 40.0f, 0.0f })), up.t);
-		const float n = std::hypot(a.x, a.y);
-		if (n < 5.0f || std::abs(degrees) < 0.01f) return false;
-		SetModelTurn(pose, b.rig, b.arm[arm].upper, Mul(AxisAngle({ a.y / n, -a.x / n, 0.0f }, degrees * kDeg), up.q));
-		return true;
-	}
-
-	inline void LiftSwing(Bone* pose, const CastAim::Bones& b, int arm, int weapon, SwingState& st, const SwingInput& in)
-	{
-		V3 eye{};
-		Xf w{};
-		float want = 0.0f;
-		if (weapon > 0 && HeadEye(pose, b, in, eye) && Model(pose, b.rig, weapon, w)) {
-			const V3 d = Sub(Add(w.t, Rot(w.q, { 0.0f, 40.0f, 0.0f })), eye);
-			const float side = std::abs(WrapPi(std::atan2(d.x, d.y) - in.yaw)) / kDeg;
-			want = std::clamp(in.pitch / kDeg - kLiftBelow - CastAim::Elevation(d), 0.0f, kLiftMost) *
-				(1.0f - Smooth01((side - 60.0f) / 70.0f)) * Smooth01(st.melee) * in.view;
-
-			const V3 look = Forward(in.yaw, in.pitch);
-			const Bone keep = pose[b.arm[arm].upper];
-			for (int i = 0; i < 4 && want > 0.1f; ++i) {
-				TurnUpperArm(pose, b, arm, weapon, want);
-				Xf hand{};
-				const bool ok = Model(pose, b.rig, weapon, hand);
-				pose[b.arm[arm].upper] = keep;
-				if (!ok) break;
-				const V3 h = Sub(hand.t, eye);
-				const float deep = Dot(h, look);
-				if (deep > kHandNear || deep < 6.0f || Len(Sub(h, Scale(look, deep))) > deep * 1.4f) break;
-				want *= 0.6f;
-			}
-		}
-		st.lift += (want - st.lift) * (1.0f - std::exp(-in.dt / 0.05f));
-		if (weapon > 0 && st.lift > 0.05f) TurnUpperArm(pose, b, arm, weapon, st.lift);
-	}
-
-	inline void PointHeld(Bone* pose, const CastAim::Bones& b, int side, int node, const V3& want)
-	{
-		Xf held{}, hand{};
-		if (node <= 0 || !Model(pose, b.rig, node, held) || !Model(pose, b.rig, b.arm[side].hand, hand)) return;
-		V3 is = Rot(held.q, { 0.0f, 1.0f, 0.0f });
-		if (Dot(is, want) < 0.0f) is = Scale(is, -1.0f);
-		SetModelTurn(pose, b.rig, b.arm[side].hand, Mul(TurnFromTo(is, Unit(want)), hand.q));
 	}
 
 	struct CastPose

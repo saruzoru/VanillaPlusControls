@@ -13,12 +13,47 @@
 #include "beast_first_person.h"
 
 #include <cctype>
+#include <fstream>
+#include <unordered_map>
 #include <mutex>
 
 namespace VPC::Settings
 {
 namespace
 {
+    std::unordered_map<std::string, std::string> translations;
+
+    void LoadTranslations()
+    {
+        std::ifstream in("Data/SKSE/Plugins/VanillaPlusControls_Translations.txt", std::ios::binary);
+        std::string line;
+        while (std::getline(in, line)) {
+            if (line.starts_with("\xEF\xBB\xBF")) line.erase(0, 3);
+            if (!line.empty() && line.back() == '\r') line.pop_back();
+            const auto tab = line.find('\t');
+            if (!tab || tab == std::string::npos || tab + 1 == line.size() || line[0] == '#' ||
+                line.size() > 8192 || line.find('\0') != std::string::npos || line.find('\t', tab + 1) != std::string::npos ||
+                line.find("##", tab + 1) != std::string::npos ||
+                !::MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, line.data(), static_cast<int>(line.size()), nullptr, 0)) continue;
+            if (line.compare(0, tab, line, tab + 1, std::string::npos) != 0)
+                translations.insert_or_assign(line.substr(0, tab), line.substr(tab + 1));
+        }
+        logger::info("F1 translations: {} overrides", translations.size());
+    }
+
+    const char* Tr(const char* source)
+    {
+        if (!source || translations.empty()) return source;
+        const auto found = translations.find(source);
+        return found == translations.end() ? source : found->second.c_str();
+    }
+
+    const char* SliderLabel(const char* source)
+    {
+        const auto* label = Tr(source);
+        return std::strchr(label, '%') ? source : label;
+    }
+
     struct Vec2 { float x, y; };
     struct Vec4 { float x, y, z, w; };
     struct Api {
@@ -82,7 +117,7 @@ namespace
         return size.x;
     }
 
-    void Text(const char* text) { ui.text(text, nullptr); }
+    void Text(const char* text) { ui.text(Tr(text), nullptr); }
     void Line() { ui.line(0, -1); }
     void Note(const char* text)
     {
@@ -186,7 +221,9 @@ namespace
     bool Choose(int& value, const char* const (&choices)[N], int first = 0)
     {
         int selected = value - first;
-        if (!ui.combo("##value", &selected, choices, static_cast<int>(N), -1)) return false;
+        std::array<const char*, N> display{};
+        std::transform(choices, choices + N, display.begin(), Tr);
+        if (!ui.combo("##value", &selected, display.data(), static_cast<int>(N), -1)) return false;
         value = first + selected;
         return true;
     }
@@ -226,7 +263,7 @@ namespace
         }
         const bool waiting = capturing == f.offset;
         const char* name = v == 0 ? "None" : Keys::KeyName(v);
-        const auto label = waiting ? std::string("Press a key...###key") : *name ? fmt::format("{}###key", name) : fmt::format("Key {}###key", v);
+        const auto label = waiting ? fmt::format("{}###key", Tr("Press a key...")) : *name ? fmt::format("{}###key", Tr(name)) : fmt::format("{} {}###key", Tr("Key"), v);
         const float clear = ui.font() * 3.2f;
         if (ui.button(label.c_str(), { v && !waiting ? std::max(ui.font() * 4.0f, AvailableWidth() - clear - ui.font() * 0.6f) : -1.0f, 0.0f }) && !waiting && clickWait == 0) {
             capturing = f.offset;
@@ -234,7 +271,7 @@ namespace
         }
         if (v && !waiting) {
             Line();
-            if (ui.button("Clear", { clear, 0.0f }) && clickWait == 0) {
+            if (ui.button(Tr("Clear"), { clear, 0.0f }) && clickWait == 0) {
                 v = 0;
                 changed = true;
             }
@@ -247,14 +284,14 @@ namespace
         const int v = Value<int>(edit, f);
         if (v && capturing != f.offset && edit.customKeys) {
             for (const auto& o : kFields)
-                if (o.offset != f.offset && (IsKeyField(o) || IsPadField(o)) && Value<int>(edit, o) == v) Note(fmt::format("Also {}", o.label).c_str());
+                if (o.offset != f.offset && (IsKeyField(o) || IsPadField(o)) && Value<int>(edit, o) == v) Note(fmt::format("{} {}", Tr("Also"), Tr(o.label)).c_str());
         }
         const char* game = Keys::GameActionOn(v);
         if (!game || capturing == f.offset || f.offset == offsetof(Config, targetLockKey) || f.offset == offsetof(Config, padLock)) return;
         const bool attacks = std::string_view(game) == "Attack" || std::string_view(game) == "Block";
         const bool strikes = f.offset == offsetof(Config, keyBlock) || f.offset == offsetof(Config, padBlock) || f.offset == offsetof(Config, keyPowerAttack) ||
             f.offset == offsetof(Config, padPowerAttack) || f.offset == offsetof(Config, keyBothAttack) || f.offset == offsetof(Config, padBothAttack);
-        Note(fmt::format("{} {}", attacks && strikes ? "Instead of" : "Also", game).c_str());
+        Note(fmt::format("{} {}", Tr(attacks && strikes ? "Instead of" : "Also"), Tr(game)).c_str());
     }
 
     bool Integer(const FieldDesc& f)
@@ -350,9 +387,9 @@ namespace
         const float scale = f.unit == Unit::Fraction ? 100.0f : 1.0f;
         auto v = source * scale;
         const char* format = Format(f.unit);
-        if (OffAt(f, source)) format = "Off";
-        if (f.offset == offsetof(Config, blockedStaggerTime) && source < 0.0f) format = "Game default";
-        if (f.unit == Unit::TurnRate && source == 0.0f) format = "Default (360 deg/s)";
+        if (OffAt(f, source)) format = SliderLabel("Off");
+        if (f.offset == offsetof(Config, blockedStaggerTime) && source < 0.0f) format = SliderLabel("Game default");
+        if (f.unit == Unit::TurnRate && source == 0.0f) format = SliderLabel("Default (360 deg/s)");
         if (f.offset == offsetof(Config, dodgeAfterimageHue) && ui.swatch) {
             const auto part = [&](float at) { return std::clamp(2.0f - std::abs(std::fmod(v / 60.0f - at + 9.0f, 6.0f) - 3.0f), 0.0f, 1.0f); };
             const float size = ui.frameHeight();
@@ -385,7 +422,7 @@ namespace
                 s_left.push_back(std::ranges::all_of(p.submods, [](const auto& d) { return PackOrder::HeldOff(d); }));
             }
         }
-        ui.separator("Vanilla Plus Controls animation packs");
+        ui.separator(Tr("Vanilla Plus Controls animation packs"));
         Note("Turn a pack off to play the game's own animation (or another mod's) instead. Restart Skyrim to apply. "
              "Saved in the pack folder as OAR's user.json, the same switch as in Open Animation Replacer's menu.");
         if (s_list.empty()) {
@@ -393,16 +430,16 @@ namespace
             return;
         }
         bool firstPersonShown = false, heldAny = false, leftAny = false;
-        ui.separator("Third person");
+        ui.separator(Tr("Third person"));
         for (std::size_t i = 0; i < s_list.size(); ++i) {
             if (s_list[i].firstPerson && !firstPersonShown) {
                 firstPersonShown = true;
-                ui.separator("First person");
+                ui.separator(Tr("First person"));
             }
             const std::string id = (s_list[i].firstPerson ? "1p_" : "3p_") + s_list[i].label;
             ui.pushID(id.c_str());
             bool on = s_on[i] != 0;
-            const std::string label = s_on[i] == 2 ? s_list[i].label + " (some parts off)" : s_list[i].label;
+            const std::string label = s_on[i] == 2 ? fmt::format("{} ({})", Tr(s_list[i].label.c_str()), Tr("some parts off")) : Tr(s_list[i].label.c_str());
             const bool held = s_left[i] || (s_jump[i] && (!edit.jumpAnimations || !PlainJumps::Animations()));
             if (held) ui.disable(true);
             const bool clicked = ui.checkbox(label.c_str(), &on);
@@ -471,7 +508,7 @@ namespace
         switch (f.kind) {
         case FieldKind::kBool: {
             auto& v = Value<bool>(edit, f);
-            changed = ui.checkbox(v ? "On###value" : "Off###value", &v);
+            changed = ui.checkbox(fmt::format("{}###value", Tr(v ? "On" : "Off")).c_str(), &v);
             break;
         }
         case FieldKind::kFloat: changed = Numeric(f); break;
@@ -502,6 +539,7 @@ namespace
     std::string SearchText(const Category& cat, const FieldDesc& f)
     {
         std::string text = fmt::format("{} {} {} {} {}", Title(cat.page), cat.title, f.label, f.help, f.key);
+        if (!translations.empty()) text += fmt::format(" {} {} {} {}", Tr(Title(cat.page)), Tr(cat.title), Tr(f.label), Tr(f.help));
         if (cat.id == Group::AttackTurning) text += " rotation steering yaw 1080";
         if (cat.id == Group::SneakButton || f.offset == offsetof(Config, sneakAttackMove)) text += " stealth crouch sneak";
         if (cat.id == Group::Controller) text += " gamepad thumbstick";
@@ -525,12 +563,12 @@ namespace
     {
         bool dirty = false;
         ui.space();
-        if (ui.header(title, kDefaultOpen)) {
+        if (ui.header(Tr(title), kDefaultOpen)) {
             ui.pushID(title);
             if (note) Note(note);
             if (ui.table("##rows", 2, kNoSavedSettings | kRowBackground, {}, 0)) {
-                ui.column("Setting", kStretch, 0.51f, 0);
-                ui.column("Value", kStretch, 0.49f, 0);
+                ui.column(Tr("Setting"), kStretch, 0.51f, 0);
+                ui.column(Tr("Value"), kStretch, 0.49f, 0);
                 for (const auto* f : rows) dirty |= Row(*f);
                 ui.endTable();
             }
@@ -558,9 +596,9 @@ namespace
         bool dirty = DrawGroup("Custom keys", { FieldAt(offsetof(Config, customKeys)) });
         Note("Click a key to change it, then press the new one. Esc cancels and closes this window.");
         if (!ui.table("##keys", 3, kNoSavedSettings | kRowBackground, {}, 0)) return dirty;
-        ui.column("Action", kStretch, 0.26f, 0);
-        ui.column("Key", kStretch, 0.40f, 0);
-        ui.column("Controller", kStretch, 0.34f, 0);
+        ui.column(Tr("Action"), kStretch, 0.26f, 0);
+        ui.column(Tr("Key"), kStretch, 0.40f, 0);
+        ui.column(Tr("Controller"), kStretch, 0.34f, 0);
         if (ui.headers) ui.headers();
         for (const auto& row : kRows) {
             ui.pushID(row.action);
@@ -684,24 +722,24 @@ namespace
                 const auto base = std::ranges::find_if(rows, [](auto* f) { return f->unit == Unit::TurnRate; });
                 if (base != rows.end()) std::rotate(rows.begin(), base, base + 1);
             }
-            const auto title = filtering ? fmt::format("{} / {}", Title(cat.page), cat.title) : std::string(cat.title);
+            const auto title = filtering ? fmt::format("{} / {}", Tr(Title(cat.page)), Tr(cat.title)) : std::string(cat.title);
             dirty |= DrawGroup(title.c_str(), rows, GroupNote(cat.id));
             if (cat.id == Group::AttackTurning && !filtering) {
                 const float base = edit.attackBaseTurnDegPerSec > 0.5f ? edit.attackBaseTurnDegPerSec : 360.0f;
-                Note(fmt::format("Windup {:.0f}   /   Swing {:.0f}   /   Recovery {:.0f} deg/s",
-                    base * edit.attackStartRotationSpeedMult, base * edit.attackMidRotationSpeedMult,
-                    base * edit.attackEndRotationSpeedMult).c_str());
+                Note(fmt::format("{} {:.0f}   /   {} {:.0f}   /   {} {:.0f} {}", Tr("Windup"),
+                    base * edit.attackStartRotationSpeedMult, Tr("Swing"), base * edit.attackMidRotationSpeedMult,
+                    Tr("Recovery"), base * edit.attackEndRotationSpeedMult, Tr("deg/s")).c_str());
             }
         }
         if (filtering && !found) Note("No matching settings. Try a shorter search.");
         if (!filtering && selected == Page::Packs) DrawAnimationPacks();
         if (!filtering && selected == Page::Advanced) {
-            ui.separator("Defaults");
+            ui.separator(Tr("Defaults"));
             if (!confirming) {
-                if (ui.button("Reset all settings...", {})) confirming = true;
+                if (ui.button(Tr("Reset all settings..."), {})) confirming = true;
             } else {
                 Note("Replace all menu settings with their defaults? This also saves the changes.");
-                if (ui.button("Restore defaults", {})) {
+                if (ui.button(Tr("Restore defaults"), {})) {
                     const auto notOurs = [](const FieldDesc& f) {
                         const char* reason = Unavailable(f);
                         const std::string_view why(reason ? reason : "");
@@ -723,7 +761,7 @@ namespace
                     confirming = false;
                 }
                 Line();
-                if (ui.button("Cancel", {})) confirming = false;
+                if (ui.button(Tr("Cancel"), {})) confirming = false;
             }
         }
         return dirty;
@@ -759,8 +797,8 @@ namespace
             std::tm tm{};
             localtime_s(&tm, &when);
             char buf[24]{};
-            std::strftime(buf, sizeof buf, "Saved %H:%M:%S", &tm);
-            Text(buf);
+            std::strftime(buf, sizeof buf, "%H:%M:%S", &tm);
+            Text(fmt::format("{} {}", Tr("Saved"), buf).c_str());
         } else Text("Autosave on");
     }
 
@@ -775,19 +813,19 @@ namespace
         bool resetScroll = false;
         ui.separator("Vanilla Plus Controls");
         ui.width(std::max(em * 4, width - em * (compact ? 4.5f : 17.0f)));
-        resetScroll |= ui.input("##find", "Search all settings", search, sizeof search, 0, nullptr, nullptr);
+        resetScroll |= ui.input("##find", Tr("Search all settings"), search, sizeof search, 0, nullptr, nullptr);
         if (*search) {
             Line();
-            if (ui.button("Clear", {})) { search[0] = 0; resetScroll = true; }
+            if (ui.button(Tr("Clear"), {})) { search[0] = 0; resetScroll = true; }
         }
         if (!compact) Line();
-        if (ui.button("Save to INI", {})) dirty = true;
+        if (ui.button(Tr("Save to INI"), {})) dirty = true;
         Line();
         SaveStatus();
         if (g_lastSaveFailed && !saving) Note("Could not write VanillaPlusControls.ini. Check file permissions and try Save to INI.");
         if (!edit.enabled) Note("Controls are off. Enable them in Quick settings.");
         const auto airJumps = [](const Config& c) { return c.jumpOverhaulEnabled && (c.maxAirJumps > 1 || ::GetModuleHandleW(L"BetterJumpingSE.dll")); };
-        if (startup.tdmMode != edit.tdmMode || startup.clipReplacer != edit.clipReplacer ||
+        if (startup.tdmMode != edit.tdmMode || startup.npcDodgePacks != edit.npcDodgePacks || startup.clipReplacer != edit.clipReplacer ||
             startup.poseEngine != edit.poseEngine || startup.equipTrace != edit.equipTrace ||
             startup.sinkOrSwim != edit.sinkOrSwim || startup.injectBehaviors != edit.injectBehaviors || (!startup.enabled && edit.enabled) ||
             startup.jumpAnimations != edit.jumpAnimations || startup.animationPackOrder != edit.animationPackOrder || startup.packPowerAttacks != edit.packPowerAttacks ||
@@ -798,7 +836,7 @@ namespace
         if (wide) {
             if (ui.beginChild("##pages", {em * 9.25f, 0}, 0, 0)) {
                 for (int i = 0; i < static_cast<int>(std::size(kPages)); ++i) {
-                    if (ui.select(kPages[i], !*search && i == page, 0, {0, ui.frameHeight()})) {
+                    if (ui.select(Tr(kPages[i]), !*search && i == page, 0, {0, ui.frameHeight()})) {
                         page = i;
                         search[0] = 0;
                         resetScroll = true;
@@ -819,8 +857,8 @@ namespace
         if (clickWait > 0 && !((::GetAsyncKeyState(VK_LBUTTON) | ::GetAsyncKeyState(VK_SPACE) | ::GetAsyncKeyState(VK_RETURN)) & 0x8000)) --clickWait;
         if (ui.beginChild("##options", {}, 0, 0)) {
             if (resetScroll) ui.scrollY(0);
-            if (*search) ui.separator("Search results");
-            else if (wide) ui.separator(kPages[page]);
+            if (*search) ui.separator(Tr("Search results"));
+            else if (wide) ui.separator(Tr(kPages[page]));
             dirty |= DrawPage();
         }
         ui.endChild();
@@ -986,7 +1024,9 @@ namespace VPC
         ui.swatch = reinterpret_cast<decltype(ui.swatch)>(::GetProcAddress(m, "igColorButton"));
         ui.headers = reinterpret_cast<decltype(ui.headers)>(::GetProcAddress(m, "igTableHeadersRow"));
         edit = startup = GetConfig();
-        add("Vanilla Plus Controls/Settings", &DrawMenuPanel);
+        LoadTranslations();
+        static const auto path = fmt::format("Vanilla Plus Controls/{}", Tr("Settings"));
+        add(path.c_str(), &DrawMenuPanel);
         logger::info("Registered F1 settings menu with SKSEMenuFramework");
     }
 }

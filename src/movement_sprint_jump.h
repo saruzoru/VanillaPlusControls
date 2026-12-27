@@ -7,6 +7,8 @@
 namespace VPC::Movement
 {
 	void Install();
+	void NoteSitClip(const RE::hkbClipGenerator* clip, std::string_view path);
+	void ForgetSitClip(const RE::hkbClipGenerator* clip);
 	void OnDataLoaded();
 
 	void SyncSoftEndForPlayer();

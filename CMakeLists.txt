@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.25)
-project(VanillaPlusControls VERSION 2.1.0 LANGUAGES CXX)
+project(VanillaPlusControls VERSION 2.2.0 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 23)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -68,7 +68,6 @@ set(SOURCES
     src/beast_jump.cpp
     src/beast_arms.cpp
     src/mounted_first_person.cpp
-    src/mounted_arms.cpp
     src/mounted_casting.cpp
     src/mounted_hood_palette.cpp
 )

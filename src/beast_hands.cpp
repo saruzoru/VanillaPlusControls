@@ -105,7 +105,8 @@ namespace VPC::BeastHands
 		bool IsStrayHandUnequip(RE::Actor* a_actor, RE::TESBoundObject* a_object)
 		{
 			const auto* weap = a_object->As<RE::TESObjectWEAP>();
-			if (!weap || weap->IsBound() || a_object->GetFormID() == kUnarmed) return false;
+
+			if (!weap || weap->IsBound() || IsTwoHanded(weap) || a_object->GetFormID() == kUnarmed) return false;
 			const auto* st = a_actor->AsActorState();
 			if (!st || st->GetWeaponState() == RE::WEAPON_STATE::kSheathed) return false;
 			if (!HasHumanBody(a_actor)) return false;

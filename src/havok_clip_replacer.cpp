@@ -5,6 +5,7 @@
 #include "havok_pose_engine.h"
 
 #include "attack_roots.h"
+#include "anim_packs.h"
 #include "config.h"
 #include "offsets.h"
 #include "pack_order.h"
@@ -187,6 +188,12 @@ namespace VPC::ClipReplacer
 
 		std::vector<OarRule> g_rules3P;
 		std::vector<OarRule> g_rules1P;
+		std::vector<OarRule> g_dodgePacks;
+		bool DodgeName(std::string_view path)
+		{
+			return (path.starts_with("roll_") || path.starts_with("sidestep_")) && path.ends_with(".hkx") &&
+				path.find('\\') == std::string_view::npos;
+		}
 		std::vector<std::string> g_extraClips3P;
 		std::vector<std::string> g_extraClips1P;
 
@@ -619,7 +626,7 @@ namespace VPC::ClipReplacer
 		}
 
 		void ParseOarDirectory(const std::filesystem::path& oarDir, const std::filesystem::path& animRoot, bool isFirstPerson,
-			std::vector<OarRule>& outRules, bool ownPack = true, std::vector<std::string>* clipsOut = nullptr)
+			std::vector<OarRule>& outRules, bool ownPack = true, std::vector<std::string>* clipsOut = nullptr, bool onlyDodges = false)
 		{
 			std::error_code walk, ignore;
 			for (std::filesystem::recursive_directory_iterator at(oarDir, walk), last; !walk && at != last; at.increment(walk)) try {
@@ -680,7 +687,8 @@ namespace VPC::ClipReplacer
 				const auto loDir = ToLowerBackslash(PathText::Utf8(subDir));
 				rule.name = root.Str("name", PathText::Utf8(subDir.filename()));
 
-				rule.isUnderwater = (loDir.find("underwater movement") != std::string::npos || loDir.find("underwater attacks") != std::string::npos ||
+				rule.isUnderwater = ((ownPack && (loDir.find("\\vpc-um\\") != std::string::npos || loDir.find("\\vpc-um1\\") != std::string::npos ||
+					loDir.find("\\vpc-ua\\") != std::string::npos)) || loDir.find("underwater movement") != std::string::npos || loDir.find("underwater attacks") != std::string::npos ||
 					loDir.find("underwaterlocomotion") != std::string::npos || loDir.find("underwaterswimattacks") != std::string::npos);
 
 				if (const auto other = ownPack ? std::string() : root.Str("overrideAnimationsFolder"); !other.empty()) {
@@ -690,7 +698,7 @@ namespace VPC::ClipReplacer
 						continue;
 					}
 				}
-				rule.npcLand = rule.isUnderwater && loDir.find("\\npcs ") != std::string::npos;
+				rule.npcLand = rule.isUnderwater && (loDir.find("\\npcs ") != std::string::npos || loDir.find("\\vpc-um\\npc") != std::string::npos);
 				std::error_code ec;
 				for (std::filesystem::recursive_directory_iterator it(subDir, ec), end; !ec && it != end; it.increment(ec)) {
 					if (it->is_directory(ignore)) {
@@ -710,7 +718,9 @@ namespace VPC::ClipReplacer
 					if (it->file_size(ignore) == 0) continue;
 					auto fullRel = GameClipPath(it->path(), animRoot);
 					if (fullRel.empty()) continue;
-					rule.clipMap.emplace(ToLowerBackslash(PathText::Utf8(it->path().lexically_relative(subDir))), ToLowerBackslash(fullRel));
+					const auto key = ToLowerBackslash(PathText::Utf8(it->path().lexically_relative(subDir)));
+					if (onlyDodges && !DodgeName(key)) continue;
+					rule.clipMap.emplace(key, ToLowerBackslash(fullRel));
 					if (clipsOut) clipsOut->push_back(std::move(fullRel));
 				}
 				if (!rule.clipMap.empty()) {
@@ -1125,7 +1135,7 @@ namespace VPC::ClipReplacer
 				for (std::filesystem::directory_iterator it(oarRoot, ec), end; !ec && it != end; it.increment(ec)) {
 					const auto& dir = *it;
 					if (!dir.is_directory(ignore)) continue;
-					if (PathText::Utf8(dir.path().filename()).starts_with("VanillaPlusControls")) {
+					if (!AnimPacks::PackLabel(PathText::Utf8(dir.path().filename())).empty()) {
 						ScanFolderClips(dir.path(), animRoot, clips);
 						ParseOarDirectory(dir.path(), animRoot, firstPerson, rules);
 					} else {
@@ -1146,6 +1156,21 @@ namespace VPC::ClipReplacer
 				logger::warn("DynamicAnimationReplacer.dll without Open Animation Replacer: VPC's OAR-format animation packs (jump, "
 							 "landing, calm arm, 1H sprint ...) are not played; install Open Animation Replacer for them");
 			}
+		}
+
+		if (cfg.npcDodgePacks && cfg.poseEngine) {
+			if (GetExternalMods().UseBuiltinClipReplacer()) {
+				for (const auto& r : g_rules3P)
+					if (!r.ownPack && std::ranges::any_of(r.clipMap, [](const auto& e) { return DodgeName(e.first); })) g_dodgePacks.push_back(r);
+			} else {
+				std::error_code ec, ignore;
+				for (std::filesystem::directory_iterator it(root3P / "OpenAnimationReplacer", ec), end; !ec && it != end; it.increment(ec)) {
+					if (!it->is_directory(ignore) || !AnimPacks::PackLabel(PathText::Utf8(it->path().filename())).empty()) continue;
+					ParseOarDirectory(it->path(), root3P, false, g_dodgePacks, false, &g_extraClips3P, true);
+				}
+				std::stable_sort(g_dodgePacks.begin(), g_dodgePacks.end(), [](const auto& a, const auto& b) { return a.priority > b.priority; });
+			}
+			logger::info("NPC dodge: {} compatible animation submods", g_dodgePacks.size());
 		}
 
 		REL::Relocation<std::uintptr_t> target{ Offsets::LoadClipsCaller };
@@ -1222,6 +1247,9 @@ namespace VPC::ClipReplacer
 					relPath.find("\\vpc\\jump\\") != std::string::npos ||
 					relPath.find("\\vpc\\leftcombo\\") != std::string::npos ||
 
+					relPath.find("\\openanimationreplacer\\vpc-run\\") != std::string::npos ||
+					relPath.find("\\openanimationreplacer\\vpc-fist") != std::string::npos ||
+					relPath.find("\\openanimationreplacer\\vpc-dw") != std::string::npos ||
 					relPath.find("\\openanimationreplacer\\vanillapluscontrols - one-handed sprint") != std::string::npos ||
 					relPath.find("\\openanimationreplacer\\vanillapluscontrols - unarmed guard") != std::string::npos ||
 					relPath.find("\\openanimationreplacer\\vanillapluscontrols - dual wield guard") != std::string::npos ||
@@ -1253,6 +1281,9 @@ namespace VPC::ClipReplacer
 					relPath == "animations\\1hm_idle.hkx" ||
 					relPath == "animations\\1hm_walkforward.hkx" ||
 					relPath == "animations\\1hm_runforward.hkx" ||
+					relPath.ends_with("\\vpc-um\\drawn\\1hm_idle.hkx") ||
+					relPath.ends_with("\\vpc-um\\drawn\\1hm_walkforward.hkx") ||
+					relPath.ends_with("\\vpc-um\\drawn\\1hm_runforward.hkx") ||
 					relPath.ends_with("\\player, weapon drawn\\1hm_idle.hkx") ||
 					relPath.ends_with("\\player, weapon drawn\\1hm_walkforward.hkx") ||
 					relPath.ends_with("\\player, weapon drawn\\1hm_runforward.hkx") ||
@@ -1821,10 +1852,21 @@ namespace VPC::ClipReplacer
 		return FindLoadedAnimation(ctx, relHkxPath) ? idx : kNoBinding;
 	}
 
-	bool DodgeClipsThere(RE::BShkbAnimationGraph& graph)
+	const char* NpcDodgeClip(RE::Actor* actor, const char* path)
+	{
+		if (!actor || actor->IsPlayerRef() || !path || !GetConfig().npcDodgePacks || g_dodgePacks.empty()) return nullptr;
+		const auto key = ToLowerBackslash(BaseFileName(path));
+		for (const auto& rule : g_dodgePacks) {
+			const auto it = rule.clipMap.find(key);
+			if (it != rule.clipMap.end() && EvalConditionList(rule.conditions, actor, false, false)) return it->second.c_str();
+		}
+		return nullptr;
+	}
+
+	bool DodgeClipsThere(RE::BShkbAnimationGraph& graph, std::string_view required)
 	{
 		std::vector<std::string> clips;
-		{
+		if (required.empty()) {
 			std::shared_lock lk(g_bindMutex);
 			const auto at = g_dodgeClips.find(graph.characterInstance.behaviorGraph.get());
 			if (at != g_dodgeClips.end()) clips = at->second;
@@ -1833,7 +1875,11 @@ namespace VPC::ClipReplacer
 		auto* character = &graph.characterInstance;
 		std::memcpy(context.data(), &character, sizeof(character));
 		const auto& ctx = *reinterpret_cast<const RE::hkbContext*>(context.data());
-		return std::ranges::all_of(clips, [&](const std::string& a_clip) { return FindLoadedAnimation(ctx, a_clip) != nullptr; });
+		if (!required.empty()) {
+			auto* binding = FindLoadedAnimation(ctx, required);
+			return binding && binding->animation;
+		}
+		return !clips.empty() && std::ranges::all_of(clips, [&](const std::string& a_clip) { return FindLoadedAnimation(ctx, a_clip) != nullptr; });
 	}
 
 	bool CanPlayPack(const std::filesystem::path& submod, std::string& a_why)

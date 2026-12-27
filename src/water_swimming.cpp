@@ -624,9 +624,21 @@ namespace VPC::Water
 			return weap && weap->IsBow() ? shieldNode : weaponNode;
 		}
 
+		bool IsBowOrCrossbow(const RE::TESObjectWEAP* weapon)
+		{
+			return weapon && (weapon->IsBow() || weapon->IsCrossbow());
+		}
+
+		bool ChangingBow(RE::PlayerCharacter* pc, RE::TESForm* right, RE::TESForm* left)
+		{
+			if (!IsBowOrCrossbow(right ? right->As<RE::TESObjectWEAP>() : nullptr) &&
+				!IsBowOrCrossbow(left ? left->As<RE::TESObjectWEAP>() : nullptr)) return false;
+			return right != left || GraphBool(pc, "IsEquipping") || GraphBool(pc, "IsUnequipping");
+		}
+
 		void SyncSwimWeaponNodes(RE::PlayerCharacter* pc, RE::TESForm* right, RE::TESForm* left, bool wantInHands)
 		{
-			if (!pc) return;
+			if (!pc || pc->GetEquippedObject(false) != right || pc->GetEquippedObject(true) != left || ChangingBow(pc, right, left)) return;
 			auto* names = RE::FixedStrings::GetSingleton();
 			if (!names) return;
 			auto* rightWeap = right ? right->As<RE::TESObjectWEAP>() : nullptr;
@@ -658,7 +670,7 @@ namespace VPC::Water
 								handNode->AttachChild(rightClone.get(), true);
 								changed = true;
 							}
-						} else if (sheathNode && !sheathNode->GetChildren().empty()) {
+						} else if (!IsBowOrCrossbow(rightWeap) && sheathNode && !sheathNode->GetChildren().empty()) {
 							const RE::NiPointer<RE::NiAVObject> first = *sheathNode->GetChildren().begin();
 							if (first && !IsScabbard(first.get())) {
 								handNode->AttachChild(first.get(), true);
@@ -732,66 +744,6 @@ namespace VPC::Water
 			return fmt::format("{} (hidden nodes {}, scale {:.2f})", BowPlace(clone, names), hidden, clone->world.scale);
 		}
 
-		void KeepBowInHand(RE::PlayerCharacter* pc)
-		{
-			struct Watch
-			{
-				const RE::NiAVObject* clone{ nullptr };
-				std::chrono::steady_clock::time_point ok{}, fixed{}, seen{};
-				bool toldHidden{ false };
-			};
-			static Watch s_watch[2];
-			auto* names = RE::FixedStrings::GetSingleton();
-			auto* st = pc->AsActorState();
-			auto* obj = pc->GetEquippedObject(false);
-			auto* bow = obj ? obj->As<RE::TESObjectWEAP>() : nullptr;
-			if (!names || !st || !bow || !bow->IsBow() || st->GetWeaponState() != RE::WEAPON_STATE::kDrawn || pc->IsDead()) {
-				s_watch[0] = s_watch[1] = {};
-				return;
-			}
-			const auto now = std::chrono::steady_clock::now();
-			for (const bool firstPerson : { false, true }) {
-				auto& w = s_watch[firstPerson ? 1 : 0];
-				const auto biped = pc->GetBiped(firstPerson);
-				const auto clone = FindHandClone(biped.get(), obj, false);
-				if (!clone || clone.get() != w.clone) {
-					w = {};
-					w.clone = clone.get();
-					w.ok = w.seen = now;
-					continue;
-				}
-				const std::string_view place = BowPlace(clone.get(), *names);
-				const bool lost = place == "attached to nothing" || place == "right hand";
-				if (!lost) {
-					w.ok = now;
-					bool hidden = clone->world.scale < 0.1f;
-					for (const RE::NiAVObject* cur = clone.get(); cur && !hidden; cur = cur->parent) hidden = cur->GetAppCulled();
-					if (!hidden) {
-						w.seen = now;
-						w.toldHidden = false;
-					} else if (!firstPerson && !w.toldHidden && now - w.seen > 300ms && GetConfig().logDiagnostics && pc->Is3DLoaded()) {
-						w.toldHidden = true;
-						const auto* cam = RE::PlayerCamera::GetSingleton();
-						static int s_logs = 0;
-						if (!(cam && cam->IsInFirstPerson()) && s_logs++ < 20) logger::info("Bow watch: drawn but not shown for 0.3 s: {}", DescribeBow(clone.get(), *names));
-					}
-					continue;
-				}
-				if (now - w.ok < 100ms || now - w.fixed < 1s) continue;
-				auto* root = PlayerRootNode(pc, firstPerson);
-				auto* shieldNode = FindNode(root, names->shield);
-				if (!shieldNode) continue;
-				if (GetConfig().logDiagnostics) {
-					static int s_logs = 0;
-					if (s_logs++ < 40) logger::info("Bow watch: the drawn bow was {} in {} person, back in the left hand", DescribeBow(clone.get(), *names), firstPerson ? "first" : "third");
-				}
-				shieldNode->AttachChild(clone.get(), true);
-				RE::NiUpdateData ud{};
-				shieldNode->Update(ud);
-				w.ok = w.fixed = w.seen = now;
-			}
-		}
-
 		void RestoreWeaponOnLand(RE::PlayerCharacter* pc, bool a_left)
 		{
 			static std::chrono::steady_clock::time_point s_next{};
@@ -807,6 +759,7 @@ namespace VPC::Water
 			const char* sheathName = GetRightHandSheathNodeName(rightWeap);
 			if (!names || !st || (!sheathName && !leftArmor)) return;
 			const bool sheathed = st->GetWeaponState() == RE::WEAPON_STATE::kSheathed;
+			if (IsBowOrCrossbow(rightWeap) && (!a_left || !sheathed || ChangingBow(pc, right, left))) return;
 			for (const bool firstPerson : { false, true }) {
 				auto* root = PlayerRootNode(pc, firstPerson);
 				if (!root) continue;
@@ -867,7 +820,6 @@ namespace VPC::Water
 			auto* actorState = pc ? pc->AsActorState() : nullptr;
 			if (!actorState) return;
 			if (swimming) LogSwimWeaponState(pc, "update");
-			else KeepBowInHand(pc);
 			const auto state = actorState->GetWeaponState();
 			const bool drawing = state == RE::WEAPON_STATE::kDrawing || state == RE::WEAPON_STATE::kWantToDraw;
 			const bool drawn = state == RE::WEAPON_STATE::kDrawn;
@@ -909,6 +861,7 @@ namespace VPC::Water
 			const auto savedCtrlState = ctrl ? ctrl->context.currentState : RE::hkpCharacterStateType::kOnGround;
 
 			if (!drawn && now >= g_lastSwimAttachRetry) {
+				if (ChangingBow(pc, right, left)) return;
 				actorState->actorState1.swimming = 0;
 				if (ctrl) ctrl->context.currentState = RE::hkpCharacterStateType::kOnGround;
 				if (!drawing) {
@@ -1266,7 +1219,8 @@ namespace VPC::Water
 				auto* ctrl = pc->GetCharController();
 				const bool swimming = (st && st->IsSwimming()) ||
 					(ctrl && ctrl->context.currentState == RE::hkpCharacterStateType::kSwimming);
-				if (swimming && g_swimWeaponIntent.value_or(false) && pc->GetEquippedObject(a_leftHand) == weap) {
+				if (swimming && g_swimWeaponIntent.value_or(false) && pc->GetEquippedObject(a_leftHand) == weap &&
+					(!IsBowOrCrossbow(weap) || (st && st->GetWeaponState() == RE::WEAPON_STATE::kDrawn && pc->GetEquippedObject(!a_leftHand) == weap))) {
 					g_origSetWeaponBonesDrawn(pc, weap, true, a_leftHand);
 					return;
 				}
@@ -1589,8 +1543,8 @@ namespace VPC::Water
 			}
 
 			const bool swimming = st->IsSwimming() || (ctrl->context.currentState == RE::hkpCharacterStateType::kSwimming);
-			if (cfg.underwaterCombat && !GetExternalMods().hasSvimex) {
-				UpdateSwimWeapon(pc, swimming);
+			if (swimming && cfg.underwaterCombat && !GetExternalMods().hasSvimex) {
+				UpdateSwimWeapon(pc, true);
 			}
 			if (!swimming || !cfg.swimDepthKeys) {
 				ClearDepthControl();

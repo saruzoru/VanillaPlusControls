@@ -4,7 +4,11 @@ SKSE plugin for movement, dodging, target lock, melee combat, riding, swimming a
 
 [Download the complete mod](https://github.com/saruzoru/VanillaPlusControls/releases/latest). The source tree contains the plugin code and build tools.
 
-Grip switching and first-person views for horseback, Vampire Lord and werewolf are experimental. Each defaults to off. Werebears use the werewolf setting.
+Grip switching and first-person views for horseback, Vampire Lord and werewolf are experimental. Each defaults to off. Werebears use the werewolf setting. On horseback the camera follows the rider's eyes while Skyrim runs the usual third-person controls and animations.
+
+To translate the F1 menu, edit `SKSE/Plugins/VanillaPlusControls_Translations.txt`. Translate the text after each tab, save as UTF-8 and restart Skyrim. Empty translations use English.
+
+The optional NPC dodge setting reads matching roll and sidestep clips from supported OAR packs in The Ultimate Dodge Mod format. Restart after changing the setting.
 
 ## Requirements
 
@@ -16,7 +20,7 @@ Grip switching and first-person views for horseback, Vampire Lord and werewolf a
 
 - AE 1.6.1170: tested.
 - SE 1.5.97, other 1.6.x versions and 1.7.x: not tested.
-- Skyrim VR: built in, never run. Needs [VR Address Library for SKSEVR](https://www.nexusmods.com/skyrimspecialedition/mods/58101).
+- Skyrim VR: built in, never run. Needs [VR Address Library for SKSEVR](https://www.nexusmods.com/skyrimspecialedition/mods/58101). Please report issues. The horseback eye view is for SE and AE.
 
 `VanillaPlusControls.log` lists every hook as installed or not installed at startup. Reports: set `bLogDiagnostics=1` and include the log and the game version.
 
@@ -29,7 +33,7 @@ Use Visual Studio with C++ desktop support, CMake 3.25 or newer and Ninja. Insta
 
 ```cmd
 cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release "-DCMAKE_TOOLCHAIN_FILE=%VCPKG_ROOT%/scripts/buildsystems/vcpkg.cmake" -DVCPKG_TARGET_TRIPLET=x64-windows-static-md "-DRAPIDCSV_INCLUDE_DIRS=%VCPKG_ROOT%/installed/x64-windows-static-md/include"
-cmake --build build --target VanillaPlusControls
+cmake --build build --target VanillaPlusControls -j 4
 ```
 
 ## Credits

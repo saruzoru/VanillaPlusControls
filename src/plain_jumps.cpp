@@ -22,7 +22,7 @@ namespace VPC::PlainJumps
 
 		constexpr const char* kList = "Data/SKSE/Plugins/VanillaPlusControls_JumpPacks.txt";
 		constexpr const char* kLanding = "meshes\\actors\\character\\animations\\mt_jumpland.hkx";
-		constexpr const char* kOwnLanding = "meshes\\actors\\character\\animations\\OpenAnimationReplacer\\VanillaPlusControls - Landing\\Landing\\mt_jumpland.hkx";
+		constexpr const char* kOwnLanding = "meshes\\actors\\character\\animations\\OpenAnimationReplacer\\VPC-Land\\Land\\mt_jumpland.hkx";
 
 		std::string Lower(std::string s)
 		{

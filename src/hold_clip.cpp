@@ -61,14 +61,16 @@ namespace VPC::HoldClip
 		}
 	}
 
-	void AfterActivate(RE::hkbClipGenerator* clip, const RE::hkbContext& ctx)
+	bool AfterActivate(RE::hkbClipGenerator* clip, const RE::hkbContext& ctx)
 	{
-		if (!clip || !clip->animationControl || clip->startTime <= 0.0f || !HoldGate::IsSwing(clip)) return;
+		if (!clip || clip->startTime <= 0.0f || !HoldGate::IsSwing(clip)) return false;
+		if (!clip->animationControl) return true;
 		const float vanilla = VanillaLength(FileOf(clip->animationName.c_str()), ClipReplacer::IsFirstPersonProject(ctx));
 		float at = 0.0f;
-		if (vanilla <= 0.0f || !Fit(clip, vanilla, clip->startTime, "the swing starts at", at)) return;
+		if (vanilla <= 0.0f || !Fit(clip, vanilla, clip->startTime, "the swing starts at", at)) return true;
 		clip->localTime = at;
 		clip->animationControl->localTime = at;
+		return true;
 	}
 
 	float FitPose(RE::hkbClipGenerator* clip, const RE::hkbContext& ctx)

@@ -526,7 +526,7 @@ namespace VPC::PackOrder
 			std::size_t count = 0;
 			for (fs::directory_iterator mod(root / "OpenAnimationReplacer", ec), end; !ec && mod != end; mod.increment(ec)) Guarded(mod->path(), [&] {
 				const auto modName = Name(mod->path());
-				if (Lower(modName).starts_with("vanillapluscontrols") || !mod->is_directory(ignore)) return;
+				if (!AnimPacks::PackLabel(modName).empty() || !mod->is_directory(ignore)) return;
 				const Shared shared{ mod->path(), {} };
 				Jump jump;
 				std::error_code ec2;
@@ -943,7 +943,10 @@ namespace VPC::PackOrder
 		const auto low = Lower(bound);
 		if (low.find("mt_jumpfall") != std::string::npos && std::ranges::any_of(g_ground, [&](const auto& g) { return low.find(g) != std::string::npos; })) return false;
 		if (low.find("dynamicanimationreplacer\\") != std::string::npos) return true;
-		if (const auto at = low.find("openanimationreplacer\\"); at != std::string::npos) return !std::string_view(low).substr(at + 22).starts_with("vanillapluscontrols");
+		if (const auto at = low.find("openanimationreplacer\\"); at != std::string::npos) {
+			const auto pack = std::string_view(low).substr(at + 22);
+			return AnimPacks::PackLabel(pack.substr(0, pack.find('\\'))).empty();
+		}
 		const auto& loose = firstPerson ? g_looseFirst : g_loose;
 		return !loose.empty() && loose.contains(low.substr(low.starts_with("animations\\") ? 11 : 0));
 	}
@@ -1002,7 +1005,7 @@ namespace VPC::PackOrder
 
 		bool SplitFromOff(const Own& own)
 		{
-			constexpr std::string_view kStrokes = ", swimming strokes";
+			constexpr std::string_view kStrokes = "-s";
 			static const std::regex f1(R"re(^\s*\{\s*"disabled")re");
 			if (!own.submod.ends_with(kStrokes)) return false;
 			const auto from = AnimPacks::ReadText(fs::path(kActors) / own.submod.substr(0, own.submod.size() - kStrokes.size()) / "user.json");

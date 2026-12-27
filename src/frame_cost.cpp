@@ -2,6 +2,7 @@
 // Copyright (C) 2026 Saruzoru
 
 #include "frame_cost.h"
+#include "config.h"
 
 namespace VPC::FrameCost
 {
@@ -53,6 +54,7 @@ namespace VPC::FrameCost
 			if (frameNs > g_maxFrameNs.load(std::memory_order_relaxed)) g_maxFrameNs.store(frameNs, std::memory_order_relaxed);
 		}
 
+		if (!GetConfig().logDiagnostics) return;
 		g_elapsed += a_dt;
 		g_gameDtSum += a_dt;
 		++g_gameFrames;

@@ -2,6 +2,7 @@
 // Copyright (C) 2026 Saruzoru
 
 #include "player_step.h"
+#include "havok_clip_replacer.h"
 #include "attack_compat.h"
 #include "human_body.h"
 #include "dodge_sneak.h"
@@ -92,6 +93,7 @@ namespace VPC::Dodge
 		struct ActiveDodge
 		{
 			bool useRoll{ true };
+			const char* packClip{ nullptr };
 			std::uint8_t dir8{ 0 };
 			float elapsed{ 0.0f };
 			float duration{ 0.87f };
@@ -236,33 +238,26 @@ namespace VPC::Dodge
 				return false;
 			}
 			if (!CanDodgeAtAll(a)) return false;
-			for (const char* v : { "bAnimationDriven", "IsStaggering", "IsRecoiling", "SkyParkourOngoing" }) {
+			for (const char* v : { "bAnimationDriven", "bIdlePlaying", "IsStaggering", "IsRecoiling", "SkyParkourOngoing" }) {
 				bool b = false;
 				if (a->GetGraphVariableBool(v, b) && b) return false;
 			}
 			return true;
 		}
 
-		float g_noClipsSince{ -1.0f };
-		bool ClipsThere(RE::Actor* a)
+		bool ClipsThere(RE::Actor* a, int dir, bool roll)
 		{
-			const bool player = a && a->IsPlayerRef();
-			if (PoseEngine::DodgeClipsThere(a)) {
-				if (player) g_noClipsSince = -1.0f;
-				return true;
-			}
-			if (!player) return false;
-			if (g_noClipsSince < 0.0f) g_noClipsSince = g_simClock;
-			const bool wait = g_simClock - g_noClipsSince < 60.0f;
-			static int s_logs = 0;
-			if (GetConfig().logDiagnostics && s_logs++ < 20) logger::info("Dodge: its clips are still being loaded, {}", wait ? "Sneak only sneaks" : "for too long: dodges all the same");
-			return !wait;
+			if (PoseEngine::DodgeClipsThere(a, dir, roll)) return true;
+			static bool warned = false;
+			if (a && a->IsPlayerRef() && !std::exchange(warned, true))
+				logger::warn("Dodge: waiting for playable animations. Check VPC/Dodge files and animation overrides.");
+			return false;
 		}
 
-		bool ClipsFit(RE::Actor* a)
+		bool ClipsFit(RE::Actor* a, int dir = -1, bool roll = true)
 		{
 			const auto why = PoseEngine::DodgeBodyFault(a);
-			if (why.empty()) return ClipsThere(a);
+			if (why.empty()) return ClipsThere(a, dir, roll);
 			static std::unordered_set<RE::FormID> s_logged;
 			if (s_logged.size() < 20 && s_logged.insert(a->GetFormID()).second) {
 				logger::warn("Dodge: off for {} ({:08X}): {}", a->IsPlayerRef() ? "the player, Sneak only sneaks" : "an NPC", a->GetFormID(), why);
@@ -301,7 +296,7 @@ namespace VPC::Dodge
 		{
 			const auto& cfg = GetConfig();
 			auto* st = pc->AsActorState();
-			if (!st || IsDodging(pc) || !BodyFreeForDodge(pc) || !ClipsFit(pc) || OtherDodgeRuns(pc)) return false;
+			if (!st || IsDodging(pc) || OtherDodgeRuns(pc)) return false;
 			auto* avo = pc->AsActorValueOwner();
 			const float stam = avo ? avo->GetActorValue(RE::ActorValue::kStamina) : 0.0f;
 			const bool free = cfg.noStaminaOutsideCombat && !pc->IsInCombat();
@@ -687,10 +682,11 @@ namespace VPC::Dodge
 	{
 		const auto& cfg = GetConfig();
 		if (!cfg.enabled || !cfg.dodgeEnabled || !actor || actor->IsDead() || Offsets::InMidair(actor)) return false;
-		if (!actor->GetCharController() || !BodyFreeForDodge(actor) || !ClipsFit(actor)) return false;
+		if (!actor->GetCharController() || !BodyFreeForDodge(actor)) return false;
 
 		const bool sneakRoll = actor->IsPlayerRef() && SneakRoll::Applies(RE::PlayerCharacter::GetSingleton());
 		if (sneakRoll) forceRoll = true;
+		if (!ClipsFit(actor, sneakRoll || (actor->IsPlayerRef() && !forceRoll) ? -1 : dir8, forceRoll)) return false;
 
 		{
 			std::shared_lock lk(g_dodgeMutex);
@@ -769,6 +765,12 @@ namespace VPC::Dodge
 		ActiveDodge ad{};
 		ad.useRoll = forceRoll;
 		ad.dir8 = dir8 % 8;
+		if (!actor->IsPlayerRef() && cfg.npcDodgePacks) {
+			PoseEngine::ActorPoseRequest probe{};
+			probe.dodgeDir8 = ad.dir8;
+			probe.dodgeUseRoll = forceRoll;
+			ad.packClip = ClipReplacer::NpcDodgeClip(actor, PoseEngine::DodgeClip(probe));
+		}
 		ad.startPosition = actor->GetPosition();
 		ad.elapsed = 0.0f;
 
@@ -1013,7 +1015,8 @@ namespace VPC::Dodge
 
 	namespace
 	{
-		std::unordered_map<RE::FormID, RE::ATTACK_STATE_ENUM> g_lastAttackState;
+		std::vector<RE::FormID> g_drawing, g_drawingNow;
+		float g_scanPreloadsAt{};
 
 		RE::Actor* PlayerSwingTarget(RE::PlayerCharacter* pc)
 		{
@@ -1027,12 +1030,12 @@ namespace VPC::Dodge
 			for (auto& h : lists->highActorHandles) {
 				auto ptr = h.get();
 				auto* a = ptr.get();
-				if (!a || a == pc || a->IsDead() || !a->Is3DLoaded() || !a->IsHostileToActor(pc)) continue;
+				if (!a || a == pc) continue;
 				const auto to = a->GetPosition();
 				const float dx = to.x - from.x, dy = to.y - from.y;
 				const float dist = std::hypot(dx, dy);
 				if (dist >= bestDist || dist < 1.0f || std::abs(to.z - from.z) > 150.0f) continue;
-				if ((dx * fx + dy * fy) / dist < 0.64f) continue;
+				if ((dx * fx + dy * fy) / dist < 0.64f || a->IsDead() || !a->Is3DLoaded() || !a->IsHostileToActor(pc)) continue;
 				best = a;
 				bestDist = dist;
 			}
@@ -1045,17 +1048,21 @@ namespace VPC::Dodge
 			auto* pc = RE::PlayerCharacter::GetSingleton();
 			auto* lists = RE::ProcessLists::GetSingleton();
 			if (!cfg.enabled || !cfg.dodgeEnabled || !cfg.npcDodgeEnabled || !pc || !lists) {
-				g_lastAttackState.clear();
+				g_drawing.clear();
+				g_scanPreloadsAt = 0.0f;
 				return;
 			}
-			std::unordered_map<RE::FormID, RE::ATTACK_STATE_ENUM> now;
+
+			g_drawingNow.clear();
+			const bool preload = cfg.poseEngine && g_simClock >= g_scanPreloadsAt;
+			if (preload) g_scanPreloadsAt = g_simClock + 0.2f;
 			auto visit = [&](RE::Actor* a) {
 				auto* st = a ? a->AsActorState() : nullptr;
-				if (!st || a->IsDead()) return;
-				const auto atk = st->GetAttackState();
-				now[a->GetFormID()] = atk;
+				if (!st) return;
+				const bool draw = st->GetAttackState() == RE::ATTACK_STATE_ENUM::kDraw;
+				if ((!draw && !preload) || a->IsDead() || (a != pc && !a->Is3DLoaded())) return;
 
-				if (!a->IsPlayerRef() && a->IsInCombat() && cfg.poseEngine) {
+				if (preload && a != pc && a->IsInCombat()) {
 					RE::BSAnimationGraphManagerPtr manager;
 					if (a->GetAnimationGraphManager(manager) && manager) {
 						for (const auto& graph : manager->graphs) {
@@ -1063,10 +1070,9 @@ namespace VPC::Dodge
 						}
 					}
 				}
-				const auto it = g_lastAttackState.find(a->GetFormID());
-				const bool started = atk == RE::ATTACK_STATE_ENUM::kDraw &&
-					(it == g_lastAttackState.end() || it->second != RE::ATTACK_STATE_ENUM::kDraw);
-				if (!started) return;
+				if (!draw) return;
+				g_drawingNow.push_back(a->GetFormID());
+				if (std::ranges::find(g_drawing, a->GetFormID()) != g_drawing.end()) return;
 				RE::Actor* target = nullptr;
 				if (a->IsPlayerRef()) {
 					target = PlayerSwingTarget(pc);
@@ -1089,9 +1095,9 @@ namespace VPC::Dodge
 			visit(pc);
 			for (auto& h : lists->highActorHandles) {
 				auto ptr = h.get();
-				if (auto* a = ptr.get(); a && a->Is3DLoaded()) visit(a);
+				if (auto* a = ptr.get(); a && a != pc) visit(a);
 			}
-			g_lastAttackState = std::move(now);
+			g_drawing.swap(g_drawingNow);
 		}
 	}
 
@@ -1467,6 +1473,7 @@ namespace VPC::Dodge
 			req.isPlayer = actor->IsPlayerRef();
 			req.dodgeActive = true;
 			req.dodgeUseRoll = d.useRoll;
+			req.dodgePackClip = d.packClip;
 			req.dodgeDir8 = d.dir8;
 			req.dodgeElapsed = d.elapsed;
 			req.dodgeDuration = d.duration;
@@ -1515,8 +1522,9 @@ namespace VPC::Dodge
 		g_slideHeldLong = false;
 		g_afterDodge = {};
 		g_simClock = 0.0f;
+		g_drawing.clear();
+		g_scanPreloadsAt = 0.0f;
 		g_otherDodgeSince = -1.0f;
-		g_noClipsSince = -1.0f;
 	}
 
 	void OnGamePaused()
