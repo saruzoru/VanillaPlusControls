@@ -20,6 +20,8 @@ namespace VPC::PoseEngine
 		enum class MeleePhase : std::uint8_t { off, ready, draw, swing, hold };
 		MeleePhase meleePhase{ MeleePhase::off };
 		std::chrono::steady_clock::time_point poseTime{};
+		std::uint64_t gripChange{};
+		bool gripReady{}, gripRun{};
 		RE::FormID meleeWeapon{};
 		bool firstView{}, trackFeet{};
 		RE::NiPoint3 groundPosition{};

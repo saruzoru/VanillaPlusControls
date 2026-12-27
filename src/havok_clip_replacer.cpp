@@ -1279,6 +1279,12 @@ namespace VPC::ClipReplacer
 					relPath == "animations\\male\\mt_idle.hkx" ||
 					relPath == "animations\\female\\mt_idle.hkx" ||
 					relPath == "animations\\1hm_idle.hkx" ||
+					relPath == "animations\\2hm_idle.hkx" ||
+					relPath == "animations\\2hw_idle.hkx" ||
+					relPath == "animations\\2hw_walkarmblend.hkx" ||
+					relPath == "animations\\2hw_runarmblend.hkx" ||
+					relPath == "animations\\2hm_walkforward.hkx" ||
+					relPath == "animations\\2hm_runforward.hkx" ||
 					relPath == "animations\\1hm_walkforward.hkx" ||
 					relPath == "animations\\1hm_runforward.hkx" ||
 					relPath.ends_with("\\vpc-um\\drawn\\1hm_idle.hkx") ||

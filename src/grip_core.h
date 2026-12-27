@@ -79,16 +79,56 @@ namespace VPC::GripCore
 		pose[bone].t = Rot(Conj(p.q), Sub(want.t, p.t));
 	}
 
-	inline bool Apply(Bone* pose, const Rig& rig, const Arms& arms, const Want& want, Got& got)
+	struct Change
+	{
+		float main{}, support{}, fingers{}, lift{}, reach{};
+	};
+
+	inline Change ChangeAt(float progress, bool two)
+	{
+		const float u = two ? progress : 1.0f - progress;
+		const float lead = Smooth01(u / 0.82f);
+		const float follow = Smooth01((u - 0.09f) / 0.83f);
+		const float close = Smooth01((u - 0.58f) / 0.41f);
+		return { two ? lead : 1.0f - lead, two ? follow : 1.0f - follow, two ? close : 1.0f - close,
+			4.0f * lead * (1.0f - lead), 4.0f * follow * (1.0f - follow) };
+	}
+
+	inline void Arc(Bone* pose, const Rig& rig, const Arms& arms, const Change& phase, bool first)
+	{
+		if (!rig.parent || !arms.Valid(rig.n)) return;
+		for (int i = 0; i < 2; ++i) {
+			const float u = (i ? phase.lift : phase.reach) * (first ? 0.55f : 1.0f);
+			Xf hand{};
+			if (u < 0.001f || !Model(pose, rig, arms.hand[i], hand)) continue;
+			const V3 via = i ? V3{ -2.4f, -1.0f, 3.8f } : V3{ -3.2f, 3.5f, 1.2f };
+			const Q4 q = Mul(AxisAngle({ 0.0f, 1.0f, 0.0f }, (i ? -7.0f : 12.0f) * kDeg * u), hand.q);
+			Reach(pose, rig, arms.upper[i], arms.fore[i], arms.hand[i], Add(hand.t, Scale(via, u)), Norm(q));
+		}
+	}
+
+	inline bool WrongGrip(bool two, float apart, float off)
+	{
+		if (two) return off >= 16.0f || apart < -4.0f;
+		return off < 5.0f && ((apart >= 4.0f && apart <= 11.0f) || (apart >= 22.0f && apart <= 31.0f));
+	}
+
+	inline bool Measure(const Bone* pose, const Rig& rig, const Arms& arms, Got& got, Xf& weapon, Xf& left, Xf (&hand)[2])
 	{
 		if (!rig.parent || !arms.Valid(rig.n)) return false;
-		Xf weapon{}, left{}, hand[2]{};
 		if (!Model(pose, rig, arms.weapon, weapon) || !Model(pose, rig, arms.shield, left) || !Model(pose, rig, arms.hand[0], hand[0]) || !Model(pose, rig, arms.hand[1], hand[1])) return false;
-		const V3 axis = Rot(weapon.q, { 0.0f, 1.0f, 0.0f });
 
 		const V3 l = Rot(Conj(weapon.q), Sub(left.t, weapon.t)), r = Rot(Conj(weapon.q), Sub(hand[1].t, weapon.t));
 		got.apart = r.y - l.y;
 		got.off = std::sqrt(l.x * l.x + l.z * l.z);
+		return true;
+	}
+
+	inline bool Apply(Bone* pose, const Rig& rig, const Arms& arms, const Want& want, Got& got)
+	{
+		Xf weapon{}, left{}, hand[2]{};
+		if (!Measure(pose, rig, arms, got, weapon, left, hand)) return false;
+		const V3 axis = Rot(weapon.q, { 0.0f, 1.0f, 0.0f });
 		if (want.kind == Kind::kStaffLeft || want.kind == Kind::kStaffRight || want.kind == Kind::kStaffPair) {
 			const auto place = [&](Xf held, int bone, float grip) {
 				const auto d = Rot(held.q, { 0.0f, 1.0f, 0.0f });
@@ -119,7 +159,7 @@ namespace VPC::GripCore
 			}
 
 			Xf held = weapon;
-			held.t = Add(weapon.t, Scale(axis, r.y * want.hands - a));
+			held.t = Add(weapon.t, Scale(axis, Dot(axis, Sub(hand[1].t, weapon.t)) * want.hands - a));
 			got.shortBy = std::max(got.shortBy, Reach(pose, rig, arms.upper[1], arms.fore[1], arms.hand[1], Sub(hand[1].t, Scale(axis, a)), hand[1].q));
 			if (close > 0.01f) got.shortBy = std::max(got.shortBy, Reach(pose, rig, arms.upper[0], arms.fore[0], arms.hand[0], Add(hand[0].t, Scale(axis, close - a)), hand[0].q));
 			SetModelPlace(pose, rig, arms.weapon, held);

@@ -100,6 +100,7 @@ namespace VPC::Grip
 			bool timingClosed{};
 			bool on{ false };
 			bool melee{ false };
+			std::uint64_t motion{};
 			bool two{ false };
 			bool sawEquip{ false };
 			bool forced{ false };
@@ -107,6 +108,20 @@ namespace VPC::Grip
 			int right{ 0 }, left{ 0 };
 			int frames{ 0 }, outs{ 0 }, calm{ 0 };
 			float t{ 0.0f };
+
+			void SyncHandTypes(RE::PlayerCharacter* pc)
+			{
+				if (!motion || right < 1 || right > 6 || left < 0 || left > 6) return;
+				RE::BSTSmartPointer<RE::BSAnimationGraphManager> manager;
+				if (!pc->GetAnimationGraphManager(manager) || !manager) return;
+				for (auto& graph : manager->graphs) {
+					int r = -1, l = -1, state = -1;
+					if (!graph || !graph->GetGraphVariableInt("currentDefaultState", state) || (state != 1 && state != 10) ||
+						!graph->GetGraphVariableInt("iRightHandType", r) || !graph->GetGraphVariableInt("iLeftHandType", l)) continue;
+					if (r != right) Offsets::SetGraphVariableInt(graph.get(), "iRightHandType", right);
+					if (l != left) Offsets::SetGraphVariableInt(graph.get(), "iLeftHandType", left);
+				}
+			}
 
 			void QuickExit(RE::PlayerCharacter* pc)
 			{
@@ -828,6 +843,7 @@ namespace VPC::Grip
 				st->actorState2.weaponState = RE::WEAPON_STATE::kDrawn;
 			}
 			if (a_ok && st->GetWeaponState() == RE::WEAPON_STATE::kDrawn) {
+				if (s.melee) s.SyncHandTypes(a_pc);
 				if (s.right >= 0) SetGraphInts(a_pc, "iRightHandEquipped", s.right);
 				if (s.left >= 0) SetGraphInts(a_pc, "iLeftHandEquipped", s.left);
 			}
@@ -866,7 +882,10 @@ namespace VPC::Grip
 				s.sawEquip = true;
 				s.calm = 0;
 				if (types && s.outs < 40) {
-					if (s.melee) s.QuickExit(a_pc);
+					if (s.melee) {
+						s.SyncHandTypes(a_pc);
+						s.QuickExit(a_pc);
+					}
 
 					const bool moving = !s.outs && GraphInt(a_pc, "iSyncIdleLocomotion") > 0 &&
 						!a_pc->AsActorState()->IsSprinting() && !Offsets::InMidair(a_pc);
@@ -875,6 +894,7 @@ namespace VPC::Grip
 					a_pc->NotifyAnimationGraph(moving ? "Magic_Equip_OutMoving" : "Magic_Equip_Out");
 				}
 			} else if (types) {
+				if (s.melee && !s.calm) s.SyncHandTypes(a_pc);
 				++s.calm;
 				if (s.melee && s.sawEquip && state == 1 && !GraphBool(a_pc, "IsUnequipping")) {
 					EndSettle(a_pc, true);
@@ -1341,6 +1361,9 @@ namespace VPC::Grip
 			if (a_key.melee && g_settle.on && two != IsTwoHanded() && g_settle.hands == HeldForms(a_pc) &&
 				a_key.melee == MeleeWeapon(a_pc)) {
 				g_settle.melee = true;
+				static std::uint64_t sequence{};
+				if ((two ? g_settle.hands[0] : a_key.hands[0]) == a_key.melee)
+					g_settle.motion = ++sequence;
 				DualMounted::RebindGrip(a_key.hands, g_settle.hands, !IsTwoHanded() && g_settle.hands[1] == a_key.melee);
 			}
 			a_key.why = a_key.say = nullptr;
@@ -1436,6 +1459,13 @@ namespace VPC::Grip
 	}
 
 	bool IsTwoHanded() { return g_two.load(); }
+	std::uint64_t MeleeChange(const RE::PlayerCharacter* pc, bool drawn)
+	{
+		auto& s = g_settle;
+		if (s.motion && (!drawn || g_sheathe || s.two != g_two.load() || !GetConfig().gripSwitch || s.hands != HeldForms(pc)))
+			s.motion = 0;
+		return s.motion;
+	}
 	bool BeforeNextAttack()
 	{
 		return !g_sheathe && ((g_request.down && g_request.melee) || (g_settle.on && g_settle.melee));

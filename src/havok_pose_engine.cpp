@@ -10696,12 +10696,8 @@ namespace VPC::PoseEngine
 			}
 		}
 
-		void ApplyGrip(const RE::hkbContext& ctx, const ActorPoseRequest& req, const BoneMaskCache& masks, RE::hkQsTransform* pose, std::int32_t numBones)
+		GripCore::Arms GripArmIndices(const BoneMaskCache& masks)
 		{
-			const auto want = Grip::WantedPose(masks.isFirstPerson);
-			if (!want.on) return;
-			SkeletonInfo sk{};
-			if (!GetSkeletonInfo(ctx, numBones, sk) || !sk.parents) return;
 			GripCore::Arms arms{};
 			arms.hand[0] = masks.arm.lHand;
 			arms.fore[0] = masks.arm.lForearm;
@@ -10711,6 +10707,16 @@ namespace VPC::PoseEngine
 			arms.upper[1] = masks.rUpperArmIdx;
 			arms.shield = masks.heldIdx[0];
 			arms.weapon = masks.heldIdx[1];
+			return arms;
+		}
+
+		void CorrectGrip(const RE::hkbContext& ctx, const ActorPoseRequest& req, const BoneMaskCache& masks, RE::hkQsTransform* pose, std::int32_t numBones)
+		{
+			const auto want = Grip::WantedPose(masks.isFirstPerson);
+			if (!want.on) return;
+			SkeletonInfo sk{};
+			if (!GetSkeletonInfo(ctx, numBones, sk) || !sk.parents) return;
+			const auto arms = GripArmIndices(masks);
 			if (!arms.Valid(numBones)) return;
 			thread_local std::vector<StepCore::Bone> bones;
 			ReadBones(pose, numBones, bones);
@@ -10742,6 +10748,153 @@ namespace VPC::PoseEngine
 				t[0] = bones[i].t.x; t[1] = bones[i].t.y; t[2] = bones[i].t.z;
 			}
 			Grip::NotePose(got, masks.isFirstPerson);
+		}
+
+		struct GripFrames
+		{
+			std::mutex lock;
+			const RE::BShkbAnimationGraph* graph{};
+			std::chrono::steady_clock::time_point last{};
+			std::uint64_t change{};
+			float elapsed{}, blend{}, bad{}, good{};
+			bool movingHands{}, repair{};
+			std::vector<RE::hkQsTransform> shown, from, target;
+			std::vector<StepCore::Bone> bones;
+		};
+
+		bool GripTransform(RE::hkQsTransform tr, bool socket)
+		{
+			if (socket) tr.scale.quad = _mm_set1_ps(1.0f);
+			return IsValidPoseTransform(tr);
+		}
+
+		bool SampleReadyArms(const RE::hkbContext& ctx, const ActorPoseRequest& req, const BoneMaskCache& masks,
+			const GripCore::Arms& arms, const StepCore::Rig& rig, GripFrames& g, RE::hkQsTransform* pose, int n)
+		{
+			const char* path = req.rightHandType == 6 ? "Animations\\2HW_Idle.hkx" :
+				req.rightHandType == 5 ? "Animations\\2HM_Idle.hkx" : "Animations\\1HM_Idle.hkx";
+			if (req.isMoving) {
+				if (masks.isFirstPerson) return false;
+				if (req.rightHandType == 6) path = req.gripRun ? "Animations\\2HW_RunArmBlend.hkx" : "Animations\\2HW_WalkArmBlend.hkx";
+				else if (req.rightHandType == 5) path = req.gripRun ? "Animations\\2HM_RunForward.hkx" : "Animations\\2HM_WalkForward.hkx";
+				else path = req.gripRun ? "Animations\\1HM_RunForward.hkx" : "Animations\\1HM_WalkForward.hkx";
+			}
+			const auto* binding = ClipReplacer::FindLoadedAnimation(ctx, path);
+			if (!binding || !binding->animation || binding->blendHint.get() != RE::hkaAnimationBinding::BlendHint::kNormal ||
+				!(binding->animation->duration > 0.05f)) return false;
+			g.target.assign(pose, pose + n);
+			const float t = std::fmod(g.elapsed, binding->animation->duration);
+			if (!SampleBindingIntoPose(binding, t, 1.0f, &masks.armsOnly, g.target.data(), n)) return false;
+			for (int i = 1; i < n; ++i) {
+				if (!masks.armBones[i] && i != arms.weapon && i != arms.shield) continue;
+				if (!GripTransform(g.target[i], i == arms.weapon || i == arms.shield)) return false;
+			}
+			StepCore::Xf weapon{}, shield{}, hands[2]{};
+			GripCore::Got at{};
+			ReadBones(g.target.data(), n, g.bones);
+			if (!GripCore::Measure(g.bones.data(), rig, arms, at, weapon, shield, hands) ||
+				GripCore::WrongGrip(req.rightHandType >= 5, at.apart, at.off)) return false;
+			for (int i = 1; i < n; ++i) {
+				if (masks.armBones[i] || i == arms.weapon || i == arms.shield) pose[i].rotation = g.target[i].rotation;
+				if (i == arms.weapon || i == arms.shield) pose[i].translation = g.target[i].translation;
+			}
+			return true;
+		}
+
+		void ApplyGrip(const RE::hkbContext& ctx, const ActorPoseRequest& req, const BoneMaskCache& masks, RE::hkQsTransform* pose, int n)
+		{
+			static GripFrames views[2];
+			auto& g = views[masks.isFirstPerson ? 1 : 0];
+			std::lock_guard lock(g.lock);
+			const auto* graph = GetAnimGraph(ctx);
+			const float dt = std::chrono::duration<float>(req.poseTime - g.last).count();
+			const bool fresh = dt >= 0.0f && dt < 0.15f && g.graph == graph && std::ssize(g.shown) == n;
+			const bool start = req.gripChange && req.gripChange != g.change;
+			g.graph = graph;
+			g.last = req.poseTime;
+			g.change = req.gripChange;
+			if (!fresh || !req.gripReady || !g.change || start) {
+				g.elapsed = g.blend = g.bad = g.good = 0.0f;
+				g.movingHands = g.repair = false;
+				g.from.clear();
+			}
+			if (!req.gripReady) {
+				g.shown.clear();
+				CorrectGrip(ctx, req, masks, pose, n);
+				return;
+			}
+
+			const auto arms = GripArmIndices(masks);
+			SkeletonInfo sk{};
+			if (!g.change || !arms.Valid(n) || std::ssize(masks.armBones) < n || std::ssize(masks.armBonesL) < n ||
+				std::ssize(masks.leftFingers) < n || !GetSkeletonInfo(ctx, n, sk) || !sk.parents) {
+				CorrectGrip(ctx, req, masks, pose, n);
+				g.shown.assign(pose, pose + n);
+				return;
+			}
+			const bool two = req.rightHandType >= 5;
+			StepCore::Rig rig{};
+			rig.parent = sk.parents;
+			rig.n = n;
+			if (start && fresh) {
+				g.from = g.shown;
+				g.movingHands = true;
+			}
+			if (fresh) {
+				g.elapsed += dt;
+				g.blend += dt;
+			}
+
+			ReadBones(pose, n, g.bones);
+			GripCore::Got at{};
+			StepCore::Xf weapon{}, shield{}, hands[2]{};
+			const bool wrong = GripCore::Measure(g.bones.data(), rig, arms, at, weapon, shield, hands) &&
+				GripCore::WrongGrip(two, at.apart, at.off) &&
+				(!req.isMoving || (!masks.isFirstPerson && (!two || (at.apart < -10.0f && at.off > 28.0f))));
+			g.bad = wrong ? g.bad + (fresh ? dt : 0.0f) : 0.0f;
+			g.good = wrong ? 0.0f : g.good + (fresh ? dt : 0.0f);
+			const bool need = g.repair ? g.good < 0.045f : wrong && ((g.movingHands && !req.isMoving) || g.bad >= 0.10f);
+			const bool sampled = need && SampleReadyArms(ctx, req, masks, arms, rig, g, pose, n);
+			if (sampled != g.repair) {
+				g.repair = sampled;
+				if (fresh && !g.movingHands) {
+					g.from = g.shown;
+					g.blend = 0.0f;
+				}
+				if (GetConfig().logDiagnostics) logger::info("Grip: {} {} ready arms, type {}, separation {:.1f}, off axis {:.1f}",
+					masks.isFirstPerson ? "1P" : "3P", sampled ? "restoring" : "native", req.rightHandType, at.apart, at.off);
+			}
+
+			CorrectGrip(ctx, req, masks, pose, n);
+			if (!g.from.empty()) {
+				const float u = g.blend / (g.movingHands ? 0.30f : 0.12f);
+				if (u >= 1.0f) {
+					g.from.clear();
+					g.movingHands = false;
+				} else {
+					const auto phase = GripCore::ChangeAt(u, two);
+					for (int i = 1; i < n; ++i) {
+						const bool socket = i == arms.weapon || i == arms.shield;
+						if ((!masks.armBones[i] && !socket) || !GripTransform(g.from[i], socket) || !GripTransform(pose[i], socket)) continue;
+						const float w = !g.movingHands ? StepCore::Smooth01(u) : masks.leftFingers[i] ? phase.fingers :
+							(masks.armBonesL[i] || i == arms.shield) ? phase.support : phase.main;
+						pose[i].rotation = SlerpQuat(g.from[i].rotation, pose[i].rotation, w);
+						if (socket) for (int k = 0; k < 3; ++k) {
+							auto& t = pose[i].translation.quad.m128_f32[k];
+							t = std::lerp(g.from[i].translation.quad.m128_f32[k], t, w);
+						}
+					}
+					if (g.movingHands) {
+						ReadBones(pose, n, g.bones);
+						GripCore::Arc(g.bones.data(), rig, arms, phase, masks.isFirstPerson);
+						for (int i : { arms.upper[0], arms.fore[0], arms.hand[0], arms.upper[1], arms.fore[1], arms.hand[1] }) {
+							const auto& q = g.bones[i].q;
+							pose[i].rotation.vec.quad = _mm_setr_ps(q.x, q.y, q.z, q.w);
+						}
+					}
+				}
+			}
+			g.shown.assign(pose, pose + n);
 		}
 
 		void ApplyBeastAir(const RE::hkbContext& ctx, const BoneMaskCache& masks, RE::hkQsTransform* pose, std::int32_t numBones)
@@ -12664,6 +12817,15 @@ namespace VPC::PoseEngine
 		}
 
 		req.poseTime = std::chrono::steady_clock::now();
+		const bool drawnForGrip = st && (st->GetWeaponState() == RE::WEAPON_STATE::kDrawn || Grip::DrawingMelee(st->GetWeaponState()));
+		req.gripChange = Grip::MeleeChange(pc, drawnForGrip);
+		req.gripRun = st && req.isMoving && st->IsRunning();
+		req.gripReady = cfg.gripSwitch && cfg.twoHandGrip && drawnForGrip && !REL::Module::IsVR() && req.playableRace &&
+			!req.poseTaken && (!req.poseBusy || Grip::DrawingMelee(st->GetWeaponState())) && !st->IsStaggered() &&
+			!req.isMounted && !req.isSwimming && !req.dodgeActive && !req.isInAir && !req.inJumpState && !DualMounted::IsReleasingHold() &&
+			!req.isAttacking && !req.isBlocking && !req.guardHeld && !req.castShows && !req.isSprinting && !st->IsSneaking() &&
+			((req.rightHandType >= 1 && req.rightHandType <= 4 && req.leftHandType == 0) ||
+				((req.rightHandType == 5 || req.rightHandType == 6) && (req.leftHandType == 0 || req.leftHandType == req.rightHandType)));
 		req.meleePhase = ActorPoseRequest::MeleePhase::off;
 		req.meleeWeapon = 0;
 		req.firstView = req.trackFeet = false;
