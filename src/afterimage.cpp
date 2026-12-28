@@ -4,6 +4,7 @@
 #include "afterimage.h"
 
 #include "config.h"
+#include "strand_fade.h"
 #include "player_step.h"
 
 namespace VPC::Afterimage
@@ -20,10 +21,15 @@ namespace VPC::Afterimage
 		constexpr float kSpread = 0.6f;
 		constexpr int kKeepFrames = 120;
 
-		struct Copy
+		struct Pair
 		{
 			RE::NiPointer<RE::BSFadeNode> root;
 			RE::NiPointer<RE::BSFadeNode> light;
+		};
+		struct Copy : Pair
+		{
+			Pair hair;
+			float layers{ 1.0f };
 			RE::NiPointer<RE::NiNode> parent;
 			float age{ 0.0f };
 			float drawn{ 0.0f };
@@ -31,8 +37,7 @@ namespace VPC::Afterimage
 		};
 		struct Gone
 		{
-			RE::NiPointer<RE::BSFadeNode> root;
-			RE::NiPointer<RE::BSFadeNode> light;
+			Pair body, hair;
 			int frames{ 0 };
 		};
 		struct Trail
@@ -45,6 +50,8 @@ namespace VPC::Afterimage
 			float way{ 0.0f };
 			float cost{ 0.0f };
 			int refused{ 0 };
+			unsigned fitted{}, skipped{}, head{}, armour{};
+			float layers{ 1.0f };
 
 			int made{ 0 }, shapes{ 0 }, bones{ 0 };
 			std::uint32_t verts{ 0 };
@@ -192,7 +199,7 @@ namespace VPC::Afterimage
 			return t && t->rendererTexture ? t : nullptr;
 		}
 
-		bool TurnPlain(RE::BSShaderProperty* prop, bool cut, const RE::NiColor& colour)
+		bool TurnPlain(RE::BSShaderProperty* prop, bool cut, const RE::NiColor& colour, bool strand)
 		{
 			auto* p = netimmerse_cast<RE::BSLightingShaderProperty*>(prop);
 			auto* state = RE::BSGraphics::State::GetSingleton();
@@ -203,7 +210,7 @@ namespace VPC::Afterimage
 			using Shader = RE::BSShaderProperty::EShaderPropertyFlag;
 			auto* dark = DarkTexture();
 
-			const auto glow = [&](float c) { return cut ? 80.0f * c * c * c * c : dark ? c / kDark : c; };
+			const auto glow = [&](float c) { return strand ? 2.0f * c * c : cut ? 80.0f * c * c * c * c : dark ? c / kDark : c; };
 			const RE::NiColor lit{ glow(colour.red), glow(colour.green), glow(colour.blue) };
 			if (p->flags.all(Shader::kOwnEmit) && p->emissiveColor) {
 				*p->emissiveColor = lit;
@@ -220,7 +227,7 @@ namespace VPC::Afterimage
 			auto* made = RE::BSLightingShaderMaterialBase::CreateMaterial<RE::BSLightingShaderMaterial>();
 			if (!made) return false;
 			made->CopyBaseMembers(worn);
-			if (!cut || !made->diffuseTexture) {
+			if ((!cut && !strand) || !made->diffuseTexture) {
 				if (dark) {
 					made->diffuseTexture = RE::NiPointer<RE::NiSourceTexture>(dark);
 				} else {
@@ -276,6 +283,66 @@ namespace VPC::Afterimage
 				return;
 			}
 			for (auto& c : children) Collect(c.get(), out, depth + 1);
+		}
+
+		struct Pose
+		{
+			RE::NiPointer<RE::BSDynamicTriShape> source;
+			const void* buffer{};
+			std::vector<std::byte> data;
+
+			bool Put(RE::BSGeometry* copy) const
+			{
+				auto* target = copy->AsDynamicTriShape();
+				if (!target || target == source.get()) return false;
+				auto& dst = target->GetDynamicTrishapeRuntimeData();
+				RE::BSSpinLockGuard guard(dst.lock);
+				if (!dst.dynamicData || dst.dynamicData == buffer || dst.dataSize < data.size() ||
+					target->GetTrishapeRuntimeData().vertexCount * 16u != data.size()) return false;
+				std::memcpy(dst.dynamicData, data.data(), data.size());
+				return true;
+			}
+		};
+
+		struct Poses
+		{
+			std::uint32_t token{};
+			std::vector<Pose> list;
+		};
+		Poses& Latest()
+		{
+			static auto* p = new Poses();
+			return *p;
+		}
+
+		bool DenseHair(RE::BSGeometry* g)
+		{
+			static const bool installed = ::GetModuleHandleW(L"HairStrands.dll") != nullptr;
+			auto* shape = installed ? g->AsDynamicTriShape() : nullptr;
+			if (!shape || shape->GetTrishapeRuntimeData().vertexCount < 8192) return false;
+			const auto* prop = g->GetGeometryRuntimeData().shaderProperty.get();
+			if (prop && prop->flags.any(RE::BSShaderProperty::EShaderPropertyFlag::kHairTint)) return true;
+			const auto* name = g->name.c_str();
+			if (name) for (auto* p = name; *p; ++p) if (_strnicmp(p, "hair", 4) == 0) return true;
+			return false;
+		}
+
+		void CountWorn(Trail& t, RE::BSGeometry* g)
+		{
+			const auto& biped = RE::PlayerCharacter::GetSingleton()->GetBiped(false);
+			if (!biped) return;
+			using Slot = RE::BIPED_OBJECT;
+			for (auto slot : { Slot::kHead, Slot::kHair, Slot::kLongHair, Slot::kCirclet, Slot::kBody }) {
+				const auto& part = biped->objects[slot];
+				if (!part.item || !part.partClone) continue;
+				RE::NiAVObject* o = g;
+				for (int depth = 0; o && depth <= 64; ++depth, o = o->parent) {
+					if (o != part.partClone.get()) continue;
+					if (slot == Slot::kBody) ++t.armour;
+					else ++t.head;
+					return;
+				}
+			}
 		}
 
 		void StripSmp(RE::NiAVObject* o)
@@ -341,7 +408,7 @@ namespace VPC::Afterimage
 				return skin;
 			}
 
-			bool Add(RE::BSGeometry* from)
+			bool Add(RE::BSGeometry* from, const Pose* pose)
 			{
 				auto& of = from->GetGeometryRuntimeData();
 				RE::NiPointer<RE::NiSkinInstance> skin;
@@ -349,17 +416,17 @@ namespace VPC::Afterimage
 					skin = Skin(of.skinInstance.get());
 					if (!skin) return false;
 				}
-				if (!Mesh(from, skin, false)) return false;
-				if (_light) Mesh(from, skin, true);
+				if (!Mesh(from, skin, false, pose)) return false;
+				if (_light) Mesh(from, skin, true, pose);
 				return true;
 			}
 
-			bool Mesh(RE::BSGeometry* from, const RE::NiPointer<RE::NiSkinInstance>& skin, bool white)
+			bool Mesh(RE::BSGeometry* from, const RE::NiPointer<RE::NiSkinInstance>& skin, bool white, const Pose* pose)
 			{
 				auto& of = from->GetGeometryRuntimeData();
 				RE::NiPointer<RE::NiObject> object(from->Clone());
 				auto* g = object ? object->AsGeometry() : nullptr;
-				if (!g || g == from) return false;
+				if (!g || g == from || (pose && !pose->Put(g))) return false;
 				auto& to = g->GetGeometryRuntimeData();
 				if (skin) to.skinInstance = skin;
 				if (!to.shaderProperty || to.shaderProperty == of.shaderProperty) {
@@ -374,7 +441,7 @@ namespace VPC::Afterimage
 				if (!_blending) return false;
 				if (white) {
 					const auto* worn = of.alphaProperty.get();
-					if (!TurnPlain(prop, worn && (worn->GetAlphaBlending() || worn->GetAlphaTesting()), _colour)) return false;
+					if (!TurnPlain(prop, worn && (worn->GetAlphaBlending() || worn->GetAlphaTesting()), _colour, pose != nullptr)) return false;
 				}
 				to.alphaProperty = _blending;
 				prop->effectData.reset();
@@ -411,13 +478,11 @@ namespace VPC::Afterimage
 			std::vector<RE::BSShaderProperty*> _props, _lights;
 		};
 
-		bool Make(Trail& t, RE::NiAVObject* body, float share, const RE::NiPoint3& back)
+		bool MakeGroup(Trail& t, RE::NiAVObject* body, const RE::NiPoint3& back, Pair& pair,
+			const std::vector<RE::BSGeometry*>& meshes, bool hair)
 		{
 			auto* parent = body->parent;
 			if (!parent) return false;
-			const auto from = std::chrono::steady_clock::now();
-			std::vector<RE::BSGeometry*> meshes;
-			Collect(body, meshes);
 			if (meshes.empty()) return false;
 			RE::NiPointer<RE::BSFadeNode> root(MakeFadeNode(body->AsFadeNode()));
 			if (!root) return false;
@@ -435,7 +500,20 @@ namespace VPC::Afterimage
 			Maker make(root.get(), light.get());
 			std::uint32_t verts = 0;
 			for (auto* g : meshes) {
-				if (!make.Add(g)) continue;
+				const Pose* pose = nullptr;
+				if (hair) {
+					const auto& poses = Latest();
+					if (poses.token == t.token) {
+						for (const auto& p : poses.list) if (p.source.get() == g) { pose = &p; break; }
+					}
+					if (!pose) { ++t.skipped; continue; }
+				}
+				if (!make.Add(g, pose)) {
+					if (hair) ++t.skipped;
+					continue;
+				}
+				if (hair) ++t.fitted;
+				else if (GetConfig().logDiagnostics) CountWorn(t, g);
 				if (auto* tri = g->AsTriShape()) verts += tri->GetTrishapeRuntimeData().vertexCount;
 			}
 			if (make.Shapes() == 0) return false;
@@ -454,19 +532,38 @@ namespace VPC::Afterimage
 				light->Update(ud);
 			}
 			make.Own();
+			pair.root = root;
+			if (make.Lit() > 0) pair.light = light;
+			t.shapes += static_cast<int>(make.Shapes() + make.Lit());
+			t.lit += static_cast<int>(make.Lit());
+			t.colour = make.Colour();
+			t.tint = make.Tint();
+			t.bones += static_cast<int>(make.Nodes());
+			t.verts += verts;
+			if (hair) t.layers = StrandLayers(verts);
+			return true;
+		}
+
+		bool Make(Trail& t, RE::NiAVObject* body, float share, const RE::NiPoint3& back)
+		{
+			const auto from = std::chrono::steady_clock::now();
+			std::vector<RE::BSGeometry*> meshes, hair;
+			Collect(body, meshes);
+			std::erase_if(meshes, [&](auto* g) {
+				if (!DenseHair(g)) return false;
+				hair.push_back(g);
+				return true;
+			});
 			Copy c;
-			c.root = root;
-			if (make.Lit() > 0) c.light = light;
-			c.parent = RE::NiPointer<RE::NiNode>(parent);
+			t.shapes = t.lit = t.bones = 0;
+			t.verts = 0;
+			t.layers = 1.0f;
+			if (!MakeGroup(t, body, back, c, meshes, false)) return false;
+			if (MakeGroup(t, body, back, c.hair, hair, true)) c.layers = t.layers;
+			c.parent = RE::NiPointer<RE::NiNode>(body->parent);
 			c.share = share;
 			t.copies.push_back(std::move(c));
 			++t.made;
-			t.shapes = static_cast<int>(make.Shapes() + make.Lit());
-			t.lit = static_cast<int>(make.Lit());
-			t.colour = make.Colour();
-			t.tint = make.Tint();
-			t.bones = static_cast<int>(make.Nodes());
-			t.verts = verts;
 			const float ms = std::chrono::duration<float, std::milli>(std::chrono::steady_clock::now() - from).count();
 			t.cost = t.cost > 0.0f ? std::lerp(t.cost, ms, 0.2f) : ms;
 			t.slowest = std::max(t.slowest, ms);
@@ -475,9 +572,11 @@ namespace VPC::Afterimage
 
 		void TakeAway(Trail& t, Copy& c)
 		{
-			if (c.light && c.light->parent) c.light->parent->DetachChild(c.light.get());
-			if (c.root && c.root->parent) c.root->parent->DetachChild(c.root.get());
-			t.gone.push_back({ c.root, c.light, 0 });
+			for (auto* p : { &c.hair, static_cast<Pair*>(&c) }) {
+				if (p->light && p->light->parent) p->light->parent->DetachChild(p->light.get());
+				if (p->root && p->root->parent) p->root->parent->DetachChild(p->root.get());
+			}
+			t.gone.push_back({ { c.root, c.light }, c.hair, 0 });
 		}
 
 		void LogTrail(Trail& t)
@@ -486,10 +585,45 @@ namespace VPC::Afterimage
 				logger::info("Afterimage: {} copies, each {} meshes ({} of them plain), {} vertices, {} bones; the slowest took {:.2f} ms; strength {:.2f}, brightness {:.2f}, color override {:.2f} at {:.0f}, blur {:.2f}, one copy drawn at up to {:.3f}, its plain part at up to {:.3f} in {:.2f} {:.2f} {:.2f} (the scene's tint {:.2f}, texture {})", t.made, t.shapes, t.lit, t.verts, t.bones, t.slowest,
 					GetConfig().dodgeAfterimageStrength, Brightness(), Override(), GetConfig().dodgeAfterimageHue, GetConfig().dodgeAfterimageBlur, t.strongest, t.brightest, t.colour.red, t.colour.green, t.colour.blue, t.tint,
 					t.lit > 0 && DarkTexture() != nullptr);
+				logger::info("Afterimage trail totals: {} posed hair meshes, {} skipped, {:.1f} estimated layers per copy, {} headgear meshes, {} body slot meshes",
+					t.fitted, t.skipped, t.layers, t.head, t.armour);
 			}
+			t.fitted = t.skipped = t.head = t.armour = 0;
 			t.made = 0;
 			t.slowest = t.strongest = t.brightest = 0.0f;
 		}
+	}
+
+	void CaptureHair(RE::PlayerCharacter* pc)
+	{
+		static const bool installed = ::GetModuleHandleW(L"HairStrands.dll") != nullptr;
+		if (!installed) return;
+		auto& poses = Latest();
+		const auto& cfg = GetConfig();
+		float when{};
+		if (!cfg.enabled || !cfg.dodgeAfterimage || !PlayerStep::Running(poses.token, when) || when > kTill) {
+			poses.list.clear();
+			return;
+		}
+		std::vector<RE::BSGeometry*> meshes;
+		Collect(pc->Get3D(false), meshes);
+		std::size_t used = 0;
+		for (auto* g : meshes) {
+			if (!DenseHair(g)) continue;
+			auto* s = g->AsDynamicTriShape();
+			const auto bytes = s->GetTrishapeRuntimeData().vertexCount * 16u;
+			if (used == poses.list.size()) poses.list.emplace_back();
+			auto& pose = poses.list[used];
+			pose.data.resize(bytes);
+			pose.source = RE::NiPointer<RE::BSDynamicTriShape>(s);
+			auto& src = s->GetDynamicTrishapeRuntimeData();
+			RE::BSSpinLockGuard guard(src.lock);
+			if (!src.dynamicData || src.dataSize < bytes) continue;
+			pose.buffer = src.dynamicData;
+			std::memcpy(pose.data.data(), src.dynamicData, bytes);
+			++used;
+		}
+		poses.list.resize(used);
 	}
 
 	void Update(float dt)
@@ -497,8 +631,10 @@ namespace VPC::Afterimage
 		auto& t = Get();
 		std::erase_if(t.gone, [](Gone& g) {
 			if (++g.frames <= kKeepFrames) return false;
-			g.light.reset();
-			g.root.reset();
+			g.hair.light.reset();
+			g.hair.root.reset();
+			g.body.light.reset();
+			g.body.root.reset();
 			return true;
 		});
 
@@ -574,8 +710,13 @@ namespace VPC::Afterimage
 			c.drawn = 1.0f - std::pow(1.0f - whole, c.share);
 
 			const float plain = c.light ? Plain() : 0.0f;
-			SetFade(c.root.get(), c.drawn * (1.0f - plain) / std::max(0.01f, 1.0f - c.drawn * plain));
+			const float base = c.drawn * (1.0f - plain) / std::max(0.01f, 1.0f - c.drawn * plain);
+			SetFade(c.root.get(), base);
 			if (c.light) SetFade(c.light.get(), c.drawn * plain);
+			if (c.hair.root) {
+				SetFade(c.hair.root.get(), StrandAlpha(c.hair.light ? base : c.drawn, c.layers));
+				if (c.hair.light) SetFade(c.hair.light.get(), StrandAlpha(c.drawn * plain, c.layers));
+			}
 		}
 		std::erase_if(t.copies, [](const Copy& c) { return c.age >= kFade; });
 		if (t.copies.empty()) LogTrail(t);
@@ -583,6 +724,7 @@ namespace VPC::Afterimage
 
 	void Reset()
 	{
+		Latest().list.clear();
 		auto& t = Get();
 		for (auto& c : t.copies) TakeAway(t, c);
 		t.copies.clear();

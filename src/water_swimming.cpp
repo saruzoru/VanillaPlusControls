@@ -2,6 +2,7 @@
 // Copyright (C) 2026 Saruzoru
 
 #include "water_swimming.h"
+#include "afterimage.h"
 #include "human_body.h"
 
 #include "blocking_combat.h"
@@ -1477,6 +1478,7 @@ namespace VPC::Water
 			g_origPlayerUpdateLate(pc, a_delta);
 			--t_lateDepth;
 			if (t_lateDepth == 0 && pc && pc == RE::PlayerCharacter::GetSingleton()) {
+				Afterimage::CaptureHair(pc);
 				ApplyLateVertical(pc, a_delta);
 			}
 		}
@@ -1487,6 +1489,7 @@ namespace VPC::Water
 			g_origPlayerUpdateLate2(pc, a_delta);
 			--t_lateDepth;
 			if (t_lateDepth == 0 && pc && pc == RE::PlayerCharacter::GetSingleton()) {
+				Afterimage::CaptureHair(pc);
 				ApplyLateVertical(pc, a_delta);
 			}
 		}

@@ -6,6 +6,7 @@
 
 namespace VPC::Afterimage
 {
+	void CaptureHair(RE::PlayerCharacter* pc);
 	void Update(float dt);
 	void Reset();
 }
