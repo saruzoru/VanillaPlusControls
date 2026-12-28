@@ -50,7 +50,7 @@ namespace VPC::Afterimage
 			float way{ 0.0f };
 			float cost{ 0.0f };
 			int refused{ 0 };
-			unsigned fitted{}, skipped{}, head{}, armour{};
+			unsigned fitted{}, skipped{}, covered{}, head{}, armour{};
 			float layers{ 1.0f };
 
 			int made{ 0 }, shapes{ 0 }, bones{ 0 };
@@ -327,21 +327,65 @@ namespace VPC::Afterimage
 			return false;
 		}
 
-		void CountWorn(Trail& t, RE::BSGeometry* g)
+		enum class Worn { None, Body, Circlet, Cover };
+
+		Worn WornPart(const RE::BipedAnim* biped, RE::BSGeometry* g)
 		{
-			const auto& biped = RE::PlayerCharacter::GetSingleton()->GetBiped(false);
-			if (!biped) return;
+			if (!biped) return Worn::None;
 			using Slot = RE::BIPED_OBJECT;
+			using Mask = RE::BGSBipedObjectForm::BipedObjectSlot;
 			for (auto slot : { Slot::kHead, Slot::kHair, Slot::kLongHair, Slot::kCirclet, Slot::kBody }) {
 				const auto& part = biped->objects[slot];
 				if (!part.item || !part.partClone) continue;
 				RE::NiAVObject* o = g;
 				for (int depth = 0; o && depth <= 64; ++depth, o = o->parent) {
 					if (o != part.partClone.get()) continue;
-					if (slot == Slot::kBody) ++t.armour;
-					else ++t.head;
-					return;
+					if (slot == Slot::kHead || slot == Slot::kHair || slot == Slot::kLongHair) return Worn::Cover;
+					const auto covers = [](auto* form) {
+						return form && form->GetSlotMask().any(Mask::kHead, Mask::kHair, Mask::kLongHair);
+					};
+					if (covers(part.addon) || covers(part.item->As<RE::TESObjectARMO>())) return Worn::Cover;
+					return slot == Slot::kBody ? Worn::Body : Worn::Circlet;
 				}
+			}
+			return Worn::None;
+		}
+
+		bool Scalp(RE::BSGeometry* g)
+		{
+			const auto* name = g->name.c_str();
+			if (name) {
+				for (const auto* p = name; *p; ++p) {
+					if (_strnicmp(p, "beard", 5) == 0 || _strnicmp(p, "brow", 4) == 0 ||
+						_strnicmp(p, "facial", 6) == 0 || _strnicmp(p, "lash", 4) == 0 ||
+						_strnicmp(p, "moustache", 9) == 0 || _strnicmp(p, "mustache", 8) == 0) return false;
+				}
+				for (const auto* p = name; *p; ++p) if (_strnicmp(p, "hair", 4) == 0) return true;
+			}
+			return DenseHair(g);
+		}
+
+		template <class Add>
+		void CopyBody(Trail& t, const RE::BipedAnim* biped, const std::vector<RE::BSGeometry*>& meshes,
+			std::vector<RE::BSGeometry*>& hair, Add add)
+		{
+			bool covered = false;
+			std::vector<RE::BSGeometry*> scalp;
+			for (auto* g : meshes) {
+				const auto part = WornPart(biped, g);
+				if (part == Worn::None && Scalp(g)) {
+					scalp.push_back(g);
+					continue;
+				}
+				if (!add(g)) continue;
+				if (part == Worn::Cover) covered = true;
+				if (part == Worn::Cover || part == Worn::Circlet) ++t.head;
+				if (part == Worn::Body) ++t.armour;
+			}
+			for (auto* g : scalp) {
+				if (covered) ++t.covered;
+				else if (DenseHair(g)) hair.push_back(g);
+				else add(g);
 			}
 		}
 
@@ -479,7 +523,7 @@ namespace VPC::Afterimage
 		};
 
 		bool MakeGroup(Trail& t, RE::NiAVObject* body, const RE::NiPoint3& back, Pair& pair,
-			const std::vector<RE::BSGeometry*>& meshes, bool hair)
+			const std::vector<RE::BSGeometry*>& meshes, std::vector<RE::BSGeometry*>* pendingHair)
 		{
 			auto* parent = body->parent;
 			if (!parent) return false;
@@ -499,22 +543,24 @@ namespace VPC::Afterimage
 			}
 			Maker make(root.get(), light.get());
 			std::uint32_t verts = 0;
-			for (auto* g : meshes) {
-				const Pose* pose = nullptr;
-				if (hair) {
-					const auto& poses = Latest();
+			const auto add = [&](RE::BSGeometry* g, const Pose* pose) {
+				if (!make.Add(g, pose)) return false;
+				if (auto* tri = g->AsTriShape()) verts += tri->GetTrishapeRuntimeData().vertexCount;
+				return true;
+			};
+			if (pendingHair) {
+				const auto& biped = RE::PlayerCharacter::GetSingleton()->GetBiped(false);
+				CopyBody(t, biped.get(), meshes, *pendingHair, [&](auto* g) { return add(g, nullptr); });
+			} else {
+				const auto& poses = Latest();
+				for (auto* g : meshes) {
+					const Pose* pose = nullptr;
 					if (poses.token == t.token) {
 						for (const auto& p : poses.list) if (p.source.get() == g) { pose = &p; break; }
 					}
-					if (!pose) { ++t.skipped; continue; }
+					if (pose && add(g, pose)) ++t.fitted;
+					else ++t.skipped;
 				}
-				if (!make.Add(g, pose)) {
-					if (hair) ++t.skipped;
-					continue;
-				}
-				if (hair) ++t.fitted;
-				else if (GetConfig().logDiagnostics) CountWorn(t, g);
-				if (auto* tri = g->AsTriShape()) verts += tri->GetTrishapeRuntimeData().vertexCount;
 			}
 			if (make.Shapes() == 0) return false;
 			SetFade(root.get(), 0.0f);
@@ -540,7 +586,7 @@ namespace VPC::Afterimage
 			t.tint = make.Tint();
 			t.bones += static_cast<int>(make.Nodes());
 			t.verts += verts;
-			if (hair) t.layers = StrandLayers(verts);
+			if (!pendingHair) t.layers = StrandLayers(verts);
 			return true;
 		}
 
@@ -549,17 +595,12 @@ namespace VPC::Afterimage
 			const auto from = std::chrono::steady_clock::now();
 			std::vector<RE::BSGeometry*> meshes, hair;
 			Collect(body, meshes);
-			std::erase_if(meshes, [&](auto* g) {
-				if (!DenseHair(g)) return false;
-				hair.push_back(g);
-				return true;
-			});
 			Copy c;
 			t.shapes = t.lit = t.bones = 0;
 			t.verts = 0;
 			t.layers = 1.0f;
-			if (!MakeGroup(t, body, back, c, meshes, false)) return false;
-			if (MakeGroup(t, body, back, c.hair, hair, true)) c.layers = t.layers;
+			if (!MakeGroup(t, body, back, c, meshes, &hair)) return false;
+			if (MakeGroup(t, body, back, c.hair, hair, nullptr)) c.layers = t.layers;
 			c.parent = RE::NiPointer<RE::NiNode>(body->parent);
 			c.share = share;
 			t.copies.push_back(std::move(c));
@@ -585,10 +626,10 @@ namespace VPC::Afterimage
 				logger::info("Afterimage: {} copies, each {} meshes ({} of them plain), {} vertices, {} bones; the slowest took {:.2f} ms; strength {:.2f}, brightness {:.2f}, color override {:.2f} at {:.0f}, blur {:.2f}, one copy drawn at up to {:.3f}, its plain part at up to {:.3f} in {:.2f} {:.2f} {:.2f} (the scene's tint {:.2f}, texture {})", t.made, t.shapes, t.lit, t.verts, t.bones, t.slowest,
 					GetConfig().dodgeAfterimageStrength, Brightness(), Override(), GetConfig().dodgeAfterimageHue, GetConfig().dodgeAfterimageBlur, t.strongest, t.brightest, t.colour.red, t.colour.green, t.colour.blue, t.tint,
 					t.lit > 0 && DarkTexture() != nullptr);
-				logger::info("Afterimage trail totals: {} posed hair meshes, {} skipped, {:.1f} estimated layers per copy, {} headgear meshes, {} body slot meshes",
-					t.fitted, t.skipped, t.layers, t.head, t.armour);
+				logger::info("Afterimage trail totals: {} posed hair meshes, {} omitted under headgear, {} skipped, {:.1f} estimated layers per copy, {} headgear meshes, {} body slot meshes",
+					t.fitted, t.covered, t.skipped, t.layers, t.head, t.armour);
 			}
-			t.fitted = t.skipped = t.head = t.armour = 0;
+			t.fitted = t.covered = t.skipped = t.head = t.armour = 0;
 			t.made = 0;
 			t.slowest = t.strongest = t.brightest = 0.0f;
 		}
