@@ -33,6 +33,7 @@ namespace VPC::Movement
 		}
 
 		std::chrono::steady_clock::time_point g_walkLeftAt{};
+		std::optional<RE::WEAPON_STATE> g_previousWeaponState;
 		bool SprintControlsFree(RE::PlayerCharacter* pc)
 		{
 			if (std::chrono::steady_clock::now() - g_walkLeftAt < std::chrono::milliseconds(180)) return false;
@@ -1001,6 +1002,32 @@ namespace VPC::Movement
 		}
 	}
 
+	void UpdateRunOnDraw(RE::PlayerCharacter* pc)
+	{
+		const auto& cfg = GetConfig();
+		const auto* state = pc ? pc->AsActorState() : nullptr;
+		if (!cfg.enabled || !cfg.runOnDraw || !state) {
+			g_previousWeaponState.reset();
+			return;
+		}
+
+		using W = RE::WEAPON_STATE;
+		const auto now = state->GetWeaponState();
+		const auto before = std::exchange(g_previousWeaponState, now);
+		if (!before || (now != W::kDrawing && now != W::kDrawn)) return;
+		if (*before != W::kSheathed && *before != W::kWantToDraw &&
+			!(*before == W::kSheathing && now == W::kDrawing)) return;
+
+		auto* controls = RE::PlayerControls::GetSingleton();
+		if (!controls || controls->data.running) return;
+
+		if (const auto* run = reinterpret_cast<const RE::HeldStateHandler*>(controls->runHandler); run && run->heldStateActive) return;
+		const auto* map = RE::ControlMap::GetSingleton();
+		if (!map || !map->IsMovementControlsEnabled() || TDMBuiltin::IsPlayerAIControlled(pc) || pc->IsInKillMove() || pc->IsDead()) return;
+		controls->data.running = true;
+		if (cfg.logDiagnostics) logger::info("Run on draw: switched from walk to run");
+	}
+
 	void Update(float dt)
 	{
 		const auto& cfg = GetConfig();
@@ -1325,6 +1352,7 @@ namespace VPC::Movement
 
 	void ResetState()
 	{
+		g_previousWeaponState.reset();
 		AirJump::Reset();
 		g_wasInAir = false;
 		g_sprintTap.waits = false;

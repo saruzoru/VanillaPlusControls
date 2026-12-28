@@ -113,6 +113,7 @@ namespace
 		VPC::CustomKeys::Update(RE::PlayerCharacter::GetSingleton());
 		VPC::DualMounted::UpdateHold(dt);
 		VPC::Grip::Update(dt);
+		VPC::Movement::UpdateRunOnDraw(RE::PlayerCharacter::GetSingleton());
 		if (!VPC::GetConfig().enabled) {
 			VPC::Water::ResetDepthInput();
 			VPC::MountedCasting::Stop();
@@ -283,7 +284,7 @@ namespace
 }
 
 SKSEPluginInfo(
-    .Version = {2, 3, 3, 0},
+    .Version = {2, 3, 4, 0},
     .Name = "VanillaPlusControls",
     .Author = "Saruzoru",
     .StructCompatibility = SKSE::StructCompatibility::Independent,
@@ -296,7 +297,7 @@ SKSEPluginLoad(const SKSE::LoadInterface* skse)
 	InitLogging();
 	::_set_purecall_handler(&PurecallHandler);
 
-	logger::info("VanillaPlusControls 2.3.3 loading (CommonLibSSE-NG)");
+	logger::info("VanillaPlusControls 2.3.4 loading (CommonLibSSE-NG)");
 	VPC::LoadConfig();
 	if (VPC::GetConfig().logDiagnostics) spdlog::default_logger()->flush_on(spdlog::level::info);
 	VPC::PackOrder::Latch();

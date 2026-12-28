@@ -255,6 +255,7 @@ namespace VPC::Settings
 
         VPC_FIELD("SprintAndMovement", "bClassicSprinting", kBool, classicSprinting, 0, 1, Sprinting, "Hold to sprint", "Release Sprint to stop sprinting.", Number),
         VPC_FIELD("SprintAndMovement", "bSprintEndsWalk", kBool, sprintEndsWalk, 0, 1, Sprinting, "Sprint ends walking", "Pressing Sprint while walking switches back to running.", Number),
+        VPC_FIELD("SprintAndMovement", "bRunOnDraw", kBool, runOnDraw, 0, 1, Sprinting, "Run on draw", "Switch from walk to run when you draw a weapon, ready a spell or raise your fists.", Number),
         VPC_FIELD("SprintAndMovement", "fSprintStaminaFloor", kFloat, sprintStaminaFloor, 0.0f, 100.0f, Sprinting, "Free sprint below", "Sprinting stops using stamina once it is down to this share of your maximum. 0 = off.", Percent),
         VPC_FIELD("SprintAndMovement", "fHoldSprintJumpAirSpeedMult", kFloat, holdSprintJumpAirSpeedMult, 1.0f, 1.6f, AirSpeed, "Holding an attack", "Minimum air speed when jumping from a sprint with a power attack ready.", Multiplier),
         VPC_FIELD("SprintAndMovement", "fSprintJumpAirSpeedMult", kFloat, sprintJumpAirSpeedMult, 1.0f, 1.6f, AirSpeed, "Sprint jump speed", "Minimum air speed relative to takeoff speed. Set to 1 for no boost.", Multiplier),

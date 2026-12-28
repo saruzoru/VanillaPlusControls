@@ -13,6 +13,7 @@ namespace VPC::Movement
 
 	void SyncSoftEndForPlayer();
 	void Update(float dt);
+	void UpdateRunOnDraw(RE::PlayerCharacter* pc);
 	void ResetState();
 	void OnGamePaused();
 	bool IsUphillSlowdownActive(const RE::Actor* actor);

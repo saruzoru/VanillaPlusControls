@@ -183,6 +183,7 @@ namespace VPC
 
 		bool classicSprinting{ true };
 		bool sprintEndsWalk{ true };
+		bool runOnDraw{ true };
 		float sprintStaminaFloor{ 0.0f };
 		bool blockSprint{ true };
 		bool bowDrawCancel{ true };
