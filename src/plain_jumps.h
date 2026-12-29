@@ -12,6 +12,9 @@ namespace VPC::PlainJumps
 	bool Animations();
 
 	bool Shown();
+	void NoteParagliderEvent(const char* event, bool accepted);
+	bool Paragliding();
+	void EndGlide();
 	bool NoteClip(std::string_view clip, bool foreign);
 	void OnDataLoaded();
 

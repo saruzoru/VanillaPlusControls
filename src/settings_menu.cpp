@@ -592,7 +592,7 @@ namespace
         std::string text = fmt::format("{} {} {} {} {}", Title(cat.page), cat.title, f.label, f.help, f.key);
         if (!translations.empty()) text += fmt::format(" {} {} {} {}", Tr(Title(cat.page)), Tr(cat.title), Tr(f.label), Tr(f.help));
         if (cat.id == Group::AttackTurning) text += " rotation steering yaw 1080";
-        if (cat.id == Group::SneakButton || f.offset == offsetof(Config, sneakAttackMove)) text += " stealth crouch sneak";
+        if (cat.id == Group::SneakButton || f.offset == offsetof(Config, sneakAttackMove) || f.offset == offsetof(Config, sneakAttackSteering)) text += " stealth crouch sneak";
         if (cat.id == Group::Controller) text += " gamepad thumbstick";
         if (cat.id == Group::Bows) text += " arrow archery cancel shot";
         if (cat.id == Group::CostAndProtection) text += " iframes i-frames";

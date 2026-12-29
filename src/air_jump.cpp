@@ -9,6 +9,7 @@
 #include "human_body.h"
 #include "movement_sprint_jump.h"
 #include "offsets.h"
+#include "plain_jumps.h"
 
 namespace VPC::AirJump
 {
@@ -39,7 +40,7 @@ namespace VPC::AirJump
 		bool Free(RE::PlayerCharacter* pc)
 		{
 			auto* st = pc->AsActorState();
-			if (!st || pc->IsDead() || pc->IsOnMount() || pc->IsInKillMove() || st->IsSwimming() || st->IsFlying() || Dodge::IsDodging(pc)) return false;
+			if (PlainJumps::Paragliding() || !st || pc->IsDead() || pc->IsOnMount() || pc->IsInKillMove() || st->IsSwimming() || st->IsFlying() || Dodge::IsDodging(pc)) return false;
 			if (st->GetKnockState() != RE::KNOCK_STATE_ENUM::kNormal || st->GetSitSleepState() != RE::SIT_SLEEP_STATE::kNormal ||
 				st->GetLifeState() != RE::ACTOR_LIFE_STATE::kAlive) return false;
 			for (const char* v : { "bAnimationDriven", "SkyParkourOngoing" }) {

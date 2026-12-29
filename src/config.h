@@ -81,6 +81,7 @@ namespace VPC
 		bool dualWieldControls{ true };
 		bool leftWeaponOnAttack{ true };
 		bool attackSteering{ true };
+		bool sneakAttackSteering{ true };
 		bool landingFix{ true };
 		bool fallLegs{ true };
 		bool cameraMovement{ true };

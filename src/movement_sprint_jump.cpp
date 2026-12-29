@@ -1041,6 +1041,7 @@ namespace VPC::Movement
 		UpdateAirShout(pc, dt);
 
 		const bool inAir = Offsets::InMidair(pc);
+		if (!inAir && PlainJumps::Paragliding()) PlainJumps::EndGlide();
 		auto* state = pc->AsActorState();
 		auto* ctrl = pc->GetCharController();
 
@@ -1352,6 +1353,7 @@ namespace VPC::Movement
 
 	void ResetState()
 	{
+		PlainJumps::EndGlide();
 		g_previousWeaponState.reset();
 		AirJump::Reset();
 		g_wasInAir = false;

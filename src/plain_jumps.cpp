@@ -16,6 +16,7 @@ namespace VPC::PlainJumps
 	namespace
 	{
 		std::atomic_bool g_animations{ true };
+		std::atomic_bool g_paragliding{ false };
 		std::atomic_bool g_foreignJump{ false };
 		std::atomic<std::int64_t> g_jumpClipAt{ 0 };
 		std::atomic<std::int64_t> g_landClipAt{ 0 };
@@ -288,9 +289,26 @@ namespace VPC::PlainJumps
 		return g_animations.load(std::memory_order_relaxed);
 	}
 
+	bool Paragliding()
+	{
+		return g_paragliding.load(std::memory_order_relaxed);
+	}
+
+	void EndGlide()
+	{
+		g_paragliding.store(false, std::memory_order_relaxed);
+	}
+
+	void NoteParagliderEvent(const char* event, bool accepted)
+	{
+		if (!accepted || !event) return;
+		if (_stricmp(event, "StartPara") == 0) g_paragliding.store(true, std::memory_order_relaxed);
+		else if (_stricmp(event, "EndPara") == 0) EndGlide();
+	}
+
 	bool Shown()
 	{
-		return Animations() && !g_foreignJump.load(std::memory_order_relaxed);
+		return Animations() && !g_foreignJump.load(std::memory_order_relaxed) && !Paragliding();
 	}
 
 	bool NoteClip(std::string_view clip, bool foreign)

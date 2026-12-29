@@ -203,6 +203,7 @@ namespace VPC::Water
 			if (BeastCombat::ShouldDropGraphEvent(a_event.c_str())) return false;
 			const bool accepted = BeastMoves::Notify(g_origNotifyGraph, a_this, a_event);
 			BeastJump::NoteGraphEvent(a_event.c_str(), accepted);
+			PlainJumps::NoteParagliderEvent(a_event.c_str(), accepted);
 			return accepted;
 		}
 
@@ -1068,7 +1069,7 @@ namespace VPC::Water
 				st->GetLifeState() == RE::ACTOR_LIFE_STATE::kAlive &&
 				st->GetSitSleepState() == RE::SIT_SLEEP_STATE::kNormal &&
 				st->GetKnockState() == RE::KNOCK_STATE_ENUM::kNormal;
-			if (!cfg.enabled || !cfg.earlyLedgeFall || !PlainJumps::Animations() || !eligible) {
+			if (!cfg.enabled || !cfg.earlyLedgeFall || !PlainJumps::Animations() || PlainJumps::Paragliding() || !eligible) {
 				g_ledgeFall = LedgeFallState{};
 				return;
 			}

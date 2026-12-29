@@ -460,6 +460,11 @@ namespace VPC::Inject
 			}
 			int EventIndex(std::string_view a_name) const { return _strings ? IndexOf(_strings + Off::kStrEvents, a_name) : -1; }
 			int VariableIndex(std::string_view a_name) const { return _strings ? IndexOf(_strings + Off::kStrVariables, a_name) : -1; }
+			bool HasParaglider() const
+			{
+				return _strings && (IndexOf(_strings + Off::kStrVariables, "hasparaglider", true) >= 0 ||
+					(IndexOf(_strings + Off::kStrEvents, "StartPara", true) >= 0 && IndexOf(_strings + Off::kStrEvents, "EndPara", true) >= 0));
+			}
 			int PropIndex(std::string_view a_name) const { return _strings ? IndexOf(_strings + Off::kStrProps, a_name) : -1; }
 
 			std::vector<std::uint32_t> NodesNamed(std::string_view a_cls, std::string_view a_name) const
@@ -1202,16 +1207,22 @@ namespace VPC::Inject
 		Packfile pf;
 		std::string err;
 		if (!pf.Parse(a_original, err)) return { std::nullopt, "not readable: " + err };
-		{
-			Graft probe(pf);
-			if (!probe.FindTables()) return { std::nullopt, "no behavior graph or character data in the file" };
-		}
+		Graft probe(pf);
+		if (!probe.FindTables()) return { std::nullopt, "no behavior graph or character data in the file" };
+		const bool thirdMaster = _stricmp(a_path.c_str(), "meshes\\actors\\character\\behaviors\\0_master.hkx") == 0;
+
+		const bool paraglider = thirdMaster && probe.HasParaglider();
 		if (!pf.ObjectsAligned()) return { std::nullopt, "objects not 16-byte aligned (unusual file), left alone" };
 
 		std::map<std::string, bool> applied;
 		std::vector<std::string> parts;
 		bool changed = false;
 		for (const auto& f : target->features) {
+			if (paraglider && f.name == "jump layer") {
+				applied[f.name] = false;
+				parts.emplace_back("Paraglider: kept third-person jump states");
+				continue;
+			}
 			if (!f.requiresApplied.empty() && !applied[f.requiresApplied]) {
 				applied[f.name] = false;
 				continue;
@@ -1243,7 +1254,7 @@ namespace VPC::Inject
 				parts.push_back(std::format("{}: NOT added, {}", f.name, g.error));
 			}
 		}
-		if (_stricmp(a_path.c_str(), "meshes\\actors\\character\\behaviors\\0_master.hkx") == 0) {
+		if (thirdMaster && !paraglider) {
 			Graft vars(pf);
 			const bool guardVars = vars.FindTables() && vars.VariableIndex("IsBlocking") >= 0 && vars.VariableIndex("IsBashing") >= 0;
 			if (const int n = EditJumpExpressions(pf, guardVars, g_options.plainJumps); n > 0) {
@@ -1253,7 +1264,7 @@ namespace VPC::Inject
 				parts.push_back("bow jump twist: already edited or no jump blend expression");
 			}
 		}
-		if (g_options.airJumps && a_path.ends_with("0_master.hkx")) {
+		if (!paraglider && g_options.airJumps && a_path.ends_with("0_master.hkx")) {
 			Packfile snapshot = pf;
 			Graft g(pf);
 			const int n = g.FindTables() ? g.AddAirJumps() : 0;

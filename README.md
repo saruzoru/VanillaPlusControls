@@ -14,6 +14,8 @@ Ground melee attacks queue one follow-up. Extra taps do not stack. Hold attack d
 
 With Smooth transitions on, arm movement carries into grip changes and attacks. Moving third-person swings adjust the planted foot. With built-in aim assist on, another enemy must stay the better target for 0.12 seconds to draw a swing away from a valid target. Steering overrides the delay.
 
+In F1 under **Attacks > Attack turning**, disable **Turn during sneak attacks**. Leave **Move during sneak attacks** on to strafe. Target lock still works. You can also set `bSneakAttackSteering=0` under `[TDM]`. If you use True Directional Movement, its **Face Crosshair While Attacking** setting applies to standing and crouched attacks.
+
 Enable Diagnostic logging under Advanced in F1 to see the last six grip and attack events.
 
 To translate the F1 menu, edit `SKSE/Plugins/VanillaPlusControls_Translations.txt`. Translate the text after each tab, save as UTF-8 and restart Skyrim. Empty translations use English.
@@ -30,6 +32,7 @@ Fast get-up under Movement > Getting up plays short get-up animations after a kn
 
 ## Compatibility
 
+- Skyrim's Paraglider needs its own generated behaviors. VPC keeps Paraglider's third-person jump states. Press Activate while falling in third person. VPC skips its own third-person jump attacks on that graph.
 - AE 1.6.1170: grip changes during combat and in a sprint, two-handed power attacks at takeoff, blocking on horseback and both camera views need in-game testing.
 - SE 1.5.97, other 1.6.x versions and 1.7.x: not tested.
 - Skyrim VR: built in, never run. Needs [VR Address Library for SKSEVR](https://www.nexusmods.com/skyrimspecialedition/mods/58101). Please report issues. Blocking on horseback, grip switching, the horseback camera and the beast head camera are for SE and AE.

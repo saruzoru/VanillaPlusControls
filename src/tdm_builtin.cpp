@@ -76,6 +76,7 @@ namespace VPC::TDMBuiltin
 		std::uint32_t g_keyCodeW{ 0 }, g_keyCodeA{ 0 }, g_keyCodeS{ 0 }, g_keyCodeD{ 0 };
 		float g_targetYawRad{ 0.0f };
 		bool g_hasDesiredYaw{ false };
+		bool g_sneakStrafe{ false };
 		std::atomic<std::uint64_t> g_lastSteeringTick{ 0 };
 
 		bool SteeringReady() noexcept
@@ -489,7 +490,7 @@ namespace VPC::TDMBuiltin
 				return true;
 			}
 
-			if (strafeMode) {
+			if (strafeMode || g_sneakStrafe) {
 				g_hasDesiredYaw = false;
 				const float a = -tps->freeRotation.x;
 				const float c = std::cos(a);
@@ -1371,7 +1372,7 @@ namespace VPC::TDMBuiltin
 			}
 			g_atkLastPos = pos;
 			bool strafe = false;
-			g_atkAlign.store(active && GetConfig().attackSteering && (g_sneakSteering ||
+			g_atkAlign.store(active && !g_sneakStrafe && GetConfig().attackSteering && (g_sneakSteering ||
 				(IsBuiltinDirectionalActiveNow(pc, RE::PlayerCamera::GetSingleton(), strafe) && !strafe)));
 			g_atkYawNow.store(yaw);
 			g_atkCtrl.store(pc ? pc->GetCharController() : nullptr);
@@ -1392,7 +1393,13 @@ namespace VPC::TDMBuiltin
 
 	bool BeginSneakTurn(RE::PlayerCharacter* pc, float dt)
 	{
-		g_sneakSteering = pc && SteerSneakAttack(pc, RE::PlayerCamera::GetSingleton(), dt, GetExternalMods().UseBuiltinTDM());
+		const auto& cfg = GetConfig();
+		const bool steer = cfg.attackSteering && cfg.sneakAttackSteering;
+		const bool builtin = GetExternalMods().UseBuiltinTDM();
+
+		g_sneakStrafe = pc && !steer && builtin;
+		if (g_sneakStrafe) g_hasDesiredYaw = false;
+		g_sneakSteering = pc && steer && SteerSneakAttack(pc, RE::PlayerCamera::GetSingleton(), dt, builtin);
 		return g_sneakSteering;
 	}
 
@@ -1552,18 +1559,21 @@ namespace VPC::TDMBuiltin
 
 		static bool lastHold = false;
 		static bool lastAim = false;
+		static bool lastSneakStrafe = false;
+		static float s_attackYawVel = 0.0f;
 		const bool holding = DualMounted::IsHoldingAttack();
 		const auto atkNow = st ? st->GetAttackState() : RE::ATTACK_STATE_ENUM::kNone;
 		const bool aimingNow = cfg.faceCrosshairWhileAiming && ((atkNow >= RE::ATTACK_STATE_ENUM::kBowDraw && atkNow <= RE::ATTACK_STATE_ENUM::kFired) || CastAims(pc));
-		if (lastHold != holding || lastAim != aimingNow) {
+		if (lastHold != holding || lastAim != aimingNow || lastSneakStrafe != g_sneakStrafe) {
 			lastHold = holding;
 			lastAim = aimingNow;
+			if (lastSneakStrafe != g_sneakStrafe) s_attackYawVel = 0.0f;
+			lastSneakStrafe = g_sneakStrafe;
 			if (auto* controls = RE::PlayerControls::GetSingleton()) {
 				ProcessDirectionalMoveInput({ g_rawMoveX, g_rawMoveY }, controls->data.moveInputVec, &controls->data);
 			}
 		}
 
-		static float s_attackYawVel = 0.0f;
 		if (g_sneakSteering) {
 			s_attackYawVel = 0.0f;
 			return;
@@ -1710,6 +1720,7 @@ namespace VPC::TDMBuiltin
 		g_meleeAim = {};
 		g_lastSteeringTick.store(0, std::memory_order_relaxed);
 		g_sneakSteering = false;
+		g_sneakStrafe = false;
 		g_rawMoveX = 0.0f;
 		g_rawMoveY = 0.0f;
 		g_keyW = g_keyA = g_keyS = g_keyD = false;
