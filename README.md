@@ -32,7 +32,7 @@ Fast get-up under Movement > Getting up plays short get-up animations after a kn
 
 ## Compatibility
 
-- Skyrim's Paraglider needs its own generated behaviors. VPC keeps Paraglider's third-person jump states. Press Activate while falling in third person. VPC skips its own third-person jump attacks on that graph.
+- Skyrim's Paraglider needs its own generated behaviors. You can attack in third person while jumping or falling. Press Activate on the way down to open the glider and cancel your attack. Close it and press Attack again to swing. If VPC doesn't recognize the jump states, it leaves them to Paraglider and skips its own third-person jump attacks.
 - AE 1.6.1170: grip changes during combat and in a sprint, two-handed power attacks at takeoff, blocking on horseback and both camera views need in-game testing.
 - SE 1.5.97, other 1.6.x versions and 1.7.x: not tested.
 - Skyrim VR: built in, never run. Needs [VR Address Library for SKSEVR](https://www.nexusmods.com/skyrimspecialedition/mods/58101). Please report issues. Blocking on horseback, grip switching, the horseback camera and the beast head camera are for SE and AE.

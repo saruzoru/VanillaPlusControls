@@ -41,6 +41,7 @@ namespace VPC::Inject
 			constexpr std::uint32_t kSMStartState = 0x68;
 			constexpr std::uint32_t kSMWildcards = 0xA0;
 			constexpr std::uint32_t kStateTransitions = 0x50;
+			constexpr std::uint32_t kStateGenerator = 0x58;
 			constexpr std::uint32_t kStateName = 0x60;
 			constexpr std::uint32_t kStateId = 0x68;
 			constexpr std::uint32_t kTransitions = 0x10;
@@ -576,6 +577,132 @@ namespace VPC::Inject
 					_pf.WriteValue<std::int32_t>(word, a_s.word);
 				}
 				return true;
+			}
+
+			bool AddParaglider()
+			{
+				using U = std::uint32_t;
+				using I = std::int32_t;
+				const auto roots = NodesNamed("hkbStateMachine", "RootBehaviorGraph");
+				const auto layers = NodesNamed("hkbStateMachine", "VPC_JumpLayer");
+				if (roots.size() != 1 || layers.size() != 1) return false;
+				const U root = roots.front(), layer = layers.front();
+				const auto event = [&](const char* name) { return IndexOf(_strings + Off::kStrEvents, name, true); };
+				const I start = event("StartPara"), end = event("EndPara"), groundOut = event("Para_UnequipOut"), airOut = event("Para_Unequip_Air_Out");
+				if (start < 0 || end < 0 || groundOut < 0 || airOut < 0 || IndexOf(_strings + Off::kStrVariables, "bParaGliding", true) < 0) return false;
+
+				const auto is = [&](U at, std::string_view cls) {
+					const auto* obj = _pf.ObjectAt(at);
+					return obj && _pf.ClassOf(*obj) == cls;
+				};
+				const auto ptr = [&](U at) { return _pf.PointerAt(at).value_or(0); };
+				const auto id = [&](U s) { return _pf.Read<I>(s + Off::kStateId); };
+				using States = std::map<std::string, U, std::less<>>;
+				const auto states = [&](U sm, States& out) {
+					if (!is(sm, "hkbStateMachine") || !ArrayOk(sm + Off::kSMStates, 8)) return false;
+					const auto list = _pf.ArrayAt(sm + Off::kSMStates);
+					if (list.size < 1 || list.size > 1024) return false;
+					std::map<I, U> ids;
+					for (I i = 0; i < list.size; ++i) {
+						const U s = ptr(list.dataOffset + 8 * i);
+						if (!is(s, "hkbStateMachineStateInfo") || !InData(s, 0x78) || !ids.emplace(id(s), s).second) return false;
+						const auto name = _pf.StringAt(s + Off::kStateName);
+						if (!out.emplace(name, s).second) out.find(name)->second = 0;
+					}
+					return true;
+				};
+				States base, jump, glide;
+				if (!states(root, base) || !states(layer, jump)) return false;
+				const U para = base["Paraglide_State"];
+				const U machine = para ? ptr(para + Off::kStateGenerator) : 0;
+				if (!para || machine == layer || machine == root || !states(machine, glide) ||
+					!is(ptr(para + 0x40), "hkbStateMachineEventPropertyArray") || !is(ptr(para + 0x48), "hkbStateMachineEventPropertyArray") ||
+					!glide["Paraglide_Out_State"] || !glide["Paraglide_Midair_Unequip"] || !glide["Paraglide_Land_State"] ||
+					!base["Default_State"] || !base["JumpFallState"] || !base["JumpFallDirectionalBlend"] ||
+					!base["JumpLandState"] || !base["JumpLandDirectionalBlend"] ||
+					!jump["VPC_Fall"] || !jump["VPC_Land"] || !jump["VPC_Ground"] ||
+					(g_options.plainJumps && (!jump["VPC_FallDir"] || !jump["VPC_LandDir"]))) return false;
+
+				const auto routes = [&](U s) -> Packfile::ArrayView {
+					const U arr = ptr(s + Off::kStateTransitions);
+					if (!is(arr, "hkbStateMachineTransitionInfoArray") || !ArrayOk(arr + Off::kTransitions, Off::kTransStride)) return {};
+					return _pf.ArrayAt(arr + Off::kTransitions);
+				};
+				const auto route = [&](U s, I ev, I to) -> U {
+					const auto a = routes(s);
+					U found = 0;
+					for (I i = 0; i < a.size; ++i) {
+						const U e = a.dataOffset + i * Off::kTransStride;
+						if (_pf.Read<I>(e + Off::kTransEvent) != ev) continue;
+						if (found || _pf.Read<I>(e + Off::kTransTo) != to) return 0;
+						found = e;
+					}
+					return found;
+				};
+				const U still = route(base["JumpFallState"], start, id(para));
+				const U moving = route(base["JumpFallDirectionalBlend"], start, id(para));
+				if (!still || !moving || !route(glide["Paraglide_Out_State"], end, id(glide["Paraglide_Midair_Unequip"]))) return false;
+				const auto condition = [&](U e) { return ptr(e + Off::kTransCondition); };
+				const auto effect = [&](U e) { return ptr(e + Off::kTransEffect); };
+				for (U e : { still, moving }) {
+					if (!is(condition(e), "hkbExpressionCondition") || !is(effect(e), "hkbBlendingTransitionEffect") ||
+						_pf.Read<std::uint16_t>(e + Off::kTransPriority + 2) != 0) return false;
+				}
+
+				if (!g_options.plainJumps && (effect(still) != effect(moving) ||
+					_pf.StringAt(condition(still) + 0x10) != _pf.StringAt(condition(moving) + 0x10))) return false;
+				const auto exits = routes(para);
+				if (exits.size != 4 || _pf.Read<I>(para + 0x38) || ptr(para + 0x10) || !_pf.Read<std::uint8_t>(para + 0x70)) return false;
+				const auto list = _pf.ArrayAt(layer + Off::kSMStates);
+				const I newId = list.size;
+				for (I i = 0; i < list.size; ++i) if (id(ptr(list.dataOffset + 8 * i)) == newId) return false;
+				const auto copyRoute = [&](U src, U dst, I to) {
+					std::memcpy(_pf.Data().data() + dst, _pf.Data().data() + src, Off::kTransStride);
+					_pf.SetPointer(dst + Off::kTransEffect, _pf.PointerAt(src + Off::kTransEffect), true);
+					_pf.SetPointer(dst + Off::kTransCondition, _pf.PointerAt(src + Off::kTransCondition), true);
+					_pf.WriteValue<I>(dst + Off::kTransTo, to);
+				};
+				const U out = _pf.AppendZeros(0x20);
+				_pf.AddObject(out, "hkbStateMachineTransitionInfoArray", _pf.ClassSignature("hkbStateMachineTransitionInfoArray"));
+				const U ways = Grow(out + Off::kTransitions, Off::kTransStride, 4);
+				if (!ways) return false;
+				std::map<I, U> destinations{
+					{ id(base["Default_State"]), jump["VPC_Ground"] },
+					{ id(base["JumpFallState"]), jump["VPC_Fall"] },
+					{ id(base["JumpLandState"]), jump["VPC_Land"] },
+					{ id(base["JumpLandDirectionalBlend"]), g_options.plainJumps ? jump["VPC_LandDir"] : jump["VPC_Land"] }
+				};
+				for (I i = 0; i < exits.size; ++i) {
+					const U e = exits.dataOffset + i * Off::kTransStride;
+					const auto it = destinations.find(_pf.Read<I>(e + Off::kTransTo));
+					if (it == destinations.end()) return false;
+					const bool ground = it->second == jump["VPC_Ground"];
+					if (_pf.Read<I>(e + Off::kTransEvent) != (ground ? groundOut : airOut) ||
+						!is(effect(e), "hkbBlendingTransitionEffect") || (!ground && !is(condition(e), "hkbExpressionCondition")) ||
+						_pf.Read<std::uint16_t>(e + Off::kTransPriority + 2) != (ground ? 256 : 0)) return false;
+					copyRoute(e, ways + i * Off::kTransStride, id(it->second));
+					destinations.erase(it);
+				}
+				const U state = _pf.AppendZeros(0x78);
+				std::memcpy(_pf.Data().data() + state, _pf.Data().data() + para, 0x78);
+				_pf.AddObject(state, "hkbStateMachineStateInfo", _pf.ClassSignature("hkbStateMachineStateInfo"));
+				for (U field : { 0x40u, 0x48u, Off::kStateGenerator }) _pf.SetPointer(state + field, _pf.PointerAt(para + field), true);
+				_pf.SetPointer(state + Off::kStateTransitions, out, true);
+				_pf.SetPointer(state + Off::kStateName, _pf.AppendString("VPC_Glide"), false);
+				_pf.WriteValue<I>(state + Off::kStateId, newId);
+				const U slot = Grow(layer + Off::kSMStates, 8, 1);
+				if (!slot) return false;
+				_pf.SetPointer(slot, state, true);
+
+				const auto connect = [&](U from, U source) {
+					const U array = ptr(from + Off::kStateTransitions);
+					if (!array || routes(from).size < 1) return false;
+					const U way = Grow(array + Off::kTransitions, Off::kTransStride, 1);
+					if (!way) return false;
+					copyRoute(source, way, newId);
+					return true;
+				};
+				return connect(jump["VPC_Fall"], still) && (!g_options.plainJumps || connect(jump["VPC_FallDir"], moving));
 			}
 
 			int AddAirJumps()
@@ -1218,11 +1345,7 @@ namespace VPC::Inject
 		std::vector<std::string> parts;
 		bool changed = false;
 		for (const auto& f : target->features) {
-			if (paraglider && f.name == "jump layer") {
-				applied[f.name] = false;
-				parts.emplace_back("Paraglider: kept third-person jump states");
-				continue;
-			}
+			const bool needGlide = paraglider && f.name == "jump layer";
 			if (!f.requiresApplied.empty() && !applied[f.requiresApplied]) {
 				applied[f.name] = false;
 				continue;
@@ -1240,7 +1363,8 @@ namespace VPC::Inject
 			}
 			Packfile snapshot = pf;
 			std::vector<std::string> notes;
-			if (g.Apply(f, notes)) {
+			if (g.Apply(f, notes) && (!needGlide || g.AddParaglider())) {
+				if (needGlide) parts.emplace_back("Paraglider: connected jump attacks to glide");
 				applied[f.name] = true;
 				if (g.changes == 0) {
 					parts.push_back(std::format("{}: already there", f.name));
@@ -1251,10 +1375,12 @@ namespace VPC::Inject
 			} else {
 				pf = std::move(snapshot);
 				applied[f.name] = false;
-				parts.push_back(std::format("{}: NOT added, {}", f.name, g.error));
+				if (needGlide) parts.emplace_back("Paraglider: kept third-person jump states (unrecognized graph)");
+				if (!g.error.empty()) parts.push_back(std::format("{}: NOT added, {}", f.name, g.error));
 			}
 		}
-		if (thirdMaster && !paraglider) {
+		const bool jumpEdits = !paraglider || applied["jump layer"];
+		if (thirdMaster && jumpEdits) {
 			Graft vars(pf);
 			const bool guardVars = vars.FindTables() && vars.VariableIndex("IsBlocking") >= 0 && vars.VariableIndex("IsBashing") >= 0;
 			if (const int n = EditJumpExpressions(pf, guardVars, g_options.plainJumps); n > 0) {
@@ -1264,7 +1390,7 @@ namespace VPC::Inject
 				parts.push_back("bow jump twist: already edited or no jump blend expression");
 			}
 		}
-		if (!paraglider && g_options.airJumps && a_path.ends_with("0_master.hkx")) {
+		if (jumpEdits && g_options.airJumps && a_path.ends_with("0_master.hkx") && probe.EventIndex("VPC_AirJump") < 0 && probe.EventIndex("VPC_AirJumpDirectional") < 0) {
 			Packfile snapshot = pf;
 			Graft g(pf);
 			const int n = g.FindTables() ? g.AddAirJumps() : 0;

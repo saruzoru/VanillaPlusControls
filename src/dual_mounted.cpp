@@ -22,6 +22,7 @@
 #include "mounted_casting.h"
 #include "movement_sprint_jump.h"
 #include "offsets.h"
+#include "plain_jumps.h"
 #include "tdm_builtin.h"
 #include "water_swimming.h"
 #include <RE/H/hkpSimplexSolver.h>
@@ -1553,6 +1554,24 @@ namespace VPC::DualMounted
 		bool g_pairTheirs{ false };
 		int g_pressOwner{ -1 };
 
+		std::atomic<std::uint32_t> g_lastGlide{};
+		bool GlideOwnsHands()
+		{
+			return GetConfig().enabled && (PlainJumps::Paragliding() || PlainJumps::GlideSerial() != g_lastGlide.load());
+		}
+
+		int PhysSource(RE::INPUT_DEVICE d);
+		std::array<std::array<bool, 2>, 3> g_waitForPress{};
+		bool IgnoreGlidePress(const RE::ButtonEvent& ev, bool left)
+		{
+			if (GlideOwnsHands()) return true;
+			const auto dev = PhysSource(ev.GetDevice());
+			if (dev < 0 || g_made != Made::kNo || !GetConfig().enabled) return false;
+			auto& wait = g_waitForPress[dev][left];
+			if (ev.IsDown()) wait = false;
+			return wait;
+		}
+
 		bool EndsHold(unsigned a_left)
 		{
 			return !(a_left & 0x30) && !(g_pressOwner >= 0 && (a_left & (g_pressOwner == 1 ? 2u : 1u)));
@@ -1617,7 +1636,7 @@ namespace VPC::DualMounted
 						else g_moveButtons &= ~move;
 					}
 					const unsigned mask = matches(events->rightAttack) ? 1u : (matches(events->leftAttack) ? 2u : 0u);
-					if (!mask) continue;
+					if (!mask || IgnoreGlidePress(*button, mask == 2)) continue;
 					if (button->IsPressed()) {
 						g_attackButtons |= mask;
 						g_attackBehind[mask - 1] = { dev, code, button->HeldDuration(), 0, std::chrono::steady_clock::now() };
@@ -2840,6 +2859,7 @@ namespace VPC::DualMounted
 					}
 				}
 				if (ev->holder && ev->holder->IsPlayerRef()) TDMBuiltin::OnPlayerGraphEvent(ev->tag.c_str());
+				if (ev->holder && ev->holder->IsPlayerRef() && GlideOwnsHands()) return RE::BSEventNotifyControl::kContinue;
 				if (ev->holder && ev->holder->IsPlayerRef() && ev->tag == "tailCombatState") {
 					g_graphReadyAt.store(std::chrono::steady_clock::now().time_since_epoch().count());
 				}
@@ -3006,7 +3026,7 @@ namespace VPC::DualMounted
 		RE::bhkCharacterController* GetAirborneMeleeController(const RE::ButtonEvent* button)
 		{
 			const auto& cfg = GetConfig();
-			if (!cfg.enabled || !cfg.jumpAttacks || !button || (AttackCompat::AirAttackAside() && !BeastCombat::IsBeast(RE::PlayerCharacter::GetSingleton()))) return nullptr;
+			if (!cfg.enabled || !cfg.jumpAttacks || !button || GlideOwnsHands() || (AttackCompat::AirAttackAside() && !BeastCombat::IsBeast(RE::PlayerCharacter::GetSingleton()))) return nullptr;
 			auto* events = RE::UserEvents::GetSingleton();
 			if (!events) return nullptr;
 			const auto& action = button->QUserEvent();
@@ -4831,8 +4851,16 @@ namespace VPC::DualMounted
 		void HookedAttackBlockProcessButton(RE::PlayerInputHandler* self, RE::ButtonEvent* ev, RE::PlayerControlsData* data)
 		{
 			if (!g_blkReleaseNow && !g_bowCancelSending && !g_lostNow && g_made == Made::kNo && AttackCompat::ForeignThread()) {
+				if (ev && GlideOwnsHands() && !Keys::LetGo(*ev)) return;
 				g_origAttackBlockProcess(self, ev, data);
 				return;
+			}
+			if (const auto* events = RE::UserEvents::GetSingleton(); events && ev) {
+				const bool left = ev->QUserEvent() == events->leftAttack;
+				if ((left || ev->QUserEvent() == events->rightAttack) && IgnoreGlidePress(*ev, left)) {
+					if (Keys::LetGo(*ev) && std::exchange(left ? g_blkNative : g_atkNative, false)) g_origAttackBlockProcess(self, ev, data);
+					return;
+				}
 			}
 			if (KeepBowPressFromGame(RE::PlayerCharacter::GetSingleton(), ev)) return;
 			if (ev && ev->IsDown()) Water::OnCombatInputPressed();
@@ -5597,7 +5625,7 @@ namespace VPC::DualMounted
 		}
 	}
 
-	void ResetHold()
+	static void ClearHold(bool glide)
 	{
 		if (g_holdStarted.load()) g_holdAtPause.store(static_cast<std::uint8_t>(g_releasing ? 2 : 1));
 		g_jumpHoldWeapon.store(0);
@@ -5616,15 +5644,17 @@ namespace VPC::DualMounted
 		g_dualMove.Reset();
 		PublishHeldMovement(nullptr, false, 0.0f);
 		g_attackButtons = 0;
-		g_moveButtons = 0;
-		g_arrowButtons = 0;
-		g_stickMoving = false;
+		if (!glide) {
+			g_moveButtons = 0;
+			g_arrowButtons = 0;
+			g_stickMoving = false;
+		}
 		g_releaseRequested = false;
 		g_releasing = false;
 		g_releaseElapsed = g_retryIn = 0.0f;
 		g_smoothedMove = 0.0f;
 		g_lastSentMove = -1.0f;
-		g_boundAnimGraphs.clear();
+		if (!glide) g_boundAnimGraphs.clear();
 		g_parryPending = false;
 		g_pressIsPower = false;
 		g_atkPending = false;
@@ -5679,6 +5709,55 @@ namespace VPC::DualMounted
 		g_leftSpellGuard.store(false);
 	}
 
+	void ResetHold()
+	{
+		ClearHold(false);
+	}
+
+	static void BeginGlide(RE::PlayerCharacter* pc)
+	{
+		auto* st = pc->AsActorState();
+		const bool held = g_holdStarted.load() || g_holdAtPause.load() != 0;
+		const bool active = st && !pc->IsDead() && !pc->IsInKillMove();
+		const bool draw = active && (InBowDraw(pc) || InCrossbowAim(pc));
+		const bool melee = active && !draw && (held || BashNow(st) || IsPlayerMeleeAttacking(pc));
+		const bool block = active && !g_dualBlockingActive && (pc->IsBlocking() || st->actorState2.wantBlocking);
+		g_atkNative = g_atkNative && g_rawAtkHeld;
+		g_blkNative = g_blkNative && (g_rawBlkHeld || g_offHeld || g_blkRelease.pending);
+		ClearHold(true);
+		g_holdAtPause.store(0);
+		g_holdViews.Reset();
+		g_holdUnwanted.store(false);
+		g_holdReleaseSent.store(false);
+		g_bashPress = {};
+		g_airTap[0] = g_airTap[1] = {};
+		g_mouseSwapLatch = {};
+		g_lmbHoldBlock = g_offHand = g_offBash = false;
+		g_blkRelease = {};
+		g_spellGuard = {};
+		for (auto& buttons : g_waitForPress) buttons[0] = buttons[1] = true;
+		for (auto& key : g_strikeKey) {
+			const bool mute = key.on || key.mute;
+			key = {};
+			key.mute = mute;
+		}
+		if (block) {
+			st->actorState2.wantBlocking = 0;
+			SetAllGraphsInt(pc, "iWantBlock", 0);
+			pc->NotifyAnimationGraph("blockStop");
+		}
+		if (melee || draw) {
+			PoseEngine::DropHoldRaise();
+			bool driven = false;
+			if (melee && (held || (pc->GetGraphVariableBool("bAnimationDriven", driven) && driven))) pc->NotifyAnimationGraph("PowerAttackStop");
+			if (draw) StopDrawForMove();
+			else pc->NotifyAnimationGraph("attackStop");
+			st->actorState1.meleeAttackState = RE::ATTACK_STATE_ENUM::kNone;
+			EmitPlayerGraphEvent(pc, "attackStop");
+		}
+		if (GetConfig().logDiagnostics) logger::info("Paraglider: cleared attack input (melee={}, held={}, draw={}, guard={})", melee, held, draw, block);
+	}
+
 	static GuardKey::Way WayToBlock(RE::PlayerCharacter* a_pc)
 	{
 		using Way = GuardKey::Way;
@@ -5720,6 +5799,11 @@ namespace VPC::DualMounted
 	{
 		using Way = GuardKey::Way;
 		auto& k = g_guardKey;
+		if (GlideOwnsHands()) {
+			k = {};
+			k.down = k.spent = a_down;
+			return;
+		}
 		if (MountedBlock::OnKey(a_pc, a_down)) a_down = false;
 		if (!a_down && k.down && g_blkRelease.pending && g_blkRelease.device == k.device && g_blkRelease.code == k.code) a_down = true;
 		if (!a_down && k.way == Way::kNone) {
@@ -5816,6 +5900,11 @@ namespace VPC::DualMounted
 	void AttackKey(RE::PlayerCharacter* a_pc, bool a_both, bool a_down, RE::INPUT_DEVICE a_device, std::uint32_t a_code)
 	{
 		auto& k = g_strikeKey[a_both];
+		if (GlideOwnsHands()) {
+			k = {};
+			k.mute = a_down;
+			return;
+		}
 		const auto now = std::chrono::steady_clock::now();
 		const unsigned bit = a_both ? 0x20u : 0x10u;
 		const char* name = a_both ? "Both hands key" : "Power attack key";
@@ -6838,6 +6927,12 @@ namespace VPC::DualMounted
 		AttackCompat::Update(firstView);
 		EnsureAllPlayerGraphsBound(pc);
 		const auto& cfg = GetConfig();
+		const auto glide = PlainJumps::GlideSerial();
+		if (glide != g_lastGlide.load()) {
+			if (cfg.enabled) BeginGlide(pc);
+			g_lastGlide.store(glide);
+		}
+		if (GlideOwnsHands()) return;
 		static bool s_theirs = false;
 		if (std::exchange(s_theirs, AttackCompat::OtherAttacks()) != AttackCompat::OtherAttacks()) SetDWAGlobal(cfg.dualWieldAddon && cfg.dualWieldControls && cfg.dualWieldAlternation != 0 ? 1.0f : -1.0f);
 		auto* st = pc->AsActorState();
@@ -7772,6 +7867,8 @@ namespace VPC::DualMounted
 		}
 		ResolveBowSprintPerks();
 
+		g_lastGlide.store(PlainJumps::GlideSerial());
+		g_waitForPress = {};
 		g_holdAtPause.store(0);
 		g_holdViews.Reset();
 		if (auto* pc = RE::PlayerCharacter::GetSingleton()) {

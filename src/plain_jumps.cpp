@@ -7,6 +7,7 @@
 #include "config.h"
 #include "inject/behavior_inject.h"
 #include "pack_order.h"
+#include "offsets.h"
 #include "path_text.h"
 
 #include <map>
@@ -17,6 +18,8 @@ namespace VPC::PlainJumps
 	{
 		std::atomic_bool g_animations{ true };
 		std::atomic_bool g_paragliding{ false };
+		std::atomic_bool g_glideWatch{ false }, g_glideRequested{ false };
+		std::atomic<std::uint32_t> g_glideSerial{ 0 };
 		std::atomic_bool g_foreignJump{ false };
 		std::atomic<std::int64_t> g_jumpClipAt{ 0 };
 		std::atomic<std::int64_t> g_landClipAt{ 0 };
@@ -171,7 +174,7 @@ namespace VPC::PlainJumps
 		struct BsaFile
 		{
 			std::string name;
-			std::uint32_t index, size, offset;
+			std::uint32_t nameIndex, size, offset;
 		};
 
 		std::uint64_t FolderHash(std::string_view s)
@@ -222,7 +225,7 @@ namespace VPC::PlainJumps
 			std::uint32_t at = 0;
 			std::string text;
 			for (const auto& [folder, file] : order) {
-				for (; at <= files[folder][file].index; ++at) {
+				for (; at <= files[folder][file].nameIndex; ++at) {
 					if (!std::getline(f, text, '\0')) return false;
 				}
 				files[folder][file].name = Lower(text);
@@ -232,7 +235,7 @@ namespace VPC::PlainJumps
 
 		struct BsaList
 		{
-			std::uint32_t flags{ 0 };
+			std::uint32_t archiveFlags{ 0 };
 			std::vector<BsaFile> files;
 		};
 		std::map<std::string, BsaList> g_bsa;
@@ -257,11 +260,11 @@ namespace VPC::PlainJumps
 			const auto known = std::ranges::find(list->files, name, &BsaFile::name);
 			if (known == list->files.end()) return 0;
 			std::size_t size = known->size & 0x3FFFFFFF;
-			const bool packed = ((list->flags & 4) != 0) != ((known->size & 0x40000000) != 0);
+			const bool packed = ((list->archiveFlags & 4) != 0) != ((known->size & 0x40000000) != 0);
 			if (size == 0 || size > 0x1000000) return 0;
 			std::ifstream f(bsa, std::ios::binary);
 			f.seekg(known->offset);
-			if (list->flags & 0x100) {
+			if (list->archiveFlags & 0x100) {
 				const int len = f.get();
 				if (len < 0 || !f.seekg(len, std::ios::cur) || size <= static_cast<std::size_t>(len) + 1) return 0;
 				size -= static_cast<std::size_t>(len) + 1;
@@ -294,16 +297,41 @@ namespace VPC::PlainJumps
 		return g_paragliding.load(std::memory_order_relaxed);
 	}
 
+	std::uint32_t GlideSerial()
+	{
+		return g_glideSerial.load(std::memory_order_relaxed);
+	}
+
 	void EndGlide()
 	{
-		g_paragliding.store(false, std::memory_order_relaxed);
+		g_glideWatch.store(false);
+		g_glideRequested.store(false);
+		g_paragliding.store(false);
 	}
 
 	void NoteParagliderEvent(const char* event, bool accepted)
 	{
 		if (!accepted || !event) return;
-		if (_stricmp(event, "StartPara") == 0) g_paragliding.store(true, std::memory_order_relaxed);
-		else if (_stricmp(event, "EndPara") == 0) EndGlide();
+		if (_stricmp(event, "StartPara") == 0) {
+			g_glideRequested.store(true);
+			g_glideWatch.store(true);
+		} else if (_stricmp(event, "EndPara") == 0) {
+			g_glideRequested.store(false);
+		}
+	}
+
+	void UpdateGlide()
+	{
+		if (!g_glideWatch.load()) return;
+		auto* pc = RE::PlayerCharacter::GetSingleton();
+		if (!pc || !Offsets::InMidair(pc)) {
+			EndGlide();
+			return;
+		}
+		bool active = false;
+		if (!pc->GetGraphVariableBool("bParaGliding", active)) active = g_glideRequested.load();
+		const bool was = g_paragliding.exchange(active);
+		if (active && !was) g_glideSerial.fetch_add(1);
 	}
 
 	bool Shown()
