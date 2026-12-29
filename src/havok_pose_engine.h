@@ -24,6 +24,9 @@ namespace VPC::PoseEngine
 		bool gripReady{}, gripRun{};
 		bool gripInLeft{}, gripWait{}, gripSprint{};
 		RE::FormID meleeWeapon{};
+		std::uint64_t chainSwing{};
+		float chainBlend{};
+		bool chainStance{};
 		bool firstView{}, trackFeet{};
 		RE::NiPoint3 groundPosition{};
 		float groundHeading{}, groundScale{ 1.0f };

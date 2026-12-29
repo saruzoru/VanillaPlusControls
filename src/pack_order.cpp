@@ -7,6 +7,7 @@
 #include "config.h"
 #include "havok_clip_replacer.h"
 #include "inject/behavior_inject.h"
+#include "light_chain.h"
 #include "path_text.h"
 #include "plain_jumps.h"
 
@@ -50,6 +51,7 @@ namespace VPC::PackOrder
 		constexpr const char* kList = "Data/SKSE/Plugins/VanillaPlusControls_AnimationPacks.txt";
 
 		std::atomic_bool g_others{ false };
+		std::atomic_uint32_t g_lightClips{ 0 };
 		std::string g_jump[2];
 		std::unordered_map<std::string, std::uint8_t> g_names;
 		std::vector<std::string> g_ground;
@@ -351,7 +353,7 @@ namespace VPC::PackOrder
 
 		bool Matters(std::string_view name)
 		{
-			static constexpr std::string_view kAny[] = { "mt_jump", "sprint", "1hm_run", "1hm_walk", "bow_run", "bow_walk", "block", "attackpower", "_attackright", "sneak", "swim", "bash", "powerattack" };
+			static constexpr std::string_view kAny[] = { "mt_jump", "sprint", "1hm_run", "1hm_walk", "bow_run", "bow_walk", "block", "attackpower", "_attackright", "1hm_attackleft.hkx", "sneak", "swim", "bash", "powerattack" };
 			return name.ends_with(".hkx") && std::ranges::any_of(kAny, [&](auto k) { return name.find(k) != std::string_view::npos; });
 		}
 		bool MattersFirst(std::string_view name)
@@ -982,6 +984,32 @@ namespace VPC::PackOrder
 			logger::info("Animation packs: {} {}", path, (ok ? "in place of VPC's, from " : "of VPC stays in front of the one in ") + Name(archive));
 		});
 		GetUps();
+	}
+
+	void CheckLightClips()
+	{
+		if (!GetConfig().enabled || REL::Module::IsVR()) return;
+		const auto folder = GameFolder(false, "");
+		std::uint32_t original = 0;
+		for (std::size_t i = 0; i < LightChain::kFiles.size(); ++i) {
+			const std::string name{ LightChain::kFiles[i] };
+			Guarded(name, [&] {
+				std::vector<std::uint8_t> now, game;
+				const auto path = folder + "\\" + name;
+				if (Inject::ReadFile(path.c_str(), now) && PlainJumps::GameFile(folder, name, game) && !game.empty() && now == game) {
+					original |= 1u << i;
+				} else if (GetConfig().logDiagnostics) {
+					logger::info("Light chains: keeping the arm fade for {}", name);
+				}
+			});
+		}
+		g_lightClips.store(original, std::memory_order_relaxed);
+		if (GetConfig().logDiagnostics) logger::info("Light chains: original clips {:#04x}", original);
+	}
+
+	bool OriginalLight(std::string_view path)
+	{
+		return LightChain::Ordinary(path, g_lightClips.load(std::memory_order_relaxed));
 	}
 
 	bool Foreign(std::string_view bound, bool firstPerson)

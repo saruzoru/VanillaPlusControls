@@ -8,6 +8,7 @@
 #include "havok_pose_engine.h"
 #include "hold_clip.h"
 #include "hold_gate.h"
+#include "light_chain.h"
 #include "dodge_sneak.h"
 
 #include "air_jump.h"
@@ -55,6 +56,9 @@ namespace VPC::PoseEngine
 		struct ActiveAttack
 		{
 			bool swing{};
+			const void* lightGraph{};
+			bool forward{}, left{};
+			std::chrono::steady_clock::time_point lightAt{};
 			std::chrono::steady_clock::time_point releaseUntil{};
 		};
 		std::unordered_map<const RE::hkbClipGenerator*, ActiveAttack> g_attackClips;
@@ -901,6 +905,9 @@ namespace VPC::PoseEngine
 			const void* graph{};
 			float sampleTime{};
 			bool automatic{}, firstView{}, raising{}, grip{};
+			bool chainStance{}, chainMoving{};
+			RE::NiPoint3 chainPosition{};
+			std::uint64_t handledChain{};
 			RE::FormID weapon{};
 			ActorPoseRequest::MeleePhase phase{ ActorPoseRequest::MeleePhase::off };
 		};
@@ -984,10 +991,44 @@ namespace VPC::PoseEngine
 			return Scale(d, std::min({ 1.0f / dt, limit / n, Len(gap) * 20.0f / n }));
 		}
 
+		bool LightClipPair(const void* graph, std::chrono::steady_clock::time_point now, bool moving)
+		{
+			unsigned incoming{}, outgoing{};
+			std::shared_lock lock(g_mountedFastMutex);
+			for (const auto& [clip, active] : g_attackClips) {
+				if (!graph || active.lightGraph != graph || active.forward != moving) continue;
+				const float age = std::chrono::duration<float>(now - active.lightAt).count();
+				const auto side = active.left ? 1u : 2u;
+				if (age >= -0.045f && age <= 0.095f) incoming |= side;
+				if (age > 0.15f && age <= 3.0f) outgoing |= side;
+			}
+			return (incoming == 1 && outgoing == 2) || (incoming == 2 && outgoing == 1);
+		}
+
+		bool ContinuousArms(const BoneMaskCache& masks, const HoldRaiseState& st, const RE::hkQsTransform* pose, int count,
+			float dt, float& peak, float& error)
+		{
+			using namespace ArmMath;
+			if (std::ssize(st.previous) != count || std::ssize(st.last) != count ||
+				!LightChain::Continuous(dt, st.sampleTime, 0.0f, 0.0f)) return false;
+			for (const auto i : { masks.arm.lClav, masks.arm.lUpperArm, masks.arm.lForearm, masks.arm.lHand,
+					masks.arm.rClav, masks.rUpperArmIdx, masks.rForearmIdx, masks.rHandIdx }) {
+				if (i <= 0 || i >= count || !IsValidPoseTransform(st.previous[i]) || !IsValidPoseTransform(st.last[i]) || !IsValidPoseTransform(pose[i])) return false;
+				const auto last = LoadQ(st.last[i].rotation);
+				const auto was = TurnOf(Norm(Mul(last, Conj(LoadQ(st.previous[i].rotation)))));
+				const auto step = TurnOf(Norm(Mul(LoadQ(pose[i].rotation), Conj(last))));
+				peak = std::max(peak, Len(step));
+				error = std::max(error, Len(Sub(step, Scale(was, dt / st.sampleTime))));
+			}
+			return LightChain::Continuous(dt, st.sampleTime, peak, error);
+		}
+
 		void ApplyHoldRaise(const BoneMaskCache& masks, RE::hkQsTransform* pose, int count, const ActorPoseRequest& req, const void* graph)
 		{
 			using namespace ArmMath;
 			using Phase = ActorPoseRequest::MeleePhase;
+			const bool linked = req.chainSwing && !masks.isFirstPerson && req.meleePhase == Phase::draw;
+			const bool freshClip = linked && LightClipPair(graph, req.poseTime, req.isMoving);
 			std::lock_guard lk(g_holdRaiseMutex);
 			auto& st = masks.isFirstPerson ? g_holdLower1P : g_holdRaise;
 			const auto now = req.poseTime;
@@ -1006,7 +1047,26 @@ namespace VPC::PoseEngine
 			}
 			const bool requested = st.cancel || st.applied != st.token;
 
-			const bool quick = !requested && edge && (st.source.empty() || st.automatic || (entering && st.lower));
+			bool quick = !requested && edge && (st.source.empty() || st.automatic || (entering && st.lower));
+
+			if (quick && entering && linked && !req.firstView) {
+				float peak = 0.0f, error = 0.0f;
+				const bool between = st.phase == Phase::swing && req.meleePhase == Phase::draw;
+				const float dx = req.groundPosition.x - st.chainPosition.x;
+				const float dy = req.groundPosition.y - st.chainPosition.y;
+				const bool aligned = req.isMoving == st.chainMoving && (!req.isMoving ||
+					(req.trackFeet && LightChain::Forward(dx, dy, req.groundHeading, dt)));
+				const bool allowed = aligned && between && st.source.empty() && LightChain::Admit(req.chainSwing, st.handledChain,
+					req.chainBlend, req.chainStance, st.chainStance, freshClip);
+				const bool clear = allowed && ContinuousArms(masks, st, pose, count, dt, peak, error);
+				st.handledChain = req.chainSwing;
+				if (clear && GetConfig().smoothLightChains) quick = false;
+				if (GetConfig().logDiagnostics) {
+					static std::atomic_uint logged{};
+					if (logged.fetch_add(1) < 48) logger::info("Light chain: id={} moving={} aligned={} clip={} blend={:.3f} dt={:.4f} step={:.3f} error={:.3f} pass={} fade={}",
+						req.chainSwing, req.isMoving, aligned, freshClip, req.chainBlend, dt, peak, error, clear, quick);
+				}
+			}
 			if (requested || quick) {
 				const bool start = !st.cancel;
 				const bool wasActive = !st.source.empty();
@@ -1116,6 +1176,9 @@ namespace VPC::PoseEngine
 			st.lastSeen = now;
 			st.graph = graph;
 			st.weapon = req.meleeWeapon;
+			st.chainStance = req.chainStance && (!req.isMoving || req.trackFeet);
+			st.chainMoving = req.isMoving;
+			st.chainPosition = req.groundPosition;
 			st.firstView = req.firstView;
 			st.phase = req.meleePhase;
 		}
@@ -9964,11 +10027,27 @@ namespace VPC::PoseEngine
 					lower.find("block") == std::string::npos && lower.find("bash") == std::string::npos &&
 					lower.find("bow") == std::string::npos && lower.find("crossbow") == std::string::npos;
 				if (isMeleeAtk || holdRelease) {
-					std::unique_lock lk(g_mountedFastMutex);
 					ActiveAttack active{};
 					active.swing = holdRelease || lower.find("attack") != std::string::npos;
+					if (!isJlha && !holdRelease && GetConfig().smoothLightChains && GetConfig().smoothTransitions &&
+						PackOrder::OriginalLight(lower) && !ClipReplacer::IsFirstPersonProject(ctx)) {
+						const auto bound = LowerStr(ClipReplacer::GetBoundAnimationName(ctx, clip->animationBindingIndex));
+						const auto* binding = clip->binding ? clip->binding : (clip->animationControl ? clip->animationControl->binding : nullptr);
+						const auto* animation = binding ? binding->animation.get() : nullptr;
+						const auto* npc = actor->GetActorBase();
+						const auto file = std::string_view(lower).substr(sizeof("animations\\") - 1);
+						if (bound == lower && animation && animation->numberOfTransformTracks == 99 &&
+							std::abs(animation->duration - 1.3f) < 0.002f && !PackOrder::Foreign(bound, false) &&
+							!PackOrder::Has(file, npc && npc->IsFemale(), true)) {
+							active.lightGraph = GetAnimGraph(ctx);
+							active.forward = lower.find("fwd") != std::string::npos;
+							active.left = lower.ends_with("attackleft.hkx");
+							active.lightAt = std::chrono::steady_clock::now();
+						}
+					}
 
 					if (holdRelease) active.releaseUntil = std::chrono::steady_clock::now() + std::chrono::seconds(4);
+					std::unique_lock lk(g_mountedFastMutex);
 					g_attackClips[clip] = active;
 				}
 			}
@@ -13143,6 +13222,9 @@ namespace VPC::PoseEngine
 				((req.rightHandType == 5 || req.rightHandType == 6) && (req.leftHandType == 0 || req.leftHandType == req.rightHandType)));
 		req.meleePhase = ActorPoseRequest::MeleePhase::off;
 		req.meleeWeapon = 0;
+		req.chainSwing = 0;
+		req.chainBlend = 0.0f;
+		req.chainStance = false;
 		req.firstView = req.trackFeet = false;
 		req.groundPosition = {};
 		req.groundHeading = 0.0f;
@@ -13160,6 +13242,14 @@ namespace VPC::PoseEngine
 			else if (attack == Atk::kNone) req.meleePhase = Phase::ready;
 			if (auto* w = pc->GetEquippedObject(false)) req.meleeWeapon = w->GetFormID();
 			if (const auto* cam = RE::PlayerCamera::GetSingleton()) req.firstView = cam->IsInFirstPerson();
+			if (cfg.smoothLightChains && req.rightHandType >= 1 && req.rightHandType <= 4 && req.leftHandType == 0 && req.meleeWeapon &&
+				!req.firstView && !req.isSprinting && !st->IsSneaking() && !st->IsStaggered() && !pc->IsInKillMove() &&
+				(req.meleePhase == Phase::draw || req.meleePhase == Phase::swing)) {
+				req.chainStance = true;
+				if (req.meleePhase == Phase::draw) {
+					req.chainSwing = DualMounted::ChainedLight(pc, req.chainBlend);
+				}
+			}
 			req.trackFeet = !req.firstView && req.isMoving && !st->IsSneaking() && !req.isSprinting &&
 				(req.meleePhase == Phase::draw || req.meleePhase == Phase::swing);
 			if (req.trackFeet) {

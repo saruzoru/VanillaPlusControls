@@ -87,6 +87,7 @@ namespace VPC
 		bool cameraMovement{ true };
 		bool keepFirstPerson{ false };
 		bool smoothTransitions{ true };
+		bool smoothLightChains{ true };
 		bool vampireLordFirstPerson{ true };
 		bool werewolfFirstPerson{ true };
 		bool beastHeadCamera{ false };

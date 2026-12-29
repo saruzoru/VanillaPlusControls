@@ -2072,12 +2072,17 @@ namespace VPC::DualMounted
 		{
 			using State = RE::ATTACK_STATE_ENUM;
 			SwingID id{};
+			bool singleLight{}, linked{};
+			float blend{};
+			std::chrono::steady_clock::time_point acceptedAt{};
 			bool sent{ false };
 			float idle{ 0.0f };
 
 			void Accepted(SwingID swing = 0)
 			{
 				id = swing;
+				singleLight = linked = false;
+				blend = 0.0f;
 				sent = true;
 				idle = 0.0f;
 			}
@@ -2302,14 +2307,26 @@ namespace VPC::DualMounted
 			if (AttackCompat::OtherAttacks()) return TryMeleeAction(pc, action);
 			if (id && g_lightCombo.id == id) return true;
 			const auto before = g_swings.Current();
-			if (before.id != id || !(before.swung || before.raised)) {
-				if (!FollowUpWindow(pc, power)) return false;
+			const bool send = before.id != id || !(before.swung || before.raised);
+			if (send && !FollowUpWindow(pc, power)) return false;
+			const auto& cfg = GetConfig();
+			const bool single = !power && id && action == RE::DEFAULT_OBJECT::kActionRightAttack &&
+				cfg.smoothTransitions && cfg.smoothLightChains && !REL::Module::IsVR() && SingleMeleeTap(pc);
+			const bool follow = single && g_lightCombo.singleLight && before.id == g_lightCombo.id && before.swung &&
+				!before.power && !before.dual && g_lightHands == TapHands(pc) && pc->AsActorState()->GetAttackState() == RE::ATTACK_STATE_ENUM::kNextAttack;
+			if (send) {
 				const bool dual = action == RE::DEFAULT_OBJECT::kActionDualAttack || action == RE::DEFAULT_OBJECT::kActionDualPowerAttack;
 				g_swings.Arm(id, power, dual, pc->AsActorState()->GetAttackState() == RE::ATTACK_STATE_ENUM::kNextAttack,
 					power ? HeavyTakeoff(pc) : 0);
 				if (!TryMeleeAction(pc, action)) return false;
 			}
 			RecordAttack(pc, id, power, released);
+			g_lightCombo.singleLight = single;
+			g_lightCombo.linked = follow;
+			if (follow) {
+				g_lightCombo.acceptedAt = std::chrono::steady_clock::now();
+				pc->GetGraphVariableFloat("blendAttackCombo", g_lightCombo.blend);
+			}
 			return true;
 		}
 
@@ -6055,6 +6072,18 @@ namespace VPC::DualMounted
 	std::int64_t GroundReleaseHit()
 	{
 		return g_releaseGround.load() ? g_releaseLastHitAt.load() : g_runOut.watch.load() ? g_runOut.hitAt.load() : 0;
+	}
+
+	std::uint64_t ChainedLight(RE::PlayerCharacter* pc, float& blend)
+	{
+		if (!g_lightCombo.linked || !pc) return 0;
+		if (std::chrono::steady_clock::now() - g_lightCombo.acceptedAt > std::chrono::milliseconds(95) ||
+			g_lightHands != TapHands(pc) || !g_swings.armed || g_swings.armed != g_lightCombo.id) {
+			g_lightCombo.linked = false;
+			return 0;
+		}
+		blend = g_lightCombo.blend;
+		return g_lightCombo.id;
 	}
 
 	bool IsGuardHeld()

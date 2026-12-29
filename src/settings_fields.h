@@ -271,6 +271,7 @@ namespace VPC::Settings
 
         VPC_FIELD("BlockingAndCombat", "fBlockCancelBlend", kFloat, blockCancelBlend, 0.0f, 0.3f, Melee, "Block cancel speed", "Seconds until the guard is up after Block stops an attack. 0 uses the game's blend (0.2).", Seconds),
         VPC_FIELD("BlockingAndCombat", "bBlockCancelRecovery", kBool, blockCancelRecovery, 0, 1, Melee, "Step back into the guard", "When Block stops a lunging attack, the guard goes up at once and the body and feet step back into place.", Number),
+        VPC_FIELD("BlockingAndCombat", "bSmoothLightChains", kBool, smoothLightChains, 0, 1, Melee, "Smooth light attack chains", "Keep the weapon moving between one-handed light attacks in third person while standing or moving forward. Requires Smooth transitions.", Number),
         VPC_FIELD("BlockingAndCombat", "bAttackCancelWithBlock", kBool, attackCancelWithBlock, 0, 1, Melee, "Block to cancel attacks", "Press Block to stop a melee swing or a held attack.", Number),
         VPC_FIELD("BlockingAndCombat", "bSheatheCancelsHold", kBool, sheatheCancelsHold, 0, 1, Melee, "Sheathe key lowers a held attack", "Tap Sheathe to cancel a held power attack or bow draw. Hold to queue a grip change for an eligible melee weapon when Sheathe controls grip. Otherwise hold to sheathe.", Number),
         VPC_FIELD("BlockingAndCombat", "fOneHandAttackBonus", kFloat, oneHandAttackBonus, 0.0f, 60.0f, MeleeSpeed, "One-handed attacks", "Extra swing speed for one-handed weapons on the ground and in the air. Set to zero for normal speed.", Percent),

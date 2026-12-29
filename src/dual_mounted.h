@@ -17,6 +17,7 @@ namespace VPC::DualMounted
 	void ResetHold();
 	void AfterFreeze(RE::PlayerCharacter* a_pc);
 	void UpdateHold(float dt);
+	std::uint64_t ChainedLight(RE::PlayerCharacter* pc, float& blend);
 
 	void BlockKey(RE::PlayerCharacter* a_pc, bool a_down, RE::INPUT_DEVICE a_device, std::uint32_t a_code);
 	void AttackKey(RE::PlayerCharacter* a_pc, bool a_both, bool a_down, RE::INPUT_DEVICE a_device, std::uint32_t a_code);

@@ -20,6 +20,8 @@ namespace VPC::PackOrder
 	void KeepOff(const std::filesystem::path& submod);
 
 	void OnDataLoaded();
+	void CheckLightClips();
+	bool OriginalLight(std::string_view path);
 	bool OwnGetUp();
 	bool PlayerGetUp();
 	bool IsGetUpPack(const std::filesystem::path& submod);
