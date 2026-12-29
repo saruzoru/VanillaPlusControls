@@ -12,6 +12,10 @@ Enable Beast head camera and choose werewolf or Vampire Lord to keep third-perso
 
 Ground melee attacks queue one follow-up. Extra taps do not stack. Hold attack during a swing to charge the next power attack after recovery. Releasing after the hold threshold keeps the request for up to 0.6 seconds. With grip switching enabled, hold Sheathe or use your assigned grip key. Select a grip during a swing to use it for the next queued melee attack. The current swing finishes in its original grip. With a sword, axe or mace in your right hand, your free hand reaches for the grip or lets go over 0.3 seconds on SE and AE. In a sprint it also does so with the weapon in your left hand. A grip change can pause the attack timer for up to 0.6 seconds.
 
+**Female running animations** is on by default under **F1 > Vanilla Plus Controls > Animation packs > Order**. Turn it off and restart Skyrim to use the original female runs with less head movement. Walking and sprinting stay the same. Leave **Add behavior steps at load** enabled. The INI setting is `bFemaleRunReplacer=0` under `[AnimationPacks]`.
+
+With two one-handed weapons drawn while swimming, hold both attack buttons to charge a dual power attack. Release to strike.
+
 **Smooth light attack chains** skips an extra 60 ms arm fade between one-handed light attacks in third person. Use the original attack animations with a weapon in your right hand and your left hand empty. Stand still or move straight ahead. Attack timing and damage stay the same. The setting is on by default under **F1 > Attacks > Melee**. It requires **Smooth transitions**. To turn it off, set `bSmoothLightChains=0` under `[BlockingAndCombat]`.
 
 With Smooth transitions on, arm movement carries into grip changes and attacks. Moving third-person swings adjust the planted foot. With built-in aim assist on, another enemy must stay the better target for 0.12 seconds to draw a swing away from a valid target. Steering overrides the delay.
@@ -37,7 +41,7 @@ Fast get-up under Movement > Getting up plays short get-up animations after a kn
 - Skyrim's Paraglider needs its own generated behaviors. You can attack in third person while jumping or falling. Press Activate on the way down to open the glider and cancel your attack. Close it and press Attack again to swing. If VPC doesn't recognize the jump states, it leaves them to Paraglider and skips its own third-person jump attacks.
 - AE 1.6.1170: grip changes during combat and in a sprint, two-handed power attacks at takeoff, blocking on horseback and both camera views need in-game testing.
 - SE 1.5.97, other 1.6.x versions and 1.7.x: not tested.
-- Skyrim VR: built in, never run. Needs [VR Address Library for SKSEVR](https://www.nexusmods.com/skyrimspecialedition/mods/58101). Please report issues. Smooth light attack chains, blocking on horseback, grip switching, the horseback camera and the beast head camera are for SE and AE.
+- Skyrim VR: built in, never run. Needs [VR Address Library for SKSEVR](https://www.nexusmods.com/skyrimspecialedition/mods/58101). Please report issues. The female run setting, smooth light attack chains, blocking on horseback, grip switching, the horseback camera and the beast head camera are for SE and AE.
 
 `VanillaPlusControls.log` lists every hook as installed or not installed at startup. Reports: set `bLogDiagnostics=1` and include the log and the game version.
 

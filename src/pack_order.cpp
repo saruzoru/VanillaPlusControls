@@ -948,6 +948,33 @@ namespace VPC::PackOrder
 
 	namespace
 	{
+		void FemaleRuns()
+		{
+			const auto& cfg = GetConfig();
+			if (cfg.femaleRunReplacer || !cfg.enabled) return;
+			if (REL::Module::IsVR() || !Inject::CanServe()) {
+				logger::warn("Female runs: the resource registry is unavailable. Loose files stay in use.");
+				return;
+			}
+			const auto folder = GameFolder(false, "female");
+			unsigned restored = 0;
+			for (const std::string name : { "mt_runforward.hkx", "mt_runforwardleft.hkx", "mt_runforwardright.hkx",
+				"mt_runleft.hkx", "mt_runright.hkx", "mt_runbackward.hkx", "mt_runbackwardleft.hkx", "mt_runbackwardright.hkx" }) {
+				Guarded(name, [&] {
+					const auto path = folder + "\\" + name;
+					std::vector<std::uint8_t> current, original;
+					if (g_served.contains(path) || !Inject::ReadFile(path.c_str(), current) ||
+						!Known(kOwnLoose, name, { reinterpret_cast<const char*>(current.data()), current.size() })) return;
+					if (!PlainJumps::GameFile(folder, name, original) || original.empty() || !Inject::ServeFile(path.c_str(), std::move(original))) {
+						logger::warn("Female runs: could not restore {}", name);
+						return;
+					}
+					++restored;
+				});
+			}
+			logger::info("Female runs: restored {} of 8 from Skyrim - Animations.bsa", restored);
+		}
+
 		void GetUps()
 		{
 			if (REL::Module::IsVR()) return;
@@ -983,6 +1010,7 @@ namespace VPC::PackOrder
 			if (ok) g_served.insert(path);
 			logger::info("Animation packs: {} {}", path, (ok ? "in place of VPC's, from " : "of VPC stays in front of the one in ") + Name(archive));
 		});
+		FemaleRuns();
 		GetUps();
 	}
 

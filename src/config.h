@@ -289,6 +289,7 @@ namespace VPC
 		float dualWieldBlockDelay{ 0.20f };
 		std::int32_t dualWieldAlternation{ 2 };
 
+		bool femaleRunReplacer{ true };
 		std::int32_t animationPackOrder{ 0 };
 
 		bool mountedCasting{ true };

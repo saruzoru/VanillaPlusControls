@@ -1757,13 +1757,35 @@ namespace VPC::DualMounted
 				!AttackCompat::NoAirAttack() && !AttackCompat::AirAttackAside() && !AttackCompat::OtherAttacks();
 		}
 
+		bool TwoOneHanded(RE::PlayerCharacter* pc)
+		{
+			bool rMe = false, rSp = false, lMe = false, lSp = false;
+			IsHandWeaponOrH2H(pc->GetEquippedObject(false), rMe, rSp);
+			IsHandWeaponOrH2H(pc->GetEquippedObject(true), lMe, lSp);
+			return rMe && lMe;
+		}
+
+		bool SwimmingMelee(RE::PlayerCharacter* pc, bool dualOnly = false)
+		{
+			auto* st = pc ? pc->AsActorState() : nullptr;
+			if (!st || !st->IsSwimming() || !GetConfig().enabled || !GetConfig().underwaterCombat ||
+				pc->IsOnMount() || pc->IsDead() || AttackCompat::OtherAttacks()) return false;
+			if (GetExternalMods().hasSvimex && !Water::GraphSwimStopped()) return false;
+			if (TwoOneHanded(pc)) return true;
+			if (dualOnly || Grip::IsStaffMelee()) return false;
+			auto* right = pc->GetEquippedObject(false);
+			const auto* weapon = right ? right->As<RE::TESObjectWEAP>() : nullptr;
+			return weapon && (weapon->IsOneHandedSword() || weapon->IsOneHandedAxe() || weapon->IsOneHandedMace() ||
+				weapon->IsOneHandedDagger() || weapon->IsTwoHandedSword() || weapon->IsTwoHandedAxe());
+		}
+
 		bool VpcDecidesHold(RE::PlayerCharacter* pc, bool leftButton)
 		{
 			const auto& cfg = GetConfig();
 			auto* st = pc ? pc->AsActorState() : nullptr;
 
 			const bool staff = !leftButton && Grip::IsTwoHandStaff() && !AttackCompat::OtherAttacks();
-			if ((!staff && (!cfg.holdAttack || AttackCompat::HoldAside())) || !st || (!st->IsWeaponDrawn() && !Grip::DrawingMelee(st->GetWeaponState())) || st->IsSwimming() || pc->IsOnMount() ||
+			if ((!staff && (!cfg.holdAttack || AttackCompat::HoldAside())) || !st || (!st->IsWeaponDrawn() && !Grip::DrawingMelee(st->GetWeaponState())) || (st->IsSwimming() && !SwimmingMelee(pc)) || pc->IsOnMount() ||
 				(Offsets::InMidair(pc) && (leftButton || !HeavyJumpWeapon(pc))) || (pc->IsBlocking() && !FistBlockLingers(pc)) || g_dualBlockingActive) return false;
 
 			if (auto* obj = pc->GetEquippedObject(false)) {
@@ -1789,7 +1811,7 @@ namespace VPC::DualMounted
 		bool ChordPowerAllowed(RE::PlayerCharacter* pc)
 		{
 			auto* st = pc ? pc->AsActorState() : nullptr;
-			if (!st || (st->GetWeaponState() != RE::WEAPON_STATE::kDrawn && !Grip::DrawingMelee(st->GetWeaponState())) || st->IsSwimming() || pc->IsOnMount() || Offsets::InMidair(pc)) {
+			if (!st || (st->GetWeaponState() != RE::WEAPON_STATE::kDrawn && !Grip::DrawingMelee(st->GetWeaponState())) || (st->IsSwimming() && !SwimmingMelee(pc, true)) || pc->IsOnMount() || Offsets::InMidair(pc)) {
 				return false;
 			}
 			auto melee = [](RE::TESForm* f) {
@@ -2230,7 +2252,7 @@ namespace VPC::DualMounted
 			auto* st = pc->AsActorState();
 			auto* map = RE::ControlMap::GetSingleton();
 			return GetConfig().enabled && st && (st->GetWeaponState() == RE::WEAPON_STATE::kDrawn || Grip::DrawingMelee(st->GetWeaponState())) &&
-				!pc->IsDead() && !pc->IsInKillMove() && !st->IsStaggered() && !st->IsSwimming() &&
+				!pc->IsDead() && !pc->IsInKillMove() && !st->IsStaggered() && (!st->IsSwimming() || SwimmingMelee(pc)) &&
 				st->GetKnockState() == RE::KNOCK_STATE_ENUM::kNormal && !pc->IsOnMount() &&
 				!Offsets::InMidair(pc) && !Dodge::IsDodging(pc) && !g_dualBlockingActive &&
 				(!map || map->IsFightingControlsEnabled());
@@ -2718,14 +2740,6 @@ namespace VPC::DualMounted
 				return !item || (w && w->GetWeaponType() <= RE::WEAPON_TYPE::kTwoHandAxe);
 			};
 			return AttackCompat::PairForAll() && melee(false) && melee(true);
-		}
-
-		bool TwoOneHanded(RE::PlayerCharacter* pc)
-		{
-			bool rMe = false, rSp = false, lMe = false, lSp = false;
-			IsHandWeaponOrH2H(pc->GetEquippedObject(false), rMe, rSp);
-			IsHandWeaponOrH2H(pc->GetEquippedObject(true), lMe, lSp);
-			return rMe && lMe;
 		}
 
 		bool DualChordPair(RE::PlayerCharacter* pc)
@@ -5481,7 +5495,8 @@ namespace VPC::DualMounted
 			const int tapSide = AirTapSide(ev);
 			auto groundTap = [&]() {
 				const auto* stT = pc->AsActorState();
-				return !HoldGate::Enabled() && stT && stT->GetWeaponState() == RE::WEAPON_STATE::kDrawn && !stT->IsSwimming() && !pc->IsOnMount() &&
+				return stT && stT->GetWeaponState() == RE::WEAPON_STATE::kDrawn && !pc->IsOnMount() &&
+					(stT->IsSwimming() ? SwimmingMelee(pc) : !HoldGate::Enabled()) &&
 					!stT->actorState2.wantBlocking && !pc->IsBlocking() && !g_dualBlockingActive && !g_parryPending && !(isRightAtk ? g_rawBlkHeld : g_rawAtkHeld);
 			};
 			auto airTapBeforeNative = [&](RE::bhkCharacterController* a_airCtrl) {
@@ -5535,6 +5550,8 @@ namespace VPC::DualMounted
 				if (ev->IsDown()) {
 					pc->NotifyAnimationGraph("SwimStop");
 				}
+
+				airTapBeforeNative(nullptr);
 				{
 					const ScopedUnderwaterInput uwInput(*pc->AsActorState(), pc->GetCharController());
 					g_origAttackBlockProcess(self, ev, data);

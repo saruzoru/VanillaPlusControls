@@ -187,6 +187,10 @@ namespace
             return "True Directional Movement handles this setting.";
         if (f.offset == offsetof(Config, otherDodge) && !AttackCompat::OtherDodge()) return "No other dodge mod found.";
         if (f.offset == offsetof(Config, packBlockStamina) && !AttackCompat::BlockStaminaMod()) return "Needs Valhalla Combat, Shield of Stamina or Elden Parry.";
+        if (f.offset == offsetof(Config, femaleRunReplacer)) {
+            if (REL::Module::IsVR()) return "Not available in Skyrim VR.";
+            if (!Inject::CanServe()) return "Needs Add behavior steps at load (Advanced).";
+        }
         if (f.offset == offsetof(Config, fastGetUp) || f.offset == offsetof(Config, npcFastGetUp)) {
             if (REL::Module::IsVR()) return "Not available in Skyrim VR.";
             if (!PackOrder::OwnGetUp()) return "Another mod's get-up animations are used.";
@@ -881,7 +885,7 @@ namespace
         if (startup.tdmMode != edit.tdmMode || startup.npcDodgePacks != edit.npcDodgePacks || startup.clipReplacer != edit.clipReplacer ||
             startup.poseEngine != edit.poseEngine || startup.equipTrace != edit.equipTrace ||
             startup.sinkOrSwim != edit.sinkOrSwim || startup.injectBehaviors != edit.injectBehaviors || (!startup.enabled && edit.enabled) ||
-            startup.jumpAnimations != edit.jumpAnimations || startup.animationPackOrder != edit.animationPackOrder || startup.packPowerAttacks != edit.packPowerAttacks ||
+            startup.femaleRunReplacer != edit.femaleRunReplacer || startup.jumpAnimations != edit.jumpAnimations || startup.animationPackOrder != edit.animationPackOrder || startup.packPowerAttacks != edit.packPowerAttacks ||
             (airJumps(edit) && !airJumps(startup)) || (startup.extendBoneLists && !edit.extendBoneLists) || (!startup.clawControls && edit.clawControls) ||
             startup.sneakAttackMove != edit.sneakAttackMove || startup.fastGetUp != edit.fastGetUp || startup.npcFastGetUp != edit.npcFastGetUp)
             Note("Restart Skyrim to finish applying startup changes.");
