@@ -139,6 +139,7 @@ namespace VPC::PoseEngine
 			std::int16_t neckIdx{ -1 }, rUpperArmIdx{ -1 }, rForearmIdx{ -1 }, rHandIdx{ -1 };
 			std::int16_t heldIdx[2]{ -1, -1 };
 			bool namesRead{ false };
+			std::int16_t camera3rdIdx{ -1 };
 			std::int16_t camControlIdx{ -1 };
 		};
 
@@ -244,7 +245,7 @@ namespace VPC::PoseEngine
 			const std::pair<std::string_view, std::int16_t*> want[] = {
 				{ "NPC COM [COM ]", &c.comIdx }, { "NPC Pelvis [Pelv]", &c.pelvisIdx }, { "NPC L Thigh [LThg]", &c.lThighIdx }, { "NPC R Thigh [RThg]", &c.rThighIdx },
 				{ "NPC L Calf [LClf]", &c.lCalfIdx }, { "NPC R Calf [RClf]", &c.rCalfIdx }, { "NPC L Foot [Lft ]", &c.arm.lFoot }, { "NPC R Foot [Rft ]", &c.rFootIdx },
-				{ "NPC L Toe0 [LToe]", &c.lToeIdx }, { "NPC R Toe0 [RToe]", &c.rToeIdx }
+				{ "NPC L Toe0 [LToe]", &c.lToeIdx }, { "NPC R Toe0 [RToe]", &c.rToeIdx }, { "Camera3rd [Cam3]", &c.camera3rdIdx }
 			};
 			std::string filled, missing;
 			for (const auto& [name, idx] : want) {
@@ -347,7 +348,10 @@ namespace VPC::PoseEngine
 				else if (nm == "NPC L Toe0 [LToe]") cache.lToeIdx = static_cast<std::int16_t>(i);
 				else if (nm == "NPC R Toe0 [RToe]") cache.rToeIdx = static_cast<std::int16_t>(i);
 				else if (nm.starts_with("NPC L Finger")) cache.leftFingers[i] = 1;
-				else if (nm == "Camera1st [Cam1]") {
+				else if (nm == "Camera3rd [Cam3]") {
+					cache.cameraMask[i] = 1;
+					cache.camera3rdIdx = static_cast<std::int16_t>(i);
+				} else if (nm == "Camera1st [Cam1]") {
 					cache.cameraMask[i] = 1;
 					cache.eyeIdx = static_cast<std::int16_t>(i);
 					cache.isFirstPerson = true;
@@ -6476,8 +6480,35 @@ namespace VPC::PoseEngine
 			return true;
 		}
 
+		struct SneakAttackCamera
+		{
+			const void* graph{};
+			std::chrono::steady_clock::time_point last{};
+			float height{};
+
+			void Apply(const void* owner, std::chrono::steady_clock::time_point now, bool allowed,
+				float sampled, float& z)
+			{
+				if (!allowed || !owner || !std::isfinite(z)) {
+					graph = nullptr;
+					return;
+				}
+				const bool active = sampled > 0.0f && std::isfinite(sampled);
+				if (active) {
+					graph = owner;
+					last = now;
+					height = sampled;
+				}
+				if (graph != owner || now < last || now - last > std::chrono::milliseconds(380) || (!active && z <= height)) {
+					graph = nullptr;
+					return;
+				}
+				z = std::min(z, height);
+			}
+		};
+
 		void ApplySneakAttackLegs(const RE::hkbContext& ctx, const ActorPoseRequest& req, const BoneMaskCache& masks,
-			RE::hkQsTransform* pose, std::int32_t numBones)
+			RE::hkQsTransform* pose, std::int32_t numBones, float& cameraHeight)
 		{
 			static constexpr const char* kSneakRun8[8] = {
 				"Animations\\SneakRun_Forward.hkx",
@@ -6583,6 +6614,13 @@ namespace VPC::PoseEngine
 				for (std::int32_t tr = 0; tr < limit; ++tr) {
 					const auto boneIdx = nMap > 0 ? b->transformTrackToBoneIndices[tr] : tr;
 					if (boneIdx <= 0 || boneIdx >= numBones) continue;
+					if (boneIdx == masks.camera3rdIdx) {
+						if (want && IsValidPoseTransform(tmpTracks[tr])) {
+							const float z = tmpTracks[tr].translation.quad.m128_f32[2];
+							if (z > 0.0f) cameraHeight = cameraHeight > 0.0f ? std::lerp(cameraHeight, z, mw) : z;
+						}
+						continue;
+					}
 					const bool isCom = hasCom && boneIdx == com;
 					const bool isLower = boneIdx < std::ssize(masks.lowerBody) && masks.lowerBody[boneIdx] != 0;
 					if (!isCom && !isLower) {
@@ -12173,7 +12211,8 @@ namespace VPC::PoseEngine
 			ApplyDualAttackLegs(ctx, req, *masks, pose, numBones);
 			ApplyHoldStride(ctx, req, *masks, pose, numBones);
 			ApplyShieldBash(ctx, *masks, pose, numBones);
-			ApplySneakAttackLegs(ctx, req, *masks, pose, numBones);
+			float sneakCameraHeight = 0.0f;
+			ApplySneakAttackLegs(ctx, req, *masks, pose, numBones, sneakCameraHeight);
 			ApplyHoldRaise(ctx, *masks, pose, numBones, req, ag);
 			StabilizeAttackFeet(ctx, req, *masks, pose, numBones);
 			ApplyBowLower(ctx, req, *masks, pose, numBones);
@@ -12258,6 +12297,16 @@ namespace VPC::PoseEngine
 			ApplyGrip(ctx, req, *masks, pose, numBones);
 			ApplyMountedGuard(ctx, req, *masks, pose, numBones);
 			ApplyMountedCast(ctx, req, *masks, pose, numBones);
+			static SneakAttackCamera sneakCamera;
+			const auto camera = masks->camera3rdIdx;
+			if ((sneakCameraHeight > 0.0f || sneakCamera.graph) && camera > 0 && camera < numBones) {
+				const auto* state = actor->AsActorState();
+				const bool allowed = cfg.sneakAttackMove && req.playableRace && !req.poseBusy && !req.dodgeActive &&
+					!req.isInAir && !req.isSwimming && !req.isMounted && !req.isBlocking && !req.isSprinting &&
+					state && state->IsSneaking() && !state->IsStaggered() && !actor->IsInKillMove() &&
+					!g_otherSneakAttack.load(std::memory_order_relaxed);
+				sneakCamera.Apply(ag, req.poseTime, allowed, sneakCameraHeight, pose[camera].translation.quad.m128_f32[2]);
+			}
 			TraceLanding(ctx, req, *masks, pose, numBones);
 			TraceBash(ctx, req, *masks, pose, numBones);
 			TracePose(ctx, req, *masks, pose, numBones);

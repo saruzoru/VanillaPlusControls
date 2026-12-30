@@ -505,6 +505,53 @@ namespace VPC::Blocking
 			if (GetConfig().logDiagnostics) logger::info("Unarmed bash impact: victim {:08X}, sound {:08X}, played {}", victim->GetFormID(), id, played);
 		}
 
+		using ImpactSink = RE::BSTEventSink<RE::BGSCombatImpactEvent>;
+		using ImpactSource = RE::BSTEventSource<RE::BGSCombatImpactEvent>;
+		using ImpactFn = RE::BSEventNotifyControl (*)(ImpactSink*, const RE::BGSCombatImpactEvent*, ImpactSource*);
+		ImpactFn g_origCombatImpact{ nullptr };
+
+		bool ImpactTarget(const RE::BGSCombatImpactEvent* event, RE::ActorHandle& target) noexcept
+		{
+			__try {
+				const RE::HitData* hit{};
+				std::memcpy(&hit, event, sizeof(hit));
+				if (!hit || !hit->target) return false;
+				target = hit->target;
+				return true;
+			} __except (EXCEPTION_EXECUTE_HANDLER) {
+				return false;
+			}
+		}
+
+		RE::BSEventNotifyControl HookedCombatImpact(ImpactSink* sink, const RE::BGSCombatImpactEvent* event, ImpactSource* source)
+		{
+			RE::ActorHandle target;
+			if (!source && event && GetConfig().enabled && ImpactTarget(event, target)) {
+				const auto victim = target.get();
+				if (victim && Dodge::HasActiveIFrames(victim.get())) {
+					if (GetConfig().logDiagnostics) logger::info("Dodge: skipped combat impact sound for {:08X}", victim->GetFormID());
+					return RE::BSEventNotifyControl::kContinue;
+				}
+			}
+			return g_origCombatImpact(sink, event, source);
+		}
+
+		void InstallCombatImpact()
+		{
+			if (g_origCombatImpact) return;
+			auto* sink = static_cast<ImpactSink*>(RE::BGSImpactManager::GetSingleton());
+			REL::Relocation<std::uintptr_t> table{ RE::VTABLE_BGSImpactManager[1] };
+			std::uintptr_t live{};
+			if (sink) std::memcpy(&live, sink, sizeof(live));
+			if (!g_origMeleeHit || !live || live != table.address() ||
+				!Offsets::ExecutablePage(reinterpret_cast<const std::uintptr_t*>(live)[1])) {
+				logger::warn("Dodge: combat impact hook NOT installed");
+				return;
+			}
+			g_origCombatImpact = reinterpret_cast<ImpactFn>(table.write_vfunc(0x01, &HookedCombatImpact));
+			logger::info("Dodge: combat impact hook installed");
+		}
+
 		void HookedMeleeHit(RE::Actor* victim, RE::HitData& hitData)
 		{
 			const auto& cfg = GetConfig();
@@ -647,6 +694,7 @@ namespace VPC::Blocking
 
 	void OnDataLoaded()
 	{
+		InstallCombatImpact();
 		g_hasPrecision = GetModuleHandleW(L"Precision.dll") != nullptr;
 		logger::info("Block impact: Precision.dll {}", g_hasPrecision.load() ? "found, its hit-stop is used instead of VPC's freeze" : "not found");
 	}
