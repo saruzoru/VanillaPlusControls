@@ -16,7 +16,7 @@ Ground melee attacks queue one follow-up. Extra taps do not stack. Hold attack d
 
 With two one-handed weapons drawn while swimming, hold both attack buttons to charge a dual power attack. Release to strike.
 
-Smooth transitions blends the body and weapon together when a two-handed swing snaps back to idle or recoils in third person. This includes wall hits with Precision.
+Smooth transitions lets two-handed light attacks follow through from either side in third person, even if a hit cuts the animation short. After a right swing, the next quick tap swings back from the left. Applies to the original greatsword, battleaxe and warhammer swings while standing, walking or running in any direction. Blocked attacks keep their recoil. VPC leaves Precision's wall recoil animations unchanged.
 
 **Smooth light attack chains** skips an extra 60 ms arm fade between one-handed light attacks in third person. Use the original attack animations with a weapon in your right hand and your left hand empty. Stand still or move straight ahead. Attack timing and damage stay the same. The setting is on by default under **F1 > Attacks > Melee**. It requires **Smooth transitions**. To turn it off, set `bSmoothLightChains=0` under `[BlockingAndCombat]`.
 

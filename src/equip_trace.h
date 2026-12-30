@@ -7,4 +7,5 @@
 namespace VPC::EquipTrace
 {
 	void OnDataLoaded();
+	void AttackExit(const RE::BSFixedString& event, bool accepted);
 }

@@ -2340,7 +2340,22 @@ namespace VPC::DualMounted
 				const bool dual = action == RE::DEFAULT_OBJECT::kActionDualAttack || action == RE::DEFAULT_OBJECT::kActionDualPowerAttack;
 				g_swings.Arm(id, power, dual, pc->AsActorState()->GetAttackState() == RE::ATTACK_STATE_ENUM::kNextAttack,
 					power ? HeavyTakeoff(pc) : 0);
-				if (!TryMeleeAction(pc, action)) return false;
+
+				const void* resume = nullptr;
+				if (!power && !dual && id && action == RE::DEFAULT_OBJECT::kActionRightAttack && cfg.smoothTransitions &&
+					!REL::Module::IsVR() &&
+					!pc->IsSneaking() && !pc->AsActorState()->IsStaggered() && !pc->AsActorState()->IsSprinting() &&
+					!Grip::IsStaffMelee() && !pc->IsOnMount() && !Offsets::InMidair(pc)) {
+					auto* item = pc->GetEquippedObject(false);
+					const auto* w = item ? item->As<RE::TESObjectWEAP>() : nullptr;
+					const auto* cam = RE::PlayerCamera::GetSingleton();
+					if (w && (w->IsTwoHandedSword() || w->IsTwoHandedAxe()) && cam && !cam->IsInFirstPerson())
+						resume = PoseEngine::HeavyReturnGraph(w->GetFormID());
+				}
+				const auto* outer = std::exchange(PoseEngine::heavyReturnGraph, resume);
+				const bool sent = TryMeleeAction(pc, action);
+				PoseEngine::heavyReturnGraph = outer;
+				if (!sent) return false;
 			}
 			RecordAttack(pc, id, power, released);
 			g_lightCombo.singleLight = single;
@@ -2987,10 +3002,14 @@ namespace VPC::DualMounted
 					Blocking::ClearPlayerAttackCancel();
 				}
 				if (ev->holder && ev->holder->IsPlayerRef() && (ev->tag == "bashStop" || ev->tag == "bashExit")) PoseEngine::NoteBashOver();
+				if (cfg.enabled && cfg.smoothTransitions && ev->holder && ev->holder->IsPlayerRef() && ev->tag == "attackStop")
+					PoseEngine::NoteMeleeStop();
 				if (ev->holder && ev->holder->IsPlayerRef() && (ev->tag == "weaponSwing" || ev->tag == "weaponLeftSwing")) {
 					auto* pcS = RE::PlayerCharacter::GetSingleton();
 					auto* stS = pcS ? pcS->AsActorState() : nullptr;
 					const auto state = stS ? stS->GetAttackState() : RE::ATTACK_STATE_ENUM::kNone;
+					if (cfg.enabled && cfg.smoothTransitions && !g_dualBlockingActive && state != RE::ATTACK_STATE_ENUM::kBash)
+						PoseEngine::NoteMeleeSwing();
 					g_swings.Swing(ev->tag == "weaponLeftSwing", g_dualBlockingActive || state == RE::ATTACK_STATE_ENUM::kBash,
 						state == RE::ATTACK_STATE_ENUM::kNextAttack);
 				}

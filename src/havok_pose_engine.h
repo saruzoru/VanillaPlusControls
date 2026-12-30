@@ -190,6 +190,10 @@ namespace VPC::PoseEngine
 
 	void RequestHoldLower(float duration, bool upperOnly = false);
 	bool HoldReleaseActive();
+	void NoteMeleeSwing();
+	void NoteMeleeStop();
+	const void* HeavyReturnGraph(RE::FormID weapon);
+	inline thread_local const void* heavyReturnGraph{};
 	void ResetState();
 
 	std::string DodgeBodyFault(RE::Actor* actor);

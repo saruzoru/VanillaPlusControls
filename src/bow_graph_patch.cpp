@@ -5,6 +5,7 @@
 
 #include "config.h"
 #include "havok_ctx_call.h"
+#include "havok_pose_engine.h"
 
 namespace VPC::BowGraphPatch
 {
@@ -671,10 +672,43 @@ namespace VPC::BowGraphPatch
 			}
 		}
 
+		bool ReturnSwing(RE::hkbStateMachine& sm, const RE::hkbContext& ctx)
+		{
+			if (!PoseEngine::heavyReturnGraph || !ctx.character ||
+				ctx.character != &(static_cast<const RE::BShkbAnimationGraph*>(PoseEngine::heavyReturnGraph)->characterInstance) ||
+				!sm.name.c_str() || std::strcmp(sm.name.c_str(), "1HM_AttackBehavior") != 0 || !ContextIsPlayer(ctx)) return false;
+
+			using Clone = RE::hkbNode::CloneState;
+			if (GetConfig().logDiagnostics)
+				logger::info("Two-handed chain: activation copy={} start={} override={}", sm.cloneState.underlying(), sm.startStateID, sm.nextStartStateIndexOverride);
+			if (sm.cloneState.get() != Clone::kClone || sm.startStateMode.get() != RE::hkbStateMachine::StartStateMode::kDefault ||
+				sm.startStateID != 0 || sm.nextStartStateIndexOverride > 0 || sm.states.size() < 2) return false;
+			auto matches = [&](int index, std::string_view name) {
+				const auto si = reinterpret_cast<std::uintptr_t>(sm.states[index]);
+				std::int32_t id{};
+				return si && VtableOf(si) == GetVtables().stateInfo && Read(si + Off::kSIStateId, id) && id == index &&
+					SafeStrEquals(ReadHkString(si + Off::kSIName), name.data(), name.size());
+			};
+			return matches(0, "AttackRight_State") && matches(1, "AttackLeft_State");
+		}
+
 		void HookedSMActivate(void* node, const RE::hkbContext& ctx)
 		{
 			PatchOnActivate(reinterpret_cast<std::uintptr_t>(node), ctx, true);
+			auto* sm = static_cast<RE::hkbStateMachine*>(node);
+			const bool back = sm && ReturnSwing(*sm, ctx);
+			if (back) {
+				PoseEngine::heavyReturnGraph = nullptr;
+				sm->startStateID = 1;
+				if (sm->nextStartStateIndexOverride == 0) sm->nextStartStateIndexOverride = 1;
+			}
 			HavokCtxCall::Call(reinterpret_cast<HavokCtxCall::ClipFn>(g_origSMActivate), static_cast<RE::hkbClipGenerator*>(node), ctx);
+			if (back) {
+				sm->startStateID = 0;
+				if (sm->nextStartStateIndexOverride == 1) sm->nextStartStateIndexOverride = -1;
+				if (GetConfig().logDiagnostics)
+					logger::info("Two-handed chain: resumed opposite swing, state={}", sm->currentStateID);
+			}
 		}
 
 		void HookedMSGActivate(void* node, const RE::hkbContext& ctx)
@@ -751,6 +785,7 @@ namespace VPC::BowGraphPatch
 
 		auto* pc = RE::PlayerCharacter::GetSingleton();
 		if (!pc) return;
+		if (cfg.smoothTransitions && !REL::Module::IsVR()) InstallSneakActivateHooks();
 		RE::BSAnimationGraphManagerPtr manager;
 		if (!pc->GetAnimationGraphManager(manager) || !manager) return;
 

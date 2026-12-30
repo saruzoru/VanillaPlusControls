@@ -121,6 +121,16 @@ namespace VPC::EquipTrace
 		};
 	}
 
+	void AttackExit(const RE::BSFixedString& event, bool accepted)
+	{
+		if (!GetConfig().logDiagnostics || !event.c_str()) return;
+		if (event != "attackStop" && event != "PowerAttackStop" && event != "recoilStart" &&
+			event != "recoilLargeStart" && event != "Collision_Recoil") return;
+		static std::atomic_uint logged{};
+		if (logged.fetch_add(1) < 64)
+			logger::info("Player attack exit: {} accepted={} | {}", event.c_str(), accepted, Callers());
+	}
+
 	void OnDataLoaded()
 	{
 		if (!GetConfig().equipTrace || REL::Module::IsVR()) return;

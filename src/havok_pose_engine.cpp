@@ -56,6 +56,7 @@ namespace VPC::PoseEngine
 		struct ActiveAttack
 		{
 			bool swing{};
+			int heavySlot{ -1 };
 			const void* lightGraph{};
 			bool forward{}, left{};
 			std::chrono::steady_clock::time_point lightAt{};
@@ -890,14 +891,270 @@ namespace VPC::PoseEngine
 		ArmMath::V3 TurnOf(ArmMath::Q4 q);
 		ArmMath::Q4 TurnBy(const ArmMath::V3& r);
 
+		struct SwingTail
+		{
+			static constexpr int tracks = 99, stride = (tracks + 3) & ~3, first = 13, last = 60;
+			std::vector<RE::hkQsTransform> frames;
+			std::array<int, tracks> bone{};
+			const void* graph{};
+			RE::FormID weapon{};
+			std::chrono::steady_clock::time_point seen{};
+			float speed{};
+			bool left{};
+
+			const RE::hkQsTransform& key(int frame, int track) const
+			{
+				return frames[(frame - first) * stride + track];
+			}
+		};
+
+		struct SwingPath
+		{
+			inline static std::atomic<std::int64_t> swungAt{}, stoppedAt{};
+			static bool Stopped(std::chrono::steady_clock::time_point when)
+			{
+				using namespace std::chrono;
+				const auto swing = steady_clock::duration(swungAt.load(std::memory_order_relaxed));
+				const auto stop = steady_clock::duration(stoppedAt.load(std::memory_order_relaxed));
+				const auto age = when.time_since_epoch() - stop;
+				return swing.count() && stop >= swing && stop - swing <= milliseconds(320) &&
+					age >= -milliseconds(95) && age <= milliseconds(175);
+			}
+			static bool Released(std::chrono::steady_clock::time_point when)
+			{
+				const auto stamp = swungAt.load(std::memory_order_relaxed);
+				if (!stamp) return false;
+				const auto gap = when.time_since_epoch() - std::chrono::steady_clock::duration(stamp);
+				return gap >= -std::chrono::milliseconds(95) && gap <= std::chrono::milliseconds(265);
+			}
+			struct Strike
+			{
+				const void* graph{};
+				RE::FormID weapon{};
+				std::chrono::steady_clock::time_point seen{};
+				bool left{};
+				float local{};
+
+				bool ReturnLeft(const void* owner, RE::FormID item, std::chrono::steady_clock::time_point now) const
+				{
+					return graph && graph == owner && item && weapon == item && !left && local >= 0.48f && local <= 1.43f &&
+						now >= seen && now - seen <= std::chrono::milliseconds(540);
+				}
+			} strike;
+			SwingTail clips[18];
+
+			static bool Moving(int slot) { return slot >= 0 && slot != 0 && slot != 3; }
+			static bool Pair(int slot) { return slot >= 6 ? (slot & 1) == 0 : slot % 3 != 2; }
+			bool RecentMotion(const void* graph, const ActorPoseRequest& req) const
+			{
+				for (int i = 0; i < std::ssize(clips); ++i) {
+					const auto& clip = clips[i];
+					if (Moving(i) && clip.graph == graph && clip.weapon == req.meleeWeapon && !clip.frames.empty() &&
+						req.poseTime >= clip.seen && req.poseTime - clip.seen <= std::chrono::milliseconds(185)) return true;
+				}
+				return false;
+			}
+			struct MovingStrike
+			{
+				std::chrono::steady_clock::time_point time{};
+				std::int64_t release{};
+				int slot{ -1 }, partner{ -1 };
+				float frame{}, mix{}, error{}, rate{};
+			} movingStrike;
+			int selected{ -1 }, partner{ -1 };
+			float frame{}, time{}, moving{}, error{}, mix{};
+			bool settled{};
+		};
+
+		int SwingSlot(std::string_view name, bool& left)
+		{
+			if (const auto slash = name.find_last_of("\\/"); slash != std::string_view::npos) name.remove_prefix(slash + 1);
+			if (!name.starts_with("2hm_") && !name.starts_with("2hw_")) return -1;
+			name.remove_prefix(4);
+			if (name == "runrightattackrt.hkx") {
+				left = false;
+				return 15;
+			}
+			left = name.ends_with("attackleft.hkx");
+			if (!left && !name.ends_with("attackright.hkx")) return -1;
+			name.remove_suffix(left ? std::string_view("attackleft.hkx").size() : std::string_view("attackright.hkx").size());
+			if (name.empty() || name == "walkfwd" || name == "runfwd")
+				return (left ? 3 : 0) + (name.empty() ? 0 : name == "walkfwd" ? 1 : 2);
+			if (name == "walkbwd" || name == "runbwd") return (left ? 8 : 6) + (name == "runbwd");
+			if (name == "walkleft" || name == "runleft") return (left ? 12 : 10) + (name == "runleft");
+			if ((name == "walkrt" && !left) || (name == "walkright" && left)) return left ? 16 : 14;
+			if (name == "runright" && left) return 17;
+			return -1;
+		}
+
+		void CaptureSwing(SwingTail& tail, const RE::hkaAnimationBinding* binding, const void* graph, const ActorPoseRequest& req,
+			bool left, float speed)
+		{
+			const auto* anim = binding ? binding->animation.get() : nullptr;
+			if (!graph || !anim || anim->numberOfTransformTracks != SwingTail::tracks ||
+				!(std::abs(anim->duration - 2.0f) < 0.002f) || anim->numberOfFloatTracks < 0 || anim->numberOfFloatTracks > 64) return;
+			const auto n = binding->transformTrackToBoneIndices.size();
+			if (n && n != SwingTail::tracks) return;
+			const auto dt = req.poseTime - tail.seen;
+			const bool reuse = graph == tail.graph && tail.weapon == req.meleeWeapon && tail.left == left &&
+				dt >= std::chrono::steady_clock::duration::zero() && dt < std::chrono::milliseconds(160);
+			tail.seen = req.poseTime;
+			tail.speed = std::isfinite(speed) && speed > 0.0f ? std::clamp(speed, 0.5f, 2.0f) : 1.0f;
+			if (reuse) return;
+			tail.graph = graph;
+			tail.weapon = req.meleeWeapon;
+			tail.left = left;
+			for (int i = 0; i < SwingTail::tracks; ++i) tail.bone[i] = n ? binding->transformTrackToBoneIndices[i] : i;
+			tail.frames.resize((SwingTail::last - SwingTail::first + 1) * SwingTail::stride);
+			alignas(16) float floats[64]{};
+			for (int j = SwingTail::first; j <= SwingTail::last; ++j) {
+				auto* dst = tail.frames.data() + (j - SwingTail::first) * SwingTail::stride;
+				anim->SampleTracks(anim->duration * (j / 60.0f), dst, anim->numberOfFloatTracks ? floats : nullptr, nullptr);
+			}
+		}
+
+		bool MatchSwing(SwingPath& path, const BoneMaskCache& masks, const RE::hkQsTransform* last,
+			int count, const void* graph, const ActorPoseRequest& req, bool outgoing = false, bool moving = false)
+		{
+			using namespace ArmMath;
+			path.selected = path.partner = -1;
+			path.mix = 0.0f;
+			const bool released = outgoing || SwingPath::Released(req.poseTime);
+			float best = 4.0f;
+			for (int slot = 0; slot < std::ssize(path.clips); ++slot) {
+				const auto& clip = path.clips[slot];
+				if (clip.graph != graph || clip.weapon != req.meleeWeapon || clip.frames.empty() ||
+					req.poseTime < clip.seen || req.poseTime - clip.seen > std::chrono::milliseconds(185)) continue;
+				int bones[]{ masks.comIdx, masks.spineIdx[0], masks.rUpperArmIdx, masks.rForearmIdx,
+					masks.rHandIdx, masks.arm.lUpperArm, masks.arm.lHand };
+				int tracks[std::size(bones)]{};
+				bool mapped = true;
+				for (int i = 0; i < std::ssize(bones); ++i) {
+					int b = bones[i];
+					if (b <= 0 || b >= count || !IsValidPoseTransform(last[b])) { mapped = false; break; }
+					const auto it = std::find(clip.bone.begin(), clip.bone.end(), b);
+					if (it == clip.bone.end()) { mapped = false; break; }
+					tracks[i] = static_cast<int>(it - clip.bone.begin());
+				}
+				if (!mapped) continue;
+
+				int partners[std::extent_v<decltype(SwingPath::clips)>]{};
+				int total = 0;
+				for (int k = slot + 1; k < std::ssize(path.clips); ++k) {
+					if (!moving && (k != slot + 1 || !SwingPath::Pair(slot))) break;
+					const auto& other = path.clips[k];
+					if (other.graph != graph || other.weapon != req.meleeWeapon || other.left != clip.left ||
+						other.frames.empty() || other.bone != clip.bone) continue;
+					if (other.seen == clip.seen || (moving && req.poseTime >= other.seen &&
+						req.poseTime - other.seen <= std::chrono::milliseconds(150) &&
+						std::chrono::abs(clip.seen - other.seen) <= std::chrono::milliseconds(85))) partners[total++] = k;
+				}
+
+				for (int f = released ? SwingTail::first : 21; f < SwingTail::last; ++f) {
+					int partner = -1;
+					auto fit = [&](bool between, float offset) {
+						float phase = 0.0f, span = 0.0f, residual = 0.0f;
+						for (int j = 0; j < std::ssize(bones); ++j) {
+							const auto& a = clip.key(f, tracks[j]);
+							const auto& b = clip.key(f + 1, tracks[j]);
+							if (!IsValidPoseTransform(a) || !IsValidPoseTransform(b)) { residual = 100.0f; break; }
+							auto x = Norm(LoadQ(a.rotation)), y = Norm(LoadQ(b.rotation)), q = Norm(LoadQ(last[bones[j]].rotation));
+							if (partner >= 0 && (between || offset > 0.0f)) {
+								const auto* next = &path.clips[partner];
+								const auto& c = next->key(f, tracks[j]);
+								const auto& d = next->key(f + 1, tracks[j]);
+								if (!IsValidPoseTransform(c) || !IsValidPoseTransform(d)) { residual = 100.0f; break; }
+								const auto z = Norm(LoadQ(c.rotation)), w = Norm(LoadQ(d.rotation));
+								x = Slerp(x, between ? y : z, offset);
+								y = Slerp(between ? z : y, w, offset);
+							}
+							const float xy = QDot(x, y), xq = QDot(x, q);
+							const float yq = QDot(y, q) * ((xy < 0.0f) == (xq < 0.0f) ? 1.0f : -1.0f);
+
+							const float w = moving && j < 2 ? 0.04f : 1.0f;
+							phase += w * (1.0f - std::abs(xy) - std::abs(xq) + yq);
+							span += w * 2.0f * (1.0f - std::abs(xy));
+							residual += w * 2.0f * (1.0f - std::abs(xq));
+						}
+						const float u = std::clamp(phase / std::max(span, 1e-6f), 0.0f, 1.0f);
+						const float score = residual + u * (u * span - 2.0f * phase);
+						if (!between && score < best) {
+							best = score;
+							path.selected = slot;
+							path.partner = partner;
+							path.frame = f + u;
+							path.mix = offset;
+						}
+						return std::pair{ u, score };
+					};
+					fit(false, 0.0f);
+					for (int k = 0; k < total && best > 0.0001f; ++k) {
+						partner = partners[k];
+						const auto [mix, cost] = fit(true, 0.5f);
+						if (mix < 0.01f || mix > 0.99f || cost > std::min(0.44f, best + 0.22f)) continue;
+						const auto [at, first] = fit(false, mix);
+						if (first < best + 0.04f) fit(false, fit(true, at).first);
+					}
+				}
+			}
+			path.settled = path.selected >= 0 && path.frame > 43.0f;
+			if (best > (moving && outgoing ? 0.11f : 0.18f) || path.settled || path.frame < (released ? 15.0f : 24.0f)) path.selected = -1;
+			path.time = path.moving = 0.0f;
+			path.error = best;
+			return path.selected >= 0;
+		}
+
+		float Smooth01(float u);
+
+		void ShowSwing(SwingPath& path, const BoneMaskCache& masks, const RE::hkQsTransform* last, RE::hkQsTransform* pose,
+			int count, const ActorPoseRequest& req, float dt)
+		{
+			using namespace ArmMath;
+			const auto& clip = path.clips[path.selected];
+			const auto* next = path.mix > 0.0f && path.partner >= 0 ? &path.clips[path.partner] : nullptr;
+			const float frame = std::min(59.999f, path.frame + path.time * 30.0f * clip.speed);
+			const int f = static_cast<int>(frame);
+			const float into = path.error < 0.002f ? 1.0f : Smooth01(path.time / 0.09f);
+			const float out = Smooth01((frame - 47.0f) / 13.0f);
+			if (req.isMoving || next || SwingPath::Moving(path.selected)) path.moving = std::min(1.0f, path.moving + dt / 0.16f);
+			const auto& body = masks.bodyBones.empty() ? masks.validBoneMask : masks.bodyBones;
+			for (int track = 0; track < SwingTail::tracks; ++track) {
+				const int i = clip.bone[track];
+				if (i <= 0 || i >= count || i >= std::ssize(body) || !body[i] || i == masks.camControlIdx) continue;
+				const auto& a = clip.key(f, track);
+				const auto& b = clip.key(f + 1, track);
+				if (!IsValidPoseTransform(a) || !IsValidPoseTransform(b) || !IsValidPoseTransform(last[i]) || !IsValidPoseTransform(pose[i])) continue;
+				const bool step = i < std::ssize(masks.lowerBody) && masks.lowerBody[i];
+				const float fade = step ? std::max(out, Smooth01(path.moving)) : out;
+				if (fade >= 1.0f) continue;
+				const float t = frame - f;
+				auto q = Slerp(Norm(LoadQ(a.rotation)), Norm(LoadQ(b.rotation)), t);
+				const auto* c = next ? &next->key(f, track) : nullptr;
+				const auto* d = next ? &next->key(f + 1, track) : nullptr;
+				if (c && d) {
+					if (!IsValidPoseTransform(*c) || !IsValidPoseTransform(*d)) continue;
+					q = Slerp(q, Slerp(Norm(LoadQ(c->rotation)), Norm(LoadQ(d->rotation)), t), path.mix);
+				}
+				if (into < 1.0f) q = Slerp(Norm(LoadQ(last[i].rotation)), q, into);
+				StoreQ(pose[i].rotation, Norm(Slerp(q, Norm(LoadQ(pose[i].rotation)), fade)));
+				for (int j = 0; j < 3; ++j) {
+					auto& p = pose[i].translation.quad.m128_f32[j];
+					float v = std::lerp(a.translation.quad.m128_f32[j], b.translation.quad.m128_f32[j], t);
+					if (c && d) v = std::lerp(v, std::lerp(c->translation.quad.m128_f32[j], d->translation.quad.m128_f32[j], t), path.mix);
+					p = std::lerp(std::lerp(last[i].translation.quad.m128_f32[j], v, into), p, fade);
+				}
+			}
+		}
+
 		struct HoldRaiseState
 		{
 			struct Impact
 			{
 				const void* graph{};
 				std::chrono::steady_clock::time_point clip{}, swing{}, start{};
-				bool recoil{}, wall{};
+				bool recoil{};
 				float duration{}, weight{};
+				SwingPath path;
 			} impact;
 			std::uint32_t token{ 0 }, applied{ 0 };
 			float duration{ 0.6f };
@@ -911,7 +1168,7 @@ namespace VPC::PoseEngine
 			std::vector<Gap> hips;
 			const void* graph{};
 			float sampleTime{};
-			bool automatic{}, firstView{}, raising{}, grip{};
+			bool automatic{}, firstView{}, raising{}, grip{}, fromSwing{};
 			bool chainStance{}, chainMoving{};
 			RE::NiPoint3 chainPosition{};
 			std::uint64_t handledChain{};
@@ -921,6 +1178,83 @@ namespace VPC::PoseEngine
 		std::mutex g_holdRaiseMutex;
 		HoldRaiseState g_holdRaise;
 		HoldRaiseState g_holdLower1P;
+
+		struct PrecisionRecoil
+		{
+			struct Entry
+			{
+				const void* graph{};
+				std::chrono::steady_clock::time_point seen{};
+			};
+			std::unordered_map<const void*, Entry> clips;
+			std::atomic_bool active{};
+
+			static bool Matches(const char* node, const char* file)
+			{
+				if (node && _strnicmp(node, "Precision_Recoil_", 17) == 0) return true;
+				if (!file) return false;
+				std::string_view path{ file };
+				const auto slash = path.find_last_of("\\/");
+				if (slash == std::string_view::npos) return false;
+				const auto leaf = path.substr(slash + 1);
+				if (leaf.size() < 10 || _stricmp(leaf.data() + leaf.size() - 10, "recoil.hkx") != 0) return false;
+				const auto dir = path.substr(0, slash);
+				const auto parent = dir.substr(dir.find_last_of("\\/") + 1);
+				return parent.size() == 9 && _strnicmp(parent.data(), "Precision", 9) == 0;
+			}
+
+			static void Reset(const void* graph)
+			{
+				for (auto* state : { &g_holdRaise, &g_holdLower1P }) {
+					if (state->graph == graph || state->impact.graph == graph) *state = {};
+				}
+				SwingPath::swungAt.store(0, std::memory_order_relaxed);
+			}
+
+			void Begin(const void* clip, const void* graph)
+			{
+				if (!clip || !graph) return;
+				std::lock_guard lock(g_holdRaiseMutex);
+				Reset(graph);
+				clips[clip] = { graph, std::chrono::steady_clock::now() };
+				active.store(true, std::memory_order_release);
+			}
+
+			bool End(const void* clip)
+			{
+				if (!active.load(std::memory_order_acquire)) return false;
+				std::lock_guard lock(g_holdRaiseMutex);
+				const auto found = clips.find(clip);
+				if (found == clips.end()) return false;
+				Reset(found->second.graph);
+				clips.erase(found);
+				active.store(!clips.empty(), std::memory_order_release);
+				return true;
+			}
+
+			template <class Clip>
+			bool Playing(const Clip* clip)
+			{
+				if (!active.load(std::memory_order_acquire) || !clip ||
+					!Matches(clip->name.c_str(), clip->animationName.c_str())) return false;
+				std::lock_guard lock(g_holdRaiseMutex);
+				const auto it = clips.find(clip);
+				if (it == clips.end()) return false;
+				it->second.seen = std::chrono::steady_clock::now();
+				return true;
+			}
+
+			bool Owns(const void* graph)
+			{
+				if (!active.load(std::memory_order_acquire)) return false;
+				std::lock_guard lock(g_holdRaiseMutex);
+				const auto now = std::chrono::steady_clock::now();
+				for (const auto& pair : clips)
+					if (pair.second.graph == graph && now - pair.second.seen < std::chrono::seconds(2)) return true;
+				return false;
+			}
+		};
+		PrecisionRecoil g_precisionRecoil;
 
 		int CameraControlBone(const RE::hkbContext& ctx, std::int32_t numBones)
 		{
@@ -1035,15 +1369,22 @@ namespace VPC::PoseEngine
 		{
 			const bool idle = (node == "2HM_Idle" && file.ends_with("2hm_idle.hkx")) ||
 				(node == "2HW_Idle" && file.ends_with("2hw_idle.hkx"));
-			const bool wall = file.ends_with("2hmsrecoil.hkx") || file.ends_with("2hwsrecoil.hkx");
-			const bool recoil = wall ||
+			const bool recoil =
 				file.find("2hm_recoil") != std::string_view::npos || file.find("2hw_recoil") != std::string_view::npos;
 			if (!graph || (!idle && !recoil)) return;
-			if (idle && hit.graph == graph && hit.recoil && now - hit.clip < std::chrono::milliseconds(80)) return;
+
+			if (idle && hit.recoil && (hit.duration > 0.0f ||
+				(hit.graph == graph && now - hit.clip < std::chrono::milliseconds(100)))) return;
+			if (recoil) {
+				hit.path.strike = {};
+				if (!hit.recoil && hit.duration > 0.0f) {
+					hit.duration = 0.0f;
+					hit.swing = now;
+				}
+			}
 			hit.graph = graph;
 			hit.clip = now;
 			hit.recoil = recoil;
-			hit.wall = wall;
 		}
 
 		ArmMath::V3 KneePole(const ArmMath::V3&, const ArmMath::V3&, const ArmMath::V3&);
@@ -1057,19 +1398,45 @@ namespace VPC::PoseEngine
 			using Phase = ActorPoseRequest::MeleePhase;
 			auto& hit = st.impact;
 			const auto now = req.poseTime;
+			auto& path = hit.path;
+
+			if (hit.recoil && !hit.graph && !hit.duration && (req.meleePhase == Phase::draw || req.meleePhase == Phase::swing))
+				hit.recoil = false;
+			const bool released = SwingPath::Released(now);
+			const bool inMotion = (released || SwingPath::Stopped(now)) && (req.isMoving || st.chainMoving || path.RecentMotion(graph, req));
+			const bool stopped = inMotion && SwingPath::Stopped(now) &&
+				!(req.meleePhase == Phase::draw && (st.phase == Phase::ready || st.phase == Phase::swing));
+			const bool contact = hit.recoil && hit.graph == graph &&
+				(st.phase == Phase::draw || st.phase == Phase::swing || (st.phase == Phase::ready && released));
+			const bool recoiling = contact || (hit.recoil && hit.duration > 0.0f);
+			const bool lastFrame = st.phase == Phase::ready && req.meleePhase == Phase::ready;
+			const bool early = !recoiling && !hit.duration && (st.phase == Phase::draw || st.phase == Phase::swing || lastFrame) &&
+				(hit.graph == graph || (!hit.graph && (req.meleePhase == Phase::ready || stopped))) && (released || stopped);
+			const bool finishingDraw = st.phase == Phase::draw && (early || (path.selected >= 0 && hit.duration > 0.0f));
+			auto& sample = path.movingStrike;
+			if (!inMotion || hit.recoil || sample.release != SwingPath::swungAt.load(std::memory_order_relaxed) ||
+				now < sample.time || now - sample.time > std::chrono::milliseconds(215)) sample.slot = -1;
 			if (!allowed || req.firstView || !req.meleeWeapon || (req.rightHandType != 5 && req.rightHandType != 6) ||
-				(req.meleePhase != Phase::swing && req.meleePhase != Phase::ready) || dt > 0.09f ||
-				(st.phase == Phase::ready && req.meleePhase == Phase::swing)) {
+				(req.meleePhase != Phase::swing && req.meleePhase != Phase::ready && !((recoiling || finishingDraw) && req.meleePhase == Phase::draw)) || dt > 0.135f ||
+				(!recoiling && st.phase == Phase::ready && req.meleePhase == Phase::swing)) {
 				hit.graph = nullptr;
 				hit.swing = {};
 				hit.duration = 0.0f;
+				path.selected = sample.slot = -1;
 				return false;
 			}
-			if (st.phase == Phase::swing) hit.swing = st.lastSeen;
-			if (hit.graph && !hit.duration) {
-				const float age = std::chrono::duration<float>(now - hit.clip).count();
-				if (graph != hit.graph || age < -0.09f || age > 0.065f || hit.swing == std::chrono::steady_clock::time_point{} ||
-					now - hit.swing > std::chrono::milliseconds(130)) {
+			if (st.phase == Phase::swing || contact || early) hit.swing = st.lastSeen;
+			if (hit.graph == graph && hit.recoil && path.selected >= 0) {
+				path.selected = -1;
+				hit.duration = 0.0f;
+				hit.swing = st.lastSeen;
+			}
+
+			const bool movingExit = early && !hit.graph && !hit.recoil;
+			if ((hit.graph || movingExit) && !hit.duration) {
+				const float age = movingExit ? 0.0f : std::chrono::duration<float>(now - hit.clip).count();
+				if ((!movingExit && graph != hit.graph) || age < -0.135f || age > 0.10f || hit.swing == std::chrono::steady_clock::time_point{} ||
+					now - hit.swing > std::chrono::milliseconds(200)) {
 					hit.graph = nullptr;
 				} else {
 					auto step = [&](int i) {
@@ -1078,23 +1445,90 @@ namespace VPC::PoseEngine
 					};
 					const auto body = std::max(step(masks.comIdx), step(masks.spineIdx[0]));
 					const auto arm = std::max({ step(masks.rUpperArmIdx), step(masks.rForearmIdx), step(masks.rHandIdx) });
-					if (hit.recoil || body > 0.80f || (body > 0.35f && arm > 0.95f) || arm > 1.35f) {
+					const bool cut = body > 0.80f || (body > 0.35f && arm > 0.95f) || arm > 1.35f;
+					const bool abrupt = cut || arm > 0.40f || body > 0.55f;
+					const bool leaving = movingExit && inMotion && (stopped || req.meleePhase == Phase::ready);
+
+					bool follow = false;
+					bool previousFrame = false;
+					if (!hit.recoil && (!movingExit || abrupt || leaving)) {
+						if (leaving && sample.slot < 0 && MatchSwing(path, masks, st.last.data(), count, graph, req, false, true)) {
+							sample = { st.lastSeen, SwingPath::swungAt.load(std::memory_order_relaxed), path.selected,
+								path.partner, path.frame, path.mix, path.error, path.clips[path.selected].speed };
+						}
+						const bool anchored = sample.slot >= 0 && path.clips[sample.slot].graph == graph &&
+							path.clips[sample.slot].weapon == req.meleeWeapon && sample.time <= st.lastSeen;
+						const auto projected = anchored ? sample.frame + std::chrono::duration<float>(st.lastSeen - sample.time).count() * 30.0f * sample.rate : 0.0f;
+						const bool live = movingExit && MatchSwing(path, masks, pose, count, graph, req, true, leaving);
+
+						const auto drift = std::abs(path.frame - projected - dt * 30.0f * sample.rate);
+						const auto sameClip = [&](int slot) { return slot >= 0 && (slot == sample.slot || slot == sample.partner); };
+						const bool inStep = drift <= 1.0f && sample.partner >= 0 && sameClip(path.selected) &&
+							(path.partner < 0 || sameClip(path.partner));
+						const bool continuing = live && (!anchored || inStep || (drift <= 2.0f &&
+							path.error < std::max(0.012f, sample.error + 0.009f)));
+						if (continuing) {
+							path.selected = -1;
+						} else if (anchored && projected <= 43.0f) {
+							path.selected = sample.slot;
+							path.partner = sample.partner;
+							path.mix = sample.mix;
+							path.error = sample.error;
+							path.frame = projected;
+							path.time = path.moving = 0.0f;
+							follow = true;
+							previousFrame = sample.time != st.lastSeen;
+						} else {
+							follow = MatchSwing(path, masks, st.last.data(), count, graph, req, false, inMotion);
+
+							if (!follow && early && (abrupt || leaving) && (!path.settled || path.error > 0.18f || leaving) &&
+								st.sampleTime > 0.0f && st.sampleTime <= 0.10f && std::ssize(st.previous) == count &&
+								MatchSwing(path, masks, st.previous.data(), count, graph, req, false, inMotion)) {
+								path.frame += st.sampleTime * 30.0f * path.clips[path.selected].speed;
+								follow = previousFrame = path.frame <= 43.0f;
+								if (follow) path.error = std::max(0.003f, path.error);
+								else path.selected = -1;
+							}
+						}
+					}
+					const bool easeIdle = !movingExit && cut && (st.phase != Phase::draw || early) &&
+						age <= 0.065f && now - hit.swing <= std::chrono::milliseconds(130);
+					if (follow || hit.recoil || easeIdle) {
+						sample.slot = -1;
 						st.source.clear();
 						hit.weight = 0.0f;
-						hit.duration = hit.wall ? 0.225f : hit.recoil ? 0.165f : 0.205f;
+						if (!follow) path.selected = -1;
+						else {
+							if (inMotion && (req.isMoving || st.chainMoving)) path.moving = 1.0f;
+							path.strike = { graph, req.meleeWeapon, now, path.clips[path.selected].left, path.frame / 30.0f };
+						}
+						hit.duration = follow ? (60.0f - path.frame) / (30.0f * path.clips[path.selected].speed) :
+							hit.recoil ? std::clamp(dt * 4.0f, 0.165f, 0.26f) : path.settled ? 0.205f : std::clamp(0.24f + 0.12f * body, 0.32f, 0.56f);
 						hit.start = now - std::chrono::duration_cast<std::chrono::steady_clock::duration>(
 							std::chrono::duration<float>(0.5f * std::min(dt, 0.04f)));
 						hit.graph = nullptr;
 						if (GetConfig().logDiagnostics) {
 							static std::atomic_uint logged{};
-							if (logged.fetch_add(1) < 100) logger::info("Two-handed recovery: {} type={} body={:.2f} arm={:.2f} dt={:.3f} duration={:.3f}",
-								hit.wall ? "wall recoil" : hit.recoil ? "recoil" : "idle cut", req.rightHandType, body, arm, dt, hit.duration);
+							if (logged.fetch_add(1) < 420) logger::info("Two-handed recovery: {} type={} body={:.2f} arm={:.2f} dt={:.3f} duration={:.3f} slot={} frame={:.1f} movingExit={} previous={} motion={} stop={} mix={:.2f}",
+								follow ? "follow-through" : hit.recoil ? "recoil" : "idle cut",
+								req.rightHandType, body, arm, dt, hit.duration, path.selected, follow ? path.frame : 0.0f, movingExit, previousFrame, inMotion, stopped, follow ? path.mix : 0.0f);
 						}
 					}
 				}
 			}
 			if (!hit.duration) return false;
 			hit.graph = nullptr;
+			if (path.selected >= 0) {
+				path.time += std::min(dt, 0.085f);
+				if (path.time >= hit.duration) {
+					hit.duration = 0.0f;
+					path.selected = -1;
+					return false;
+				}
+				const auto& previous = dt == 0.0f && path.time > 0.0f && std::ssize(st.previous) == count ? st.previous : st.last;
+				ShowSwing(path, masks, previous.data(), pose, count, req, dt);
+				return true;
+			}
 			const float t = std::chrono::duration<float>(now - hit.start).count() / hit.duration;
 			if (t >= 1.0f || t < 0.0f || hit.weight >= 1.0f) {
 				hit.duration = 0.0f;
@@ -1152,6 +1586,7 @@ namespace VPC::PoseEngine
 			const bool freshLast = st.graph == graph && std::ssize(st.last) == count && dt >= 0.0f && dt < 0.15f;
 			const bool continuous = freshLast && st.weapon == req.meleeWeapon && st.firstView == req.firstView;
 			const bool smooth = GetConfig().smoothTransitions && continuous && req.meleePhase != Phase::off && st.phase != Phase::off;
+			if (!smooth || req.firstView || req.meleePhase == Phase::hold) st.impact.path.strike = {};
 			const bool entering = (st.phase == Phase::ready && req.meleePhase != Phase::ready) ||
 				(st.phase == Phase::swing && req.meleePhase == Phase::draw);
 			const bool edge = smooth && (entering || (st.phase != Phase::ready && req.meleePhase == Phase::ready));
@@ -1163,9 +1598,17 @@ namespace VPC::PoseEngine
 			}
 			const bool requested = st.cancel || st.applied != st.token;
 
+			const bool afterSwing = !masks.isFirstPerson && st.impact.duration > 0.0f && !st.impact.recoil;
 			const bool recovering = !masks.isFirstPerson && ImpactReturn(ctx, st, masks, pose, count, req, graph,
 				smooth && !requested && (st.source.empty() || st.automatic), dt);
 			bool quick = !recovering && !requested && edge && (st.source.empty() || st.automatic || (entering && st.lower));
+
+			if (quick && !entering && !masks.isFirstPerson && !req.firstView &&
+				(st.phase == Phase::swing || st.phase == Phase::draw) &&
+				(req.rightHandType == 5 || req.rightHandType == 6) && MatchSwing(st.impact.path, masks, pose, count, graph, req, true, req.isMoving || st.chainMoving || st.impact.path.RecentMotion(graph, req))) {
+				st.impact.path.selected = -1;
+				quick = false;
+			}
 
 			if (quick && entering && linked && !req.firstView) {
 				float peak = 0.0f, error = 0.0f;
@@ -1185,14 +1628,17 @@ namespace VPC::PoseEngine
 						req.chainSwing, req.isMoving, aligned, freshClip, req.chainBlend, dt, peak, error, clear, quick);
 				}
 			}
+			if (quick && entering && !st.source.empty() && st.automatic && st.fromSwing &&
+				st.phase == Phase::swing && req.meleePhase == Phase::draw) quick = false;
 			if (requested || quick) {
 				const bool start = !st.cancel;
 				const bool wasActive = !st.source.empty();
 				st.automatic = quick;
+				st.fromSwing = quick && afterSwing && entering && req.meleePhase != Phase::hold;
 				if (quick || !start) st.raising = false;
 				if (quick) {
-					st.duration = entering ? 0.060f : 0.085f;
-					st.legDuration = 0.0f;
+					st.duration = st.fromSwing ? 0.31f : entering ? 0.060f : 0.085f;
+					st.legDuration = st.fromSwing ? st.duration : 0.0f;
 					st.lower = false;
 					st.grip = false;
 				}
@@ -1242,13 +1688,21 @@ namespace VPC::PoseEngine
 			if (!st.source.empty() && std::ssize(st.source) == count) {
 				const float el = std::chrono::duration<float>(now - st.start).count();
 				const float tu = el / std::max(0.05f, st.duration);
-				if (!masks.isFirstPerson && req.isMoving && req.rightHandType >= 0 && req.rightHandType <= 6) st.legDuration = 0.0f;
+				if (!masks.isFirstPerson && !st.fromSwing && req.isMoving && req.rightHandType >= 0 && req.rightHandType <= 6) st.legDuration = 0.0f;
 				const float tl = st.legDuration > 0.0f ? el / st.legDuration : 1.0f;
 				if (tu >= 1.0f && tl >= 1.0f) {
 					st.source.clear();
 				} else {
 					auto ease = [](float t) { t = std::clamp(t, 0.0f, 1.0f); return t * t * t * (t * (6.0f * t - 15.0f) + 10.0f); };
-					const float wu = ease(tu), wl = ease(tl);
+					auto through = [&](float t) {
+						if (!st.fromSwing) return ease(t);
+						t = std::clamp(t, 0.0f, 1.0f);
+						constexpr float ramp = 0.17f;
+						const float u = std::min(t, 1.0f - t);
+						const float p = (u < ramp ? 0.5f * u * u / ramp : u - 0.5f * ramp) / (1.0f - ramp);
+						return t < 0.5f ? p : 1.0f - p;
+					};
+					const float wu = through(tu), wl = through(tl);
 					const float tail = std::max(0.0f, 1.0f - el / std::min(0.11f, st.duration));
 					const float drift = smooth ? el * tail * tail : 0.0f;
 					for (int i = 1; i < count; ++i) {
@@ -1269,12 +1723,13 @@ namespace VPC::PoseEngine
 						if (w >= 0.999f) continue;
 						const auto& from = st.source[i];
 						if (!IsValidPoseTransform(from) || !IsValidPoseTransform(pose[i])) continue;
-						if (st.automatic && (i >= std::ssize(masks.armsOnly) || !masks.armsOnly[i])) continue;
+						if (st.fromSwing && req.isMoving && i < std::ssize(masks.lowerBody) && masks.lowerBody[i]) continue;
+						if (st.automatic && !st.fromSwing && (i >= std::ssize(masks.armsOnly) || !masks.armsOnly[i])) continue;
 						auto rotation = from.rotation;
 						if (drift > 0.0f && i < std::ssize(st.carry) && Dot(st.carry[i], st.carry[i]) > 0.0f)
 							StoreQ(rotation, Norm(Mul(TurnBy(Scale(st.carry[i], drift)), LoadQ(rotation))));
 						pose[i].rotation = SlerpQuat(rotation, pose[i].rotation, w);
-						if (st.automatic) continue;
+						if (st.automatic && !st.fromSwing) continue;
 						for (int axis = 0; axis < 3; ++axis) {
 							auto& position = pose[i].translation.quad.m128_f32[axis];
 							position = std::lerp(from.translation.quad.m128_f32[axis], position, w);
@@ -9929,6 +10384,14 @@ namespace VPC::PoseEngine
 			BeastCombat::ForgetSwing(clip);
 			auto* ag = GetAnimGraph(ctx);
 			auto* actor = HolderActor(ag);
+			g_precisionRecoil.End(clip);
+			if (clip && actor && actor->IsPlayerRef() && PrecisionRecoil::Matches(clip->name.c_str(), clip->animationName.c_str())) {
+				g_precisionRecoil.Begin(clip, ag);
+				if (GetConfig().logDiagnostics)
+					logger::info("Precision recoil: original clip {}", clip->name.c_str() ? clip->name.c_str() : "");
+				fc.Exclude([&] { CallClipActivate(clip, ctx); });
+				return;
+			}
 			ApplyRollWindupSpeed(clip, actor);
 			ClipReplacer::EvaluateClipReplacement(clip, ctx, actor);
 			ApplyHoldLegsOnActivate(clip, ctx, actor);
@@ -10131,10 +10594,12 @@ namespace VPC::PoseEngine
 
 			const char* nodeName = clip->name.c_str();
 			if (GetConfig().smoothTransitions && (lower.ends_with("_idle.hkx") || lower.find("recoil") != std::string::npos) &&
-				!ClipReplacer::IsFirstPersonProject(ctx)) {
+				!ClipReplacer::IsFirstPersonProject(ctx) && !g_precisionRecoil.Owns(ag)) {
 				const auto* graph = GetAnimGraph(ctx);
 				std::lock_guard lock(g_holdRaiseMutex);
 				NoteImpactClip(g_holdRaise.impact, graph, lower, nodeName ? nodeName : "", std::chrono::steady_clock::now());
+				if (GetConfig().logDiagnostics && lower.find("recoil") != std::string::npos)
+					logger::info("Two-handed contact: {} phase={} sameGraph={}", lower, static_cast<int>(g_holdRaise.phase), graph == g_holdRaise.graph);
 			}
 			if (nodeName && GetConfig().holdAttack) {
 				const std::string_view nm{ nodeName };
@@ -10152,6 +10617,13 @@ namespace VPC::PoseEngine
 					lower.find("bow") == std::string::npos && lower.find("crossbow") == std::string::npos;
 				if (isMeleeAtk || holdRelease) {
 					ActiveAttack active{};
+					if (!isJlha && !holdRelease && GetConfig().smoothTransitions && !ClipReplacer::IsFirstPersonProject(ctx))
+						active.heavySlot = SwingSlot(lower, active.left);
+					if (active.heavySlot >= 0 && GetConfig().logDiagnostics) {
+						static std::atomic_uint logged{};
+						if (logged.fetch_add(1) < 900)
+							logger::info("Two-handed clip: third person {} slot={}", nodeName ? nodeName : "", active.heavySlot);
+					}
 					active.swing = holdRelease || lower.find("attack") != std::string::npos;
 					if (!isJlha && !holdRelease && GetConfig().smoothLightChains && GetConfig().smoothTransitions &&
 						PackOrder::OriginalLight(lower) && !ClipReplacer::IsFirstPersonProject(ctx)) {
@@ -10258,6 +10730,12 @@ namespace VPC::PoseEngine
 		void HookedClipUpdate(RE::hkbClipGenerator* clip, const RE::hkbContext& ctx, float dt)
 		{
 			FrameCost::Scope fc(FrameCost::kClipUpdate);
+			if (g_precisionRecoil.Playing(clip)) {
+				const auto* outer = std::exchange(t_updating, clip);
+				fc.Exclude([&] { g_origClipUpdate(clip, ctx, dt); });
+				t_updating = outer;
+				return;
+			}
 			auto* ag = GetAnimGraph(ctx);
 			auto* actor = HolderActor(ag);
 			ActorPoseRequest req{};
@@ -10276,7 +10754,8 @@ namespace VPC::PoseEngine
 			}
 
 			bool chargeClip = false;
-			bool attackClip = false, swingClip = false;
+			bool attackClip = false, swingClip = false, heavyLeft = false;
+			int heavySlot = -1;
 			float clipDt = dt;
 			if (hasReq && req.isPlayer) clipDt = dt * RefreshHoldLegs(clip, ctx, actor);
 			{
@@ -10285,6 +10764,10 @@ namespace VPC::PoseEngine
 					const auto it = g_attackClips.find(clip);
 					attackClip = it != g_attackClips.end();
 					swingClip = attackClip && it->second.swing;
+					if (attackClip) {
+						heavySlot = it->second.heavySlot;
+						heavyLeft = it->second.left;
+					}
 				}
 				if (!g_mountedFastClips.empty() && g_mountedFastClips.contains(clip)) {
 					const float rate = MountedSwingRate(req);
@@ -10305,6 +10788,21 @@ namespace VPC::PoseEngine
 			if (attackClip && !chargeClip && GetConfig().enabled) {
 				const float speed = swingClip ? SwingRate(req) : 1.0f;
 				clipDt *= WaterAttackSpeed(req.submergeLevel) * speed;
+				if (heavySlot >= 0 && !req.firstView && req.meleeWeapon && !g_precisionRecoil.Owns(ag) && (req.rightHandType == 5 || req.rightHandType == 6) &&
+					(req.meleePhase == ActorPoseRequest::MeleePhase::swing || req.meleePhase == ActorPoseRequest::MeleePhase::draw ||
+					 (req.meleePhase == ActorPoseRequest::MeleePhase::ready && (SwingPath::Released(req.poseTime) || SwingPath::Stopped(req.poseTime))))) {
+					const auto* binding = clip->binding ? clip->binding : (clip->animationControl ? clip->animationControl->binding : nullptr);
+					const float rate = clip->playbackSpeed * speed * WaterAttackSpeed(req.submergeLevel);
+					std::lock_guard lock(g_holdRaiseMutex);
+					auto& path = g_holdRaise.impact.path;
+					if (path.selected < 0) {
+						auto& tail = path.clips[heavySlot];
+						CaptureSwing(tail, binding, ag, req, heavyLeft, rate);
+						if (tail.seen == req.poseTime && tail.graph == ag && tail.weapon == req.meleeWeapon &&
+							!g_holdRaise.impact.graph && req.meleePhase == ActorPoseRequest::MeleePhase::swing && clip->localTime >= 0.08f)
+							path.strike = { ag, req.meleeWeapon, req.poseTime, heavyLeft, clip->localTime };
+					}
+				}
 				if (GetConfig().logDiagnostics && speed > 1.0f && dt > 0.0f && clip->localTime < clip->cropStartAmountLocalTime + 0.002f && clip->animationName.c_str()) {
 					static std::atomic_int s_logs{ 0 };
 					if (s_logs.fetch_add(1) < 90) logger::info("Melee speed: {} x{:.2f}, air={}", clip->animationName.c_str(), speed, req.isInAir);
@@ -10409,6 +10907,10 @@ namespace VPC::PoseEngine
 		void HookedClipDeactivate(RE::hkbClipGenerator* clip, const RE::hkbContext& ctx)
 		{
 			FrameCost::Scope fc(FrameCost::kClipDeactivate);
+			if (g_precisionRecoil.End(clip)) {
+				fc.Exclude([&] { CallClipDeactivate(clip, ctx); });
+				return;
+			}
 			ClipReplacer::OnClipDeactivate(clip);
 			Movement::ForgetSitClip(clip);
 			BeastCombat::ForgetSwing(clip);
@@ -10508,6 +11010,10 @@ namespace VPC::PoseEngine
 			float timeOffset)
 		{
 			FrameCost::Scope fc(FrameCost::kClipGenerate);
+			if (g_precisionRecoil.Playing(clip)) {
+				fc.Exclude([&] { g_origClipGenerate(clip, ctx, activeChildren, output, timeOffset); });
+				return;
+			}
 			KeepBashTime(clip);
 			fc.Exclude([&] { g_origClipGenerate(clip, ctx, activeChildren, output, timeOffset); });
 
@@ -10516,7 +11022,7 @@ namespace VPC::PoseEngine
 
 			auto* ag = GetAnimGraph(ctx);
 			auto* actor = HolderActor(ag);
-			if (!actor) return;
+			if (!actor || (g_precisionRecoil.active.load(std::memory_order_acquire) && actor->IsPlayerRef() && g_precisionRecoil.Owns(ag))) return;
 			if (actor->IsPlayerRef()) NoteLeftFistClip(clip, ag);
 			ActorPoseRequest req{};
 			if (!TryGetSnapshot(actor->GetFormID(), req)) return;
@@ -10704,7 +11210,7 @@ namespace VPC::PoseEngine
 
 			auto* ag = GetAnimGraph(ctx);
 			auto* actor = HolderActor(ag);
-			if (!actor) return;
+			if (!actor || (g_precisionRecoil.active.load(std::memory_order_acquire) && actor->IsPlayerRef() && g_precisionRecoil.Owns(ag))) return;
 			ActorPoseRequest req{};
 			if (!TryGetSnapshot(actor->GetFormID(), req)) return;
 
@@ -11527,7 +12033,7 @@ namespace VPC::PoseEngine
 			auto* ag = GetAnimGraph(ctx);
 			auto* actor = HolderActor(ag);
 			if (!actor && g_bowStringOn.load(std::memory_order_relaxed)) ApplyBowString(ag, output);
-			if (!actor || !actor->IsPlayerRef()) return;
+			if (!actor || !actor->IsPlayerRef() || g_precisionRecoil.Owns(ag)) return;
 			const auto masks = GetOrBuildMasks(ag);
 			if (!masks || !masks->initialized) return;
 			ActorPoseRequest req{};
@@ -11995,6 +12501,31 @@ namespace VPC::PoseEngine
 		g_holdRaise.applied = g_holdRaise.token;
 	}
 
+	void NoteMeleeStop()
+	{
+		SwingPath::stoppedAt.store(std::chrono::steady_clock::now().time_since_epoch().count(), std::memory_order_relaxed);
+	}
+
+	void NoteMeleeSwing()
+	{
+		SwingPath::stoppedAt.store(0, std::memory_order_relaxed);
+		SwingPath::swungAt.store(std::chrono::steady_clock::now().time_since_epoch().count(), std::memory_order_relaxed);
+	}
+
+	const void* HeavyReturnGraph(RE::FormID weapon)
+	{
+		std::lock_guard lk(g_holdRaiseMutex);
+		const auto& st = g_holdRaise;
+		const auto& hit = st.impact;
+		const auto now = std::chrono::steady_clock::now();
+		if (st.firstView || st.weapon != weapon || hit.recoil || now < st.lastSeen || now - st.lastSeen > std::chrono::milliseconds(150) ||
+			!hit.path.strike.ReturnLeft(st.graph, weapon, now)) return nullptr;
+		if (GetConfig().logDiagnostics)
+			logger::info("Two-handed chain: right swing interrupted at {:.3f}, next tap {:.0f} ms later", hit.path.strike.local,
+				std::chrono::duration<float, std::milli>(now - hit.path.strike.seen).count());
+		return st.graph;
+	}
+
 	bool HoldReleaseActive()
 	{
 		std::shared_lock lk(g_mountedFastMutex);
@@ -12069,6 +12600,9 @@ namespace VPC::PoseEngine
 			std::lock_guard lock(g_holdRaiseMutex);
 			g_holdRaise = {};
 			g_holdLower1P = {};
+			g_precisionRecoil.clips.clear();
+			g_precisionRecoil.active.store(false, std::memory_order_release);
+			SwingPath::swungAt.store(0, std::memory_order_relaxed);
 			g_groundStride = {};
 		}
 		g_bowClock.fetch_add(std::chrono::steady_clock::duration(std::chrono::seconds(10)).count());
@@ -13357,6 +13891,7 @@ namespace VPC::PoseEngine
 		if (cfg.smoothTransitions && !REL::Module::IsVR() && req.isWeaponDrawn && req.playableRace && !req.poseBusy &&
 			!req.isMounted && !req.isSwimming && !req.dodgeActive && !req.isInAir && !req.inJumpState && req.timeSinceLand > 0.12f &&
 			!req.isBlocking && !req.guardHeld && !req.castShows && !req.beastForm && st && !AttackCompat::OtherAttacks() &&
+			((req.rightHandType != 5 && req.rightHandType != 6) || !st->IsStaggered()) &&
 			((req.rightHandType >= 1 && req.rightHandType <= 6) || (!req.rightHandType && !req.leftHandType))) {
 			using Phase = ActorPoseRequest::MeleePhase;
 			using Atk = RE::ATTACK_STATE_ENUM;

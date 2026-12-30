@@ -13,6 +13,7 @@
 #include "custom_keys.h"
 #include "dodge_sneak.h"
 #include "havok_pose_engine.h"
+#include "equip_trace.h"
 #include "offsets.h"
 #include "plain_jumps.h"
 
@@ -202,6 +203,7 @@ namespace VPC::Water
 			if (Blocking::ShouldDropPlayerBlockReaction(a_event.c_str())) return false;
 			if (BeastCombat::ShouldDropGraphEvent(a_event.c_str())) return false;
 			const bool accepted = BeastMoves::Notify(g_origNotifyGraph, a_this, a_event);
+			EquipTrace::AttackExit(a_event, accepted);
 			BeastJump::NoteGraphEvent(a_event.c_str(), accepted);
 			PlainJumps::NoteParagliderEvent(a_event.c_str(), accepted);
 			return accepted;
