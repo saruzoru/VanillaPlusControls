@@ -892,6 +892,13 @@ namespace VPC::PoseEngine
 
 		struct HoldRaiseState
 		{
+			struct Impact
+			{
+				const void* graph{};
+				std::chrono::steady_clock::time_point clip{}, swing{}, start{};
+				bool recoil{}, wall{};
+				float duration{}, weight{};
+			} impact;
 			std::uint32_t token{ 0 }, applied{ 0 };
 			float duration{ 0.6f };
 			float legDuration{ 0.25f };
@@ -1023,7 +1030,116 @@ namespace VPC::PoseEngine
 			return LightChain::Continuous(dt, st.sampleTime, peak, error);
 		}
 
-		void ApplyHoldRaise(const BoneMaskCache& masks, RE::hkQsTransform* pose, int count, const ActorPoseRequest& req, const void* graph)
+		void NoteImpactClip(HoldRaiseState::Impact& hit, const void* graph, std::string_view file, std::string_view node,
+			std::chrono::steady_clock::time_point now)
+		{
+			const bool idle = (node == "2HM_Idle" && file.ends_with("2hm_idle.hkx")) ||
+				(node == "2HW_Idle" && file.ends_with("2hw_idle.hkx"));
+			const bool wall = file.ends_with("2hmsrecoil.hkx") || file.ends_with("2hwsrecoil.hkx");
+			const bool recoil = wall ||
+				file.find("2hm_recoil") != std::string_view::npos || file.find("2hw_recoil") != std::string_view::npos;
+			if (!graph || (!idle && !recoil)) return;
+			if (idle && hit.graph == graph && hit.recoil && now - hit.clip < std::chrono::milliseconds(80)) return;
+			hit.graph = graph;
+			hit.clip = now;
+			hit.recoil = recoil;
+			hit.wall = wall;
+		}
+
+		ArmMath::V3 KneePole(const ArmMath::V3&, const ArmMath::V3&, const ArmMath::V3&);
+		float SolveTwoBone(RE::hkQsTransform*, std::int32_t, const SkeletonInfo&, std::int16_t, std::int16_t, std::int16_t,
+			const ArmMath::V3&, ArmMath::V3, const ArmMath::Q4&, float, float, float);
+
+		bool ImpactReturn(const RE::hkbContext& ctx, HoldRaiseState& st, const BoneMaskCache& masks, RE::hkQsTransform* pose, int count,
+			const ActorPoseRequest& req, const void* graph, bool allowed, float dt)
+		{
+			using namespace ArmMath;
+			using Phase = ActorPoseRequest::MeleePhase;
+			auto& hit = st.impact;
+			const auto now = req.poseTime;
+			if (!allowed || req.firstView || !req.meleeWeapon || (req.rightHandType != 5 && req.rightHandType != 6) ||
+				(req.meleePhase != Phase::swing && req.meleePhase != Phase::ready) || dt > 0.09f ||
+				(st.phase == Phase::ready && req.meleePhase == Phase::swing)) {
+				hit.graph = nullptr;
+				hit.swing = {};
+				hit.duration = 0.0f;
+				return false;
+			}
+			if (st.phase == Phase::swing) hit.swing = st.lastSeen;
+			if (hit.graph && !hit.duration) {
+				const float age = std::chrono::duration<float>(now - hit.clip).count();
+				if (graph != hit.graph || age < -0.09f || age > 0.065f || hit.swing == std::chrono::steady_clock::time_point{} ||
+					now - hit.swing > std::chrono::milliseconds(130)) {
+					hit.graph = nullptr;
+				} else {
+					auto step = [&](int i) {
+						if (i <= 0 || i >= count || !IsValidPoseTransform(st.last[i]) || !IsValidPoseTransform(pose[i])) return 0.0f;
+						return Len(TurnOf(Norm(Mul(LoadQ(pose[i].rotation), Conj(LoadQ(st.last[i].rotation))))));
+					};
+					const auto body = std::max(step(masks.comIdx), step(masks.spineIdx[0]));
+					const auto arm = std::max({ step(masks.rUpperArmIdx), step(masks.rForearmIdx), step(masks.rHandIdx) });
+					if (hit.recoil || body > 0.80f || (body > 0.35f && arm > 0.95f) || arm > 1.35f) {
+						st.source.clear();
+						hit.weight = 0.0f;
+						hit.duration = hit.wall ? 0.225f : hit.recoil ? 0.165f : 0.205f;
+						hit.start = now - std::chrono::duration_cast<std::chrono::steady_clock::duration>(
+							std::chrono::duration<float>(0.5f * std::min(dt, 0.04f)));
+						hit.graph = nullptr;
+						if (GetConfig().logDiagnostics) {
+							static std::atomic_uint logged{};
+							if (logged.fetch_add(1) < 100) logger::info("Two-handed recovery: {} type={} body={:.2f} arm={:.2f} dt={:.3f} duration={:.3f}",
+								hit.wall ? "wall recoil" : hit.recoil ? "recoil" : "idle cut", req.rightHandType, body, arm, dt, hit.duration);
+						}
+					}
+				}
+			}
+			if (!hit.duration) return false;
+			hit.graph = nullptr;
+			const float t = std::chrono::duration<float>(now - hit.start).count() / hit.duration;
+			if (t >= 1.0f || t < 0.0f || hit.weight >= 1.0f) {
+				hit.duration = 0.0f;
+				return false;
+			}
+
+			constexpr float ramp = 0.16f;
+			const float u = std::min(t, 1.0f - t);
+			const float share = (u < ramp ? 0.5f * u * u / ramp : u - 0.5f * ramp) / (1.0f - ramp);
+			const float next = t < 0.5f ? share : 1.0f - share;
+			const float w = std::clamp((next - hit.weight) / (1.0f - hit.weight), 0.0f, 1.0f);
+			hit.weight = next;
+			SkeletonInfo sk{};
+			const auto& l = masks.arm;
+			auto model = [&](const RE::hkQsTransform* p, int i, Xf& x) {
+				return i > 0 && i < count && IsValidPoseTransform(p[i]) && ModelTransform(p, count, sk.parents, i, x);
+			};
+			auto grip = [&](const RE::hkQsTransform* p, V3& at) {
+				Xf r{}, h{};
+				if (!model(p, masks.rHandIdx, r) || !model(p, l.lHand, h)) return false;
+				at = Rot(Conj(r.q), Sub(h.t, r.t));
+				return Len(at) < 32.0f;
+			};
+			V3 was{}, to{};
+			const bool together = w > 0.0f && GetSkeletonInfo(ctx, count, sk) && grip(st.last.data(), was) && grip(pose, to);
+			const auto& body = masks.bodyBones.empty() ? masks.validBoneMask : masks.bodyBones;
+			for (int i = 1; i < count && i < std::ssize(body); ++i) {
+				if (!body[i] || i == masks.camControlIdx || !IsValidPoseTransform(st.last[i]) || !IsValidPoseTransform(pose[i])) continue;
+				StoreQ(pose[i].rotation, Norm(Slerp(Norm(LoadQ(st.last[i].rotation)), Norm(LoadQ(pose[i].rotation)), w)));
+				auto& p = pose[i].translation.quad.m128_f32;
+				for (int a = 0; a < 3; ++a) p[a] = std::lerp(st.last[i].translation.quad.m128_f32[a], p[a], w);
+			}
+
+			Xf r{}, h{}, elbow{}, upper{};
+			if (together && model(pose, masks.rHandIdx, r) && model(pose, l.lHand, h) &&
+				model(pose, l.lForearm, elbow) && model(pose, l.lUpperArm, upper)) {
+				const auto goal = Add(r.t, Rot(r.q, Add(Scale(was, 1.0f - w), Scale(to, w))));
+				const float d = Len(Sub(h.t, goal));
+				if (d > 0.1f && d < 30.0f)
+					SolveTwoBone(pose, count, sk, l.lUpperArm, l.lForearm, l.lHand, goal, KneePole(upper.t, elbow.t, h.t), h.q, 0.02f, -1000.0f, -1.0f);
+			}
+			return true;
+		}
+
+		void ApplyHoldRaise(const RE::hkbContext& ctx, const BoneMaskCache& masks, RE::hkQsTransform* pose, int count, const ActorPoseRequest& req, const void* graph)
 		{
 			using namespace ArmMath;
 			using Phase = ActorPoseRequest::MeleePhase;
@@ -1047,7 +1163,9 @@ namespace VPC::PoseEngine
 			}
 			const bool requested = st.cancel || st.applied != st.token;
 
-			bool quick = !requested && edge && (st.source.empty() || st.automatic || (entering && st.lower));
+			const bool recovering = !masks.isFirstPerson && ImpactReturn(ctx, st, masks, pose, count, req, graph,
+				smooth && !requested && (st.source.empty() || st.automatic), dt);
+			bool quick = !recovering && !requested && edge && (st.source.empty() || st.automatic || (entering && st.lower));
 
 			if (quick && entering && linked && !req.firstView) {
 				float peak = 0.0f, error = 0.0f;
@@ -10012,6 +10130,12 @@ namespace VPC::PoseEngine
 			}
 
 			const char* nodeName = clip->name.c_str();
+			if (GetConfig().smoothTransitions && (lower.ends_with("_idle.hkx") || lower.find("recoil") != std::string::npos) &&
+				!ClipReplacer::IsFirstPersonProject(ctx)) {
+				const auto* graph = GetAnimGraph(ctx);
+				std::lock_guard lock(g_holdRaiseMutex);
+				NoteImpactClip(g_holdRaise.impact, graph, lower, nodeName ? nodeName : "", std::chrono::steady_clock::now());
+			}
 			if (nodeName && GetConfig().holdAttack) {
 				const std::string_view nm{ nodeName };
 				if (nm.starts_with("JLHA_") && nm.ends_with("_HoldPose")) {
@@ -10096,7 +10220,7 @@ namespace VPC::PoseEngine
 			}
 
 			if (GetConfig().logDiagnostics) {
-				const bool interesting = lower.find("1hm_") != std::string::npos || lower.find("sprint") != std::string::npos ||
+				const bool interesting = lower.find("recoil") != std::string::npos || lower.find("1hm_") != std::string::npos || lower.find("sprint") != std::string::npos ||
 					lower.find("2hm_idle") != std::string::npos || lower.find("2hw_idle") != std::string::npos ||
 					lower.find("jump") != std::string::npos || lower.find("dw_") != std::string::npos || lower.find("swim") != std::string::npos ||
 						lower.find("block") != std::string::npos || lower.find("attack") != std::string::npos || lower.find("equip") != std::string::npos;
@@ -11423,7 +11547,7 @@ namespace VPC::PoseEngine
 					}
 				}
 				ApplySneakRoll(ctx, req, *masks, pose1P, numBones1P);
-				ApplyHoldRaise(*masks, pose1P, numBones1P, req, ag);
+				ApplyHoldRaise(ctx, *masks, pose1P, numBones1P, req, ag);
 				ApplyBowLower(ctx, req, *masks, pose1P, numBones1P);
 				if (!req.poseBusy) ApplyFastGuard(ctx, *masks, false, false, pose1P, numBones1P);
 				ApplyGuardHold(req, *masks, false, pose1P, numBones1P);
@@ -11544,7 +11668,7 @@ namespace VPC::PoseEngine
 			ApplyHoldStride(ctx, req, *masks, pose, numBones);
 			ApplyShieldBash(ctx, *masks, pose, numBones);
 			ApplySneakAttackLegs(ctx, req, *masks, pose, numBones);
-			ApplyHoldRaise(*masks, pose, numBones, req, ag);
+			ApplyHoldRaise(ctx, *masks, pose, numBones, req, ag);
 			StabilizeAttackFeet(ctx, req, *masks, pose, numBones);
 			ApplyBowLower(ctx, req, *masks, pose, numBones);
 			{
@@ -11866,6 +11990,7 @@ namespace VPC::PoseEngine
 	{
 		std::lock_guard lk(g_holdRaiseMutex);
 		g_holdRaise.source.clear();
+		g_holdRaise.impact = {};
 		g_holdRaise.cancel = false;
 		g_holdRaise.applied = g_holdRaise.token;
 	}

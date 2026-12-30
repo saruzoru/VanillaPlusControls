@@ -708,16 +708,19 @@ namespace VPC::Blocking
 	bool ShouldDropPlayerBlockReaction(const char* a_event)
 	{
 		if (!a_event || t_ownGuardBreak) return false;
-		const bool recoil = _stricmp(a_event, "blockHitStart") == 0;
-		const bool stagger = _stricmp(a_event, "staggerStart") == 0 || _stricmp(a_event, "MountedStaggerStart") == 0 || _stricmp(a_event, "recoilStart") == 0 || _stricmp(a_event, "recoilLargeStart") == 0;
-		if (!recoil && !stagger) return false;
-		const std::int64_t since = NowMs() - g_playerBlockedHitMs.load();
+
+		const bool blockHit = _stricmp(a_event, "blockHitStart") == 0;
+		const bool stagger = _stricmp(a_event, "staggerStart") == 0 || _stricmp(a_event, "MountedStaggerStart") == 0;
+		if (!blockHit && !stagger) return false;
+		const auto blockedAt = g_playerBlockedHitMs.load();
+		if (!blockedAt) return false;
+		const std::int64_t since = NowMs() - blockedAt;
 		if (since < 0 || since > 300) return false;
 		const auto& cfg = GetConfig();
 
 		bool drop = false;
 		const char* what = "played";
-		if (cfg.enabled && recoil && cfg.noBlockStun) {
+		if (cfg.enabled && blockHit && cfg.noBlockStun) {
 			drop = true;
 			what = "dropped (bNoBlockStun)";
 		} else if (cfg.enabled && stagger && cfg.blockedStaggerTime == 0.0f) {
@@ -761,5 +764,14 @@ namespace VPC::Blocking
 	{
 		ResetStamina();
 		g_playerAttackCancelMs.store(0, std::memory_order_relaxed);
+		g_playerBlockedHitMs = 0;
+		g_staggerCutAtMs = 0;
+		g_lastImpact.victim = 0;
+		g_lastImpact.at = 0;
+		g_pushback.ctrl = nullptr;
+		g_pushback.start = 0;
+		std::lock_guard lk(g_freezeMutex);
+		g_freezes = {};
+		g_freezeAnyUntil = 0;
 	}
 }
